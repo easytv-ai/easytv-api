@@ -48,6 +48,8 @@ type BibleCharacter struct {
 	Relationships []BibleRelationship `json:"relationships"`
 	// Knows 该角色知道的事实 key（与观众知道的区分，避免后续剧情提前泄密）
 	Knows []string `json:"knows"`
+	// SubjectId 主体库角色（API.md 10.2）：定妆参考图，0 = 未绑定
+	SubjectId int `json:"subject_id,omitempty"`
 }
 
 type BibleRelationship struct {
@@ -136,6 +138,9 @@ func (b *Bible) Normalize() error {
 		}
 		charKeys[c.Key] = true
 		c.Name, c.Look, c.Voice, c.VoiceStyle, c.Traits = trim(c.Name, 30), trim(c.Look, BibleTextMax), trim(c.Voice, 40), trim(c.VoiceStyle, 40), trim(c.Traits, BibleTextMax)
+		if c.SubjectId < 0 {
+			c.SubjectId = 0
+		}
 		if c.Name == "" {
 			return fmt.Errorf("%w：人物 %s 缺少名字", ErrBibleInvalid, c.Key)
 		}

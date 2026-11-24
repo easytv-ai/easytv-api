@@ -84,3 +84,37 @@ func TestBuildPlanGraph(t *testing.T) {
 		t.Fatal("graph too large")
 	}
 }
+
+func TestBuildPlanGraphSubjectIds(t *testing.T) {
+	plan, _ := service.ParsePlanText(samplePlan)
+	_ = plan.Normalize(30)
+	if len(plan.Characters) == 0 || len(plan.Shots) == 0 {
+		t.Fatal("sample plan missing cast/shots")
+	}
+	plan.Characters[0].SubjectId = 88
+	raw := service.BuildPlanGraph(plan, service.BuildModels{Image: "img-m", Video: "vid-m", Audio: "aud-m"})
+	var g struct {
+		Nodes []struct {
+			Id   string         `json:"id"`
+			Data map[string]any `json:"data"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal([]byte(raw), &g); err != nil {
+		t.Fatalf("graph json: %v", err)
+	}
+	has := false
+	for _, n := range g.Nodes {
+		rawIds, ok := n.Data["subjectIds"]
+		if !ok {
+			continue
+		}
+		has = true
+		ids, _ := rawIds.([]any)
+		if len(ids) != 1 || int(ids[0].(float64)) != 88 {
+			t.Fatalf("node %s subjectIds = %#v", n.Id, rawIds)
+		}
+	}
+	if !has {
+		t.Fatal("expected subjectIds on character/shot nodes")
+	}
+}
