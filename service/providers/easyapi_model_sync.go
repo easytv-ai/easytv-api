@@ -11,6 +11,8 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
+	"easytv-api/service"
+	"easytv-api/setting"
 )
 
 // ===== 从网关模型详情同步能力字段（API.md 28.3）=====
@@ -37,14 +39,19 @@ type GatewaySyncFields struct {
 	VideoReferenceKnown bool
 }
 
+type gatewayMediaRule struct {
+	Excludes []string `json:"excludes"`
+}
+
 type gatewayParamProperty struct {
-	Type       string                          `json:"type"`
-	Enum       []json.RawMessage               `json:"enum"`
-	Min        json.RawMessage                 `json:"min"`
-	Max        json.RawMessage                 `json:"max"`
-	Default    json.RawMessage                 `json:"default"`
-	Items      *gatewayParamProperty           `json:"items"`
-	Properties map[string]gatewayParamProperty `json:"properties"`
+	Type             string                          `json:"type"`
+	Enum             []json.RawMessage               `json:"enum"`
+	Min              json.RawMessage                 `json:"min"`
+	Max              json.RawMessage                 `json:"max"`
+	Default          json.RawMessage                 `json:"default"`
+	Items            *gatewayParamProperty           `json:"items"`
+	Properties       map[string]gatewayParamProperty `json:"properties"`
+	MediaConstraints map[string]gatewayMediaRule     `json:"media_constraints"`
 }
 
 type gatewayParamCategory struct {
@@ -144,6 +151,134 @@ func enumStrings(prop gatewayParamProperty) []string {
 		out = append(out, v)
 	}
 	return out
+}
+
+func init() {
+	// 多镜衔接要知道模型收不收首帧。写在这里是因为 service 不能 import providers。
+	service.SetVideoRoleReader(func(modelName string) (firstFrame, referenceVideo, known bool) {
+		modelName = strings.TrimSpace(modelName)
+		if modelName == "" || model.DB == nil || !setting.IsGatewayEnabled() {
+			return false, false, false
+		}
+		detail, err := FetchGatewayModelDetail(modelName, "")
+		if err != nil || detail == nil {
+			return false, false, false
+		}
+		return InputRolesFromParams(detail.Params)
+	})
+	// 万相这类模型首帧和参考视频互斥。衔接时只知道「收不收」不够，还得知道能不能一起交。
+	service.SetFirstFrameExcludesReader(func(modelName string) ([]string, bool) {
+		modelName = strings.TrimSpace(modelName)
+		if modelName == "" || model.DB == nil || !setting.IsGatewayEnabled() {
+			return nil, false
+		}
+		detail, err := FetchGatewayModelDetail(modelName, "")
+		if err != nil || detail == nil {
+			return nil, false
+		}
+		return FirstFrameExcludes(detail.Params)
+	})
+}
+
+// FirstFrameExcludes 首帧不能同时提交的角色。known=false 表示参数表没写互斥，调用方不要删素材。
+func FirstFrameExcludes(params json.RawMessage) (excludes []string, known bool) {
+	if len(params) == 0 || !json.Valid(params) {
+		return nil, false
+	}
+	var cats map[string]gatewayParamCategory
+	if json.Unmarshal(params, &cats) != nil || len(cats) == 0 {
+		return nil, false
+	}
+	chosen, ok := pickVideoParamCategory(cats)
+	if !ok {
+		return nil, false
+	}
+	prop, hasRefs := chosen.Properties["input_references"]
+	if !hasRefs {
+		return nil, false
+	}
+	rule, ok := prop.MediaConstraints["first_frame"]
+	if !ok {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(rule.Excludes))
+	for _, role := range rule.Excludes {
+		role = strings.ToLower(strings.TrimSpace(role))
+		if role == "" || role == "first_frame" || seen[role] {
+			continue
+		}
+		seen[role] = true
+		out = append(out, role)
+	}
+	return out, true
+}
+
+// InputRolesFromParams 从网关 params 读这个视频模型收不收首帧和参考视频。
+// known=false 表示没有素材表，调用方不要猜。优先看 video / text_to_video / image_to_video。
+func InputRolesFromParams(params json.RawMessage) (firstFrame, referenceVideo, known bool) {
+	if len(params) == 0 || !json.Valid(params) {
+		return false, false, false
+	}
+	var cats map[string]gatewayParamCategory
+	if json.Unmarshal(params, &cats) != nil || len(cats) == 0 {
+		return false, false, false
+	}
+	chosen, ok := pickVideoParamCategory(cats)
+	if !ok {
+		return false, false, false
+	}
+	prop, hasRefs := chosen.Properties["input_references"]
+	if !hasRefs || prop.Items == nil {
+		// 只给了时长这类参数、没有素材表：不能据此判断收不收首帧
+		return false, false, false
+	}
+	roles := enumStrings(prop.Items.Properties["role"])
+	types := enumStrings(prop.Items.Properties["type"])
+	if len(roles) == 0 && len(types) == 0 {
+		return false, false, false
+	}
+	if len(roles) > 0 {
+		for _, v := range roles {
+			switch strings.ToLower(v) {
+			case "first_frame":
+				firstFrame = true
+			case "reference_video":
+				referenceVideo = true
+			}
+		}
+		return firstFrame, referenceVideo, true
+	}
+	for _, v := range types {
+		switch strings.ToLower(v) {
+		case "image":
+			firstFrame = true
+		case "video":
+			referenceVideo = true
+		}
+	}
+	return firstFrame, referenceVideo, true
+}
+
+func pickVideoParamCategory(cats map[string]gatewayParamCategory) (gatewayParamCategory, bool) {
+	for _, name := range []string{"video", "videos", "video_generation", "text_to_video", "image_to_video"} {
+		cat, ok := cats[name]
+		if ok && len(cat.Properties) > 0 {
+			return cat, true
+		}
+	}
+	names := make([]string, 0, len(cats))
+	for name := range cats {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		cat := cats[name]
+		if _, ok := cat.Properties["input_references"]; ok {
+			return cat, true
+		}
+	}
+	return gatewayParamCategory{}, false
 }
 
 // videoReferenceSupport 从输入素材表判断这条通道能不能收参考视频。

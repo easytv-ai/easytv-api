@@ -2,6 +2,7 @@ package providers
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -87,6 +88,30 @@ func TestParseGatewayVideoReference(t *testing.T) {
 	}
 }
 
+func TestInputRolesFromParams(t *testing.T) {
+	wan := json.RawMessage(`{"video":{"properties":{"input_references":{"type":"array","items":{"type":"object","properties":{
+		"role":{"type":"string","enum":["first_frame","last_frame","reference_image","reference_video","reference_audio"]}}}}}}}`)
+	first, ref, known := InputRolesFromParams(wan)
+	if !known || !first || !ref {
+		t.Fatalf("同时收首帧和参考视频：first=%v ref=%v known=%v", first, ref, known)
+	}
+	kling := json.RawMessage(`{"video":{"properties":{"input_references":{"type":"array","items":{"type":"object","properties":{
+		"role":{"type":"string","enum":["first_frame","last_frame","reference_image"]}}}}}}}`)
+	first, ref, known = InputRolesFromParams(kling)
+	if !known || !first || ref {
+		t.Fatalf("只收首帧：first=%v ref=%v known=%v", first, ref, known)
+	}
+	onlyVideo := json.RawMessage(`{"video":{"properties":{"input_references":{"type":"array","items":{"type":"object","properties":{
+		"role":{"type":"string","enum":["reference_video"]}}}}}}}`)
+	first, ref, known = InputRolesFromParams(onlyVideo)
+	if !known || first || !ref {
+		t.Fatalf("只收参考视频：first=%v ref=%v known=%v", first, ref, known)
+	}
+	if _, _, known := InputRolesFromParams(json.RawMessage(`{"video":{"properties":{"duration":{"min":5}}}}`)); known {
+		t.Fatal("没有素材表时不该下结论")
+	}
+}
+
 func TestSpellResolution(t *testing.T) {
 	kling := []string{"720P", "1080P"}
 	if got := spellResolution("720p", kling); got != "720P" {
@@ -107,6 +132,21 @@ func TestSpellResolution(t *testing.T) {
 	}
 	if got, ok := matchDeclared("16:9", []string{"16:9", "9:16", "1:1"}); !ok || got != "16:9" {
 		t.Fatalf("比例 = %q ok=%v", got, ok)
+	}
+}
+
+func TestFirstFrameExcludes(t *testing.T) {
+	wan := json.RawMessage(`{"video":{"properties":{"input_references":{
+		"media_constraints":{"first_frame":{"excludes":["reference_image","reference_video","reference_audio"]}},
+		"items":{"properties":{"role":{"enum":["first_frame","reference_video"]}}}}}}}`)
+	got, known := FirstFrameExcludes(wan)
+	if !known || strings.Join(got, ",") != "reference_image,reference_video,reference_audio" {
+		t.Fatalf("万相应读出首帧互斥：known=%v got=%v", known, got)
+	}
+	seedance := json.RawMessage(`{"video":{"properties":{"input_references":{"items":{"properties":{
+		"role":{"enum":["first_frame","reference_video"]}}}}}}}`)
+	if _, known := FirstFrameExcludes(seedance); known {
+		t.Fatal("没写 media_constraints 时不该当成互斥")
 	}
 }
 

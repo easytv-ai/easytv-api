@@ -8,7 +8,6 @@ import (
 	"math"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -50,22 +49,29 @@ type GatewayModel struct {
 	SuggestPoints int      `json:"suggest_points"`           // 建议积分 = ceil(元 × 毛利系数 × 积分/元)，最少 1；未定价 0
 	Estimate      string   `json:"estimate"`                 // 折算依据说明
 	Resolutions   string   `json:"resolutions"`              // 视频模型支持的分辨率（逗号分隔，从网关分辨率倍率表推出；非视频为空）
+	PriceFactors  string   `json:"price_factors"`            // 相对基准档的分辨率 / 参考视频倍率（JSON）；空串表示不区分
 	Existing      bool     `json:"existing"`                 // 是否已在 model_price 表
 }
 
 // gatewayPricingModel /pricing 的单条模型（只取需要的字段）。
 type gatewayPricingModel struct {
-	Model                string             `json:"model_name"`
-	Description          string             `json:"description"`
-	Category             string             `json:"category"`
-	QuotaType            int                `json:"quota_type"`
-	ModelRatio           float64            `json:"model_ratio"`
-	ModelPrice           float64            `json:"model_price"`
-	CompletionRatio      float64            `json:"completion_ratio"`
-	VideoPerSecondRatio  float64            `json:"video_per_second_ratio"`
-	VideoRatios          map[string]float64 `json:"video_ratios"`
-	VideoPerSecondRatios map[string]float64 `json:"video_per_second_ratios"`
-	Endpoints            []string           `json:"supported_endpoint_types"`
+	Model                     string             `json:"model_name"`
+	Description               string             `json:"description"`
+	Category                  string             `json:"category"`
+	QuotaType                 int                `json:"quota_type"`
+	ModelRatio                float64            `json:"model_ratio"`
+	ModelPrice                float64            `json:"model_price"`
+	CompletionRatio           float64            `json:"completion_ratio"`
+	VideoPerSecondRatio       float64            `json:"video_per_second_ratio"`
+	VideoRatios               map[string]float64 `json:"video_ratios"`
+	VideoPerSecondRatios      map[string]float64 `json:"video_per_second_ratios"`
+	VideoInputRatio           float64            `json:"video_input_ratio"`
+	VideoInputPerSecondRatio  float64            `json:"video_input_per_second_ratio"`
+	VideoInputRatios          map[string]float64 `json:"video_input_ratios"`
+	VideoInputPerSecondRatios map[string]float64 `json:"video_input_per_second_ratios"`
+	BillingMode               string             `json:"billing_mode"`
+	BillingExpr               string             `json:"billing_expr"`
+	Endpoints                 []string           `json:"supported_endpoint_types"`
 }
 
 // gatewayPricingResp /pricing 响应。
@@ -174,6 +180,7 @@ func buildGatewayModel(m gatewayPricingModel, groupRatio float64, existing bool)
 		SuggestPoints: SuggestPoints(yuan),
 		Estimate:      est.basis,
 		Resolutions:   gatewayResolutions(est.typ, m),
+		PriceFactors:  gatewayPriceFactors(m),
 		Existing:      existing,
 	}
 }
@@ -300,24 +307,9 @@ func inferGatewayType(category string, endpoints []string, modelName string) str
 // resolutionOrder 分辨率排序权重（小在前）；不认识的排最后，按字面排。
 var resolutionOrder = map[string]int{"360P": 1, "480P": 2, "512P": 3, "540P": 4, "720P": 5, "768P": 6, "1080P": 7, "2K": 8, "4K": 9}
 
-// normalizeGatewayResolution 网关分辨率键（"720"/"720p"/"1080P"/"2k"）→ 统一成 "720P" / "2K" 这样的写法；认不出返回空。
+// normalizeGatewayResolution 网关分辨率键（"720"/"720p"/"1080P"/"2k"）→ 统一成 "720P" / "2K"；认不出返回空。
 func normalizeGatewayResolution(key string) string {
-	v := strings.ToUpper(strings.TrimSpace(key))
-	if v == "" {
-		return ""
-	}
-	if strings.HasSuffix(v, "K") {
-		if _, err := strconv.Atoi(strings.TrimSuffix(v, "K")); err == nil {
-			return v
-		}
-		return ""
-	}
-	digits := strings.TrimSuffix(v, "P")
-	n, err := strconv.Atoi(digits)
-	if err != nil || n <= 0 {
-		return ""
-	}
-	return digits + "P"
+	return model.NormalizePriceResolution(key)
 }
 
 // gatewayResolutions 视频模型支持的分辨率：网关的分辨率倍率表（video_ratios / video_per_second_ratios）

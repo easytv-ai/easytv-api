@@ -348,7 +348,15 @@ func GiftPoints(userId, points, validDays int, reason string) error {
 // ===== 任务计费 =====
 
 // EstimateTaskPoints 按模型定价与参数估算积分；未定价返回 ErrNotFound。
+// 分辨率、参考视频倍率见 EstimateTaskPointsWithInputs。这里不看素材。
 func EstimateTaskPoints(taskType, modelName, paramsJSON string, isMember bool) (points int, price *model.ModelPrice, err error) {
+	return EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, "", isMember)
+}
+
+// EstimateTaskPointsWithInputs 同 EstimateTaskPoints，并用 inputs 判断有没有参考视频。
+// 基准单价 × 数量（按秒再 × 秒数）× 当前分辨率倍率 ×（有 reference_video 再乘一档）。
+// 万相 3.0 不乘那一档：计费秒数改成输出秒数 + 参考视频秒数。
+func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON string, isMember bool) (points int, price *model.ModelPrice, err error) {
 	price, err = model.GetModelPrice(modelName)
 	if err != nil {
 		return 0, nil, err
@@ -383,15 +391,89 @@ func EstimateTaskPoints(taskType, modelName, paramsJSON string, isMember bool) (
 			return upscaleBillPoints(unitPrice, paramInt(params, "width", 0), paramInt(params, "height", 0), paramInt(params, "scale", 2), count), price, nil
 		}
 	}
+	seconds := 0
 	units := count
 	if price.Unit == model.PriceUnitSecond {
-		seconds := paramInt(params, "duration", 5)
+		seconds = paramInt(params, "duration", 5)
 		if seconds < 1 {
 			seconds = 5
 		}
 		units = seconds * count
 	}
-	return unitPrice * units, price, nil
+	hasVideo := inputsHaveReferenceVideo(inputsJSON)
+	inputSeconds := 0
+	if hasVideo && price.NeedsReferenceSeconds() {
+		inputSeconds = referenceVideoSeconds(inputsJSON)
+	}
+	factor := price.ChargeFactor(paramString(params, "resolution"), seconds, hasVideo, inputSeconds)
+	return model.ScalePoints(unitPrice*units, factor), price, nil
+}
+
+// referenceVideoSeconds 参考视频的秒数合计，四舍五入到整数秒。没有时长记 0，不拿一个假秒数去加价。
+func referenceVideoSeconds(inputsJSON string) int {
+	ids := referenceVideoAssetIds(inputsJSON)
+	if len(ids) == 0 || model.DB == nil {
+		return 0
+	}
+	var rows []struct {
+		Duration float64
+	}
+	if err := model.DB.Model(&model.Asset{}).Select("duration").Where("id IN ?", ids).Find(&rows).Error; err != nil {
+		return 0
+	}
+	sum := 0.0
+	for _, row := range rows {
+		if row.Duration > 0 {
+			sum += row.Duration
+		}
+	}
+	if sum <= 0 {
+		return 0
+	}
+	seconds := int(math.Round(sum))
+	if seconds < 1 {
+		return 1
+	}
+	return seconds
+}
+
+func referenceVideoAssetIds(inputsJSON string) []int {
+	var inputs []struct {
+		AssetId int    `json:"asset_id"`
+		Role    string `json:"role"`
+	}
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil {
+		return nil
+	}
+	ids := make([]int, 0, len(inputs))
+	seen := map[int]bool{}
+	for _, in := range inputs {
+		if in.AssetId <= 0 || !strings.EqualFold(strings.TrimSpace(in.Role), "reference_video") || seen[in.AssetId] {
+			continue
+		}
+		seen[in.AssetId] = true
+		ids = append(ids, in.AssetId)
+	}
+	return ids
+}
+
+// inputsHaveReferenceVideo 素材里有没有参考视频。只有这个角色才乘参考视频倍率，首帧图不算。
+func inputsHaveReferenceVideo(inputsJSON string) bool {
+	if strings.TrimSpace(inputsJSON) == "" {
+		return false
+	}
+	var inputs []struct {
+		Role string `json:"role"`
+	}
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil {
+		return false
+	}
+	for _, in := range inputs {
+		if strings.EqualFold(strings.TrimSpace(in.Role), "reference_video") {
+			return true
+		}
+	}
+	return false
 }
 
 // upscaleBillBaseline 约一张 2K（1024×1024 再放大 2 倍）。
@@ -502,6 +584,11 @@ func WithSingleCount(paramsJSON string) string {
 	m["count"] = 1
 	b, _ := json.Marshal(m)
 	return string(b)
+}
+
+func paramString(params map[string]any, key string) string {
+	v, _ := params[key].(string)
+	return strings.TrimSpace(v)
 }
 
 func paramInt(params map[string]any, key string, def int) int {

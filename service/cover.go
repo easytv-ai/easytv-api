@@ -126,11 +126,27 @@ func EnsureAssetMediaInfo(asset *model.Asset) {
 
 // snapshotViaOSS 用 OSS 截帧参数请求视频地址；不是 OSS（返回的不是图片）或出错时返回 nil。
 func snapshotViaOSS(videoUrl string) []byte {
+	return snapshotViaOSSProcess(videoUrl, coverSnapshotParam)
+}
+
+// lastFrameSnapshotQuery 截最后一帧。t 超过片长时，OSS 返回视频最后一帧，所以没有时长就给一个很大的时间。
+func lastFrameSnapshotQuery(durationSec float64) string {
+	ms := 999999999
+	if durationSec > 0.3 {
+		ms = int(durationSec*1000) - 200
+		if ms < 0 {
+			ms = 0
+		}
+	}
+	return fmt.Sprintf("x-oss-process=video/snapshot,t_%d,f_jpg,w_0,h_0,m_fast", ms)
+}
+
+func snapshotViaOSSProcess(videoUrl, process string) []byte {
 	sep := "?"
 	if strings.Contains(videoUrl, "?") {
 		sep = "&"
 	}
-	req, err := http.NewRequest(http.MethodGet, videoUrl+sep+coverSnapshotParam, nil)
+	req, err := http.NewRequest(http.MethodGet, videoUrl+sep+process, nil)
 	if err != nil {
 		return nil
 	}

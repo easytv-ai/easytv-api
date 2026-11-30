@@ -11,7 +11,7 @@ import (
 )
 
 // 服务端批量编排（API.md 13）：前端把要生成的节点连同依赖一次交给服务端，worker 每 5 秒推进：
-// 同步已提交任务的结果 → 上游失败的下游标跳过 → 依赖都就绪的按顺序提交（并发满就等下一轮，超预算 / 积分不足就暂停）。
+// 同步已提交任务的结果 → 上游失败的下游标跳过 → 上一镜末帧抽成下一镜首帧 → 依赖都就绪的按顺序提交（并发满就等下一轮，超预算 / 积分不足就暂停）。
 
 // BatchItemRequest 创建批次时的一个节点。
 type BatchItemRequest struct {
@@ -111,6 +111,13 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 				return nil, fmt.Errorf("输入素材 %d 不存在", in.AssetId)
 			}
 		}
+		for i := range it.Depends {
+			if it.Depends[i].From != "" && it.Depends[i].From != model.BatchDependFromLastFrame {
+				return nil, fmt.Errorf("节点 %s 的依赖来源无效", it.NodeId)
+			}
+			// 末帧由 worker 抽，不接受客户端预先填好的图片，避免跳过抽帧
+			it.Depends[i].AssetId = 0
+		}
 		for _, dep := range it.Depends {
 			if inBatch[dep.NodeId] != nil {
 				continue
@@ -120,7 +127,8 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 				return nil, fmt.Errorf("节点 %s 依赖的 %s 还没有产物，请把它也加进批量生成", it.NodeId, dep.NodeId)
 			}
 		}
-		points, _, err := EstimateTaskPoints(it.Type, it.Model, params, isMember)
+		inputsJSON, _ := json.Marshal(it.Inputs)
+		points, _, err := EstimateTaskPointsWithInputs(it.Type, it.Model, params, string(inputsJSON), isMember)
 		if err != nil {
 			if errors.Is(err, model.ErrNotFound) {
 				return nil, fmt.Errorf("模型 %s 未定价，请联系运营", it.Model)
@@ -128,11 +136,10 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 			return nil, err
 		}
 		estimate += points
-		inputs, _ := json.Marshal(it.Inputs)
 		depends, _ := json.Marshal(it.Depends)
 		items = append(items, &model.GenerationBatchItem{
 			NodeId: it.NodeId, Layer: truncate(it.Layer, 20), Type: it.Type, Model: it.Model, Prompt: it.Prompt,
-			Params: params, Inputs: string(inputs), Depends: string(depends), Status: model.BatchItemWaiting, Estimate: points,
+			Params: params, Inputs: string(inputsJSON), Depends: string(depends), Status: model.BatchItemWaiting, Estimate: points,
 		})
 	}
 	if cycle := batchCycle(req.Items); cycle != "" {
@@ -194,6 +201,9 @@ func batchCycle(items []BatchItemRequest) string {
 // BatchView 批次 + 条目。
 func BatchView(b *model.GenerationBatch) *model.GenerationBatch {
 	items, _ := model.GetBatchItems(b.Id)
+	for _, it := range items {
+		it.FrameAssetId = it.SettledFrameAssetId()
+	}
 	b.Items = items
 	return b
 }
@@ -298,6 +308,33 @@ func RunBatchWorker() {
 	}
 }
 
+// batchExistingTask 这个节点在本批次开始之后，是否已经有进行中或成功的任务。
+// 返回任务 id、状态、产物资产。没有则 id 为 0。测试可替换。
+var batchExistingTask = findBatchNodeTask
+
+func findBatchNodeTask(b *model.GenerationBatch, nodeId string) (int, string, int) {
+	if b == nil || strings.TrimSpace(nodeId) == "" || b.CanvasId <= 0 {
+		return 0, "", 0
+	}
+	var row struct {
+		Id      int
+		Status  string
+		AssetId int `gorm:"column:result_asset_id"`
+	}
+	err := model.DB.Model(&model.GenerationTask{}).
+		Select("id, status, result_asset_id").
+		Where("canvas_id = ? AND node_id = ? AND created_at >= ? AND status IN ?",
+			b.CanvasId, nodeId, b.CreatedAt,
+			[]string{model.TaskStatusPending, model.TaskStatusRunning, model.TaskStatusSucceeded}).
+		Order("id desc").
+		Limit(1).
+		Scan(&row).Error
+	if err != nil || row.Id <= 0 {
+		return 0, "", 0
+	}
+	return row.Id, row.Status, row.AssetId
+}
+
 // batchSubmitter 提交一个任务（测试可替换）。
 var batchSubmitter = func(task *model.GenerationTask) (*model.GenerationTask, error) {
 	provider := FindProvider(task.Type, task.Model)
@@ -361,10 +398,11 @@ func advanceBatch(b *model.GenerationBatch) {
 		}
 	}
 
-	// 3. 提交依赖都就绪的节点
+	// 3. 提交依赖都就绪的节点。上一镜末帧要先抽成图片，再当作本镜首帧。
 	spent := b.SpentPoints
 	if b.Status == model.BatchRunning {
 		var graphNodes map[string]composeGraphNode
+		resolveLastFrameChain(b, items, byNode, &graphNodes)
 		// 审批门禁（API.md 26.1）：门禁开着时读一次结论，视频条目提交前校验
 		gate := CanvasReviewGate(b.CanvasId)
 		var reviews map[int]*model.ShotReview
@@ -375,10 +413,40 @@ func advanceBatch(b *model.GenerationBatch) {
 			if it.Status != model.BatchItemWaiting {
 				continue
 			}
+			// 这个节点已经有进行中或成功的任务时，挂回去，不要再交一条。
+			// 否则后一镜会再拿上一镜的视频当首帧，把已经抽好的末帧图盖掉。
+			if liveId, liveStatus, liveAsset := batchExistingTask(b, it.NodeId); liveId > 0 {
+				fields := map[string]any{"task_id": liveId, "attempts": it.Attempts + 1}
+				status := model.BatchItemSubmitted
+				if liveStatus == model.TaskStatusSucceeded {
+					status = model.BatchItemSucceeded
+					if liveAsset > 0 {
+						fields["asset_id"] = liveAsset
+					}
+				}
+				fields["status"] = status
+				if model.UpdateBatchItem(it.Id, []string{model.BatchItemWaiting}, fields) {
+					it.Status, it.TaskId = status, liveId
+					if liveAsset > 0 {
+						it.AssetId = liveAsset
+					}
+				}
+				continue
+			}
 			inputs, ready := batchInputs(b, it, byNode, &graphNodes)
 			if !ready {
 				continue
 			}
+			// 首帧角色只能是图片。依赖若仍挂着上一段视频，先抽末帧再提交，避免网关报类型不符。
+			inputs, ferr := imageRolesUseFrames(b.UserId, b.TeamId, inputs)
+			if ferr != nil {
+				msg := truncate(ferr.Error(), 500)
+				if model.UpdateBatchItem(it.Id, []string{model.BatchItemWaiting}, map[string]any{"status": model.BatchItemFailed, "error": msg, "attempts": it.Attempts + 1}) {
+					it.Status, it.Error = model.BatchItemFailed, msg
+				}
+				continue
+			}
+			stickSettledFrame(it, inputs)
 			if gate != ReviewGateOff && it.Type == model.TaskTypeVideo {
 				gi := make([]GateInput, 0, len(inputs))
 				for _, in := range inputs {
@@ -396,6 +464,7 @@ func advanceBatch(b *model.GenerationBatch) {
 				break
 			}
 			inputsJSON, _ := json.Marshal(inputs)
+			common.SysLog(fmt.Sprintf("batch submit node=%s model=%s inputs=%s", it.NodeId, it.Model, string(inputsJSON)))
 			task := &model.GenerationTask{
 				UserId: b.UserId, TeamId: b.TeamId, ProjectId: b.ProjectId, CanvasId: b.CanvasId, NodeId: it.NodeId,
 				Type: it.Type, Model: it.Model, Prompt: it.Prompt, Params: it.Params, Inputs: string(inputsJSON),
@@ -464,30 +533,45 @@ func batchInputs(b *model.GenerationBatch, it *model.GenerationBatchItem, byNode
 	}
 	for _, d := range it.ParseDepends() {
 		assetId := 0
-		if dep := byNode[d.NodeId]; dep != nil {
+		role := d.Role
+		if d.From == model.BatchDependFromLastFrame {
+			// 末帧还没抽出来就先别提交；抽到的是图片资产，不是上游视频本身
+			if d.AssetId <= 0 {
+				return nil, false
+			}
+			assetId = d.AssetId
+			if role == "" {
+				role = "first_frame"
+			}
+		} else if dep := byNode[d.NodeId]; dep != nil {
 			if dep.Status != model.BatchItemSucceeded {
 				return nil, false
 			}
 			assetId = dep.AssetId
 		} else {
-			if *graphNodes == nil {
-				*graphNodes = map[string]composeGraphNode{}
-				if cv, err := model.GetUserCanvas(b.UserId, b.CanvasId); err == nil {
-					if g, err := parseComposeGraph(cv); err == nil {
-						for _, n := range g.Nodes {
-							(*graphNodes)[n.Id] = n
-						}
-					}
-				}
-			}
-			assetId = toInt((*graphNodes)[d.NodeId].Data["assetId"])
+			assetId = canvasNodeAsset(b, d.NodeId, graphNodes)
 		}
-		if assetId > 0 && !seen[assetId] && d.Role != "" {
+		if assetId > 0 && !seen[assetId] && role != "" {
 			seen[assetId] = true
-			inputs = append(inputs, BatchInput{AssetId: assetId, Role: d.Role})
+			inputs = append(inputs, BatchInput{AssetId: assetId, Role: role})
 		}
 	}
 	return inputs, true
+}
+
+// canvasNodeAsset 画布里这个节点当前的产物。同一轮只读一次 graph。
+func canvasNodeAsset(b *model.GenerationBatch, nodeId string, graphNodes *map[string]composeGraphNode) int {
+	if *graphNodes == nil {
+		*graphNodes = map[string]composeGraphNode{}
+		if cv, err := model.GetUserCanvas(b.UserId, b.CanvasId); err == nil {
+			if g, err := parseComposeGraph(cv); err == nil {
+				for _, n := range g.Nodes {
+					(*graphNodes)[n.Id] = n
+				}
+			}
+		}
+	}
+	return toInt((*graphNodes)[nodeId].Data["assetId"])
 }
 
 // blockStaticItemsByGate 视频条目的静态输入（不依赖本批次产物的 first_frame 等）过一遍门禁，拦下的直接标 blocked。

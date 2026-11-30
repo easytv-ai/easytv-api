@@ -150,6 +150,9 @@ func GetGenerationModels(c *gin.Context) {
 			if r := p.AllowedResolutions(); len(r) > 0 {
 				item["resolutions"] = r
 			}
+			if p.Factors != nil {
+				item["price_factors"] = p.Factors
+			}
 			if m.Type == model.TaskTypeImage {
 				item["image_input"] = p.EffectiveImageInput()
 			}

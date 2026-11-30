@@ -159,6 +159,46 @@ func TestEstimateTaskPointsPromo(t *testing.T) {
 	}
 }
 
+// TestEstimateTaskPointsResolution 分辨率和参考视频按倍率表计价；没表时仍是单价 × 秒数。
+func TestEstimateTaskPointsResolution(t *testing.T) {
+	mock := initMockDB(t)
+	factors := `{"resolution":{"720P":1,"1080P":1.5},"video_input":{"1080P":1.2}}`
+	row := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status", "price_factors"}).
+			AddRow(1, "kling-v1", "video", "可灵", "second", 10, 8, 1, factors)
+	}
+	expect := func(params, inputs string, member bool, want int) {
+		t.Helper()
+		mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(row())
+		points, _, err := service.EstimateTaskPointsWithInputs("video", "kling-v1", params, inputs, member)
+		if err != nil || points != want {
+			t.Fatalf("params=%s inputs=%s points=%d want=%d err=%v", params, inputs, points, want, err)
+		}
+	}
+	expect(`{"duration":4,"resolution":"720P"}`, "", false, 40)
+	expect(`{"duration":4,"resolution":"1080p"}`, "", false, 60)
+	expect(`{"duration":4,"resolution":"1080P"}`, `[{"asset_id":7,"role":"reference_video"}]`, false, 72)
+	expect(`{"duration":4,"resolution":"1080P"}`, `[{"asset_id":1,"role":"first_frame"}]`, true, 48)
+	expect(`{"duration":4}`, "", false, 40)
+}
+
+// TestEstimateWanReferenceSeconds 万相 3.0：3 秒成片 + 5 秒参考视频，480P 按 8 秒计。
+func TestEstimateWanReferenceSeconds(t *testing.T) {
+	mock := initMockDB(t)
+	factors := `{"resolution":{"1080P":2,"480P":0.5,"720P":1},"video_input_bill_seconds":true}`
+	mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status", "price_factors"}).
+			AddRow(1, "wan3.0-video", "video", "万相", "second", 16, 16, 1, factors),
+	)
+	mock.ExpectQuery("SELECT .* FROM `asset` WHERE id IN").WillReturnRows(
+		sqlmock.NewRows([]string{"duration"}).AddRow(5.0),
+	)
+	points, _, err := service.EstimateTaskPointsWithInputs("video", "wan3.0-video", `{"duration":3,"resolution":"480P"}`, `[{"asset_id":661,"role":"reference_video"}]`, false)
+	if err != nil || points != 64 {
+		t.Fatalf("points=%d err=%v", points, err)
+	}
+}
+
 // TestEstimateTaskPointsUpscale 图片高清按原图像素 × 倍数² 计费；普通生图不吃 scale。
 func TestEstimateTaskPointsUpscale(t *testing.T) {
 	mock := initMockDB(t)

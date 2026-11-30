@@ -368,6 +368,7 @@ func ExtractInputReferences(task *model.GenerationTask) ([]InputReference, error
 	}
 	_ = json.Unmarshal([]byte(task.Inputs), &inputs)
 	refs := make([]InputReference, 0, len(inputs))
+	replaced := map[int]int{}
 	for _, in := range inputs {
 		if in.Role == "mask" {
 			// 蒙版只对图片局部修改有意义，视频任务忽略
@@ -381,8 +382,25 @@ func ExtractInputReferences(task *model.GenerationTask) ([]InputReference, error
 		if err != nil {
 			return nil, err
 		}
-		if asset.Type != refType {
-			return nil, fmt.Errorf("素材 %d 类型不符：角色 %s 需要 %s 素材", in.AssetId, in.Role, refType)
+		// 衔接镜有时把上一段视频本身塞进首帧 / 尾帧。网关只要图片，这里先抽末帧再交。
+		// 类型字段不准（other / 空）时按地址再认一次，避免末帧图已经入库仍报类型不符。
+		if refRole == "first_frame" || refRole == "last_frame" {
+			if service.AssetFrameKind(asset) == model.AssetTypeVideo {
+				frame, ferr := service.ExtractLastFrame(task.UserId, asset)
+				if ferr != nil {
+					return nil, ferr
+				}
+				if frame == nil || frame.Id <= 0 || service.AssetFrameKind(frame) != model.AssetTypeImage {
+					return nil, errors.New("取末帧失败")
+				}
+				replaced[in.AssetId] = frame.Id
+				asset = frame
+			}
+			if service.AssetFrameKind(asset) != model.AssetTypeImage {
+				return nil, fmt.Errorf("素材 %d 类型不符：角色 %s 需要 image 素材", asset.Id, in.Role)
+			}
+		} else if asset.Type != refType {
+			return nil, fmt.Errorf("素材 %d 类型不符：角色 %s 需要 %s 素材", asset.Id, in.Role, refType)
 		}
 		refUrl, err := gatewayAssetUrl(asset)
 		if err != nil {
@@ -390,7 +408,46 @@ func ExtractInputReferences(task *model.GenerationTask) ([]InputReference, error
 		}
 		refs = append(refs, InputReference{Type: refType, Url: refUrl, Role: refRole})
 	}
+	if len(replaced) > 0 {
+		if next, ok := replaceInputAssetIDs(task.Inputs, replaced); ok {
+			task.Inputs = next
+			_ = model.SetTaskInputs(task.Id, next)
+		}
+	}
 	return refs, nil
+}
+
+// replaceInputAssetIDs 把 inputs JSON 里被抽成图片的素材 id 换掉。换不了就保持原样。
+func replaceInputAssetIDs(inputsJSON string, replaced map[int]int) (string, bool) {
+	if len(replaced) == 0 {
+		return inputsJSON, false
+	}
+	var inputs []map[string]any
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil {
+		return inputsJSON, false
+	}
+	changed := false
+	for _, in := range inputs {
+		id := 0
+		switch v := in["asset_id"].(type) {
+		case float64:
+			id = int(v)
+		case int:
+			id = v
+		}
+		if next, ok := replaced[id]; ok && next > 0 && next != id {
+			in["asset_id"] = next
+			changed = true
+		}
+	}
+	if !changed {
+		return inputsJSON, false
+	}
+	raw, err := json.Marshal(inputs)
+	if err != nil {
+		return inputsJSON, false
+	}
+	return string(raw), true
 }
 
 // ===== 文本 =====

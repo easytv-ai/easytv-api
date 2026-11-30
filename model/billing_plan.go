@@ -84,15 +84,19 @@ type ModelPrice struct {
 	// 媒体工具条按能力挑模型：打了标签的模型对应按钮即从「暂未接入」变可用，不用发版。
 	// 空串按模型名推断，见 EffectiveAbilities / InferAbilities。
 	Abilities string `json:"abilities" gorm:"type:varchar(255);default:'';comment:媒体能力标签，逗号分隔，空=按模型名推断"`
-	Status    int    `json:"status" gorm:"index;default:1;comment:1 生效 2 停用"`
-	CreatedAt int64  `json:"created_at" gorm:"bigint"`
-	UpdatedAt int64  `json:"updated_at" gorm:"bigint"`
+	// PriceFactors 分辨率、参考视频相对基准档的倍率（JSON）。points_per_unit 是基准档单价
+	// （导入时取 720P，没有 720P 则取最低档），别的档按这里的倍率乘。空串表示不区分。
+	PriceFactors string `json:"-" gorm:"type:text;comment:分辨率与参考视频倍率，相对基准档"`
+	Status       int    `json:"status" gorm:"index;default:1;comment:1 生效 2 停用"`
+	CreatedAt    int64  `json:"created_at" gorm:"bigint"`
+	UpdatedAt    int64  `json:"updated_at" gorm:"bigint"`
 
 	// 以下为列表接口填充的展示字段（非表字段），见 FillEffective
-	PromoActive                  bool   `json:"promo_active" gorm:"-"`
-	EffectivePointsPerUnit       int    `json:"effective_points_per_unit" gorm:"-"`
-	EffectiveMemberPointsPerUnit int    `json:"effective_member_points_per_unit" gorm:"-"`
-	CampaignPromoLabel           string `json:"campaign_promo_label,omitempty" gorm:"-"`
+	PromoActive                  bool              `json:"promo_active" gorm:"-"`
+	EffectivePointsPerUnit       int               `json:"effective_points_per_unit" gorm:"-"`
+	EffectiveMemberPointsPerUnit int               `json:"effective_member_points_per_unit" gorm:"-"`
+	CampaignPromoLabel           string            `json:"campaign_promo_label,omitempty" gorm:"-"`
+	Factors                      *PriceFactorTable `json:"price_factors,omitempty" gorm:"-"`
 }
 
 func (ModelPrice) TableName() string { return "model_price" }
@@ -275,6 +279,7 @@ func (p *ModelPrice) FillEffective(now int64) {
 	if offer, pts, ok := CampaignPromoFor(p.Model, listed, now); ok && pts > 0 && pts == p.EffectivePointsPerUnit {
 		p.CampaignPromoLabel = offer.Label
 	}
+	p.Factors = p.ParsePriceFactors()
 }
 
 // FillModelPricesEffective 批量填充展示字段。

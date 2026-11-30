@@ -82,6 +82,7 @@ func buildModelDetailView(info service.ModelInfo, price *model.ModelPrice, detai
 		"campaign_promo_label":             price.CampaignPromoLabel,
 		"durations":                        []int{},
 		"resolutions":                      []string{},
+		"price_factors":                    nil,
 		"image_input":                      "",
 		"abilities":                        price.EffectiveAbilities(),
 
@@ -103,6 +104,9 @@ func buildModelDetailView(info service.ModelInfo, price *model.ModelPrice, detai
 	}
 	if r := price.AllowedResolutions(); len(r) > 0 {
 		view["resolutions"] = r
+	}
+	if price.Factors != nil {
+		view["price_factors"] = price.Factors
 	}
 	if info.Type == model.TaskTypeImage {
 		view["image_input"] = price.EffectiveImageInput()

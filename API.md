@@ -548,7 +548,7 @@
 | member_points_per_unit | int | 会员价，0 表示同标准价 |
 | status | int | 1 生效 / 2 停用 |
 
-估算规则：视频 `duration × count × 单价`；图片 `count × 单价`；图片高清（`params.edit=upscale`）按原图 `width × height × scale²` 相对 400 万像素向上取整再乘单价，并不低于倍数面积比（2→1、4→4、6→9 倍单价），缺原图尺寸时只用面积比；文本、语音 `count × 单价`（count 缺省 1）。**创建任务时 count 只能是 1**（网关一次只落一个产物，见 11.1），批量由客户端拆成多条任务。**没有定价的模型不允许创建任务**（返回「模型未定价」）。
+估算规则：视频 `duration × count × 单价 × 分辨率倍率`，素材里有 `reference_video` 再乘参考视频倍率；`video_input_bill_seconds` 为真时（万相 3.0）不乘这一档，改为计费秒数 = 输出秒数 + 参考视频秒数，单价仍按输出分辨率；图片 `count × 单价`；图片高清（`params.edit=upscale`）按原图 `width × height × scale²` 相对 400 万像素向上取整再乘单价，并不低于倍数面积比（2→1、4→4、6→9 倍单价），缺原图尺寸时只用面积比；文本、语音 `count × 单价`（count 缺省 1）。`points_per_unit` 是基准档单价（导入时的 720P，没有 720P 则最低档）。`price_factors` 是相对这一档的倍率：`resolution` 按分辨率，`video_input` / `video_input_ratio` 在有参考视频时再乘；空对象表示不区分，没写的档按 1。倍率来自网关报价，启动时写回已有定价行，不改运营填过的单价。`GET /generation/models` 与模型详情附带 `price_factors`。**创建任务时 count 只能是 1**（网关一次只落一个产物，见 11.1），批量由客户端拆成多条任务。**没有定价的模型不允许创建任务**（返回「模型未定价」）。
 
 #### order 订单
 
@@ -1261,14 +1261,14 @@ timeline = { aspect: 16:9|9:16|1:1, resolution: 720p|1080p, subtitles, voice, la
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/user/canvas/:id/batch` | `{ budget_points?, items: [{ node_id, layer, type, model, prompt, params, inputs: [{asset_id, role}], depends: [{node_id, role}] }] }`。同一画布同时只能有一个进行中 / 暂停的批次；最多 80 个节点；节点必须在画布里；依赖指向本批次节点，或画布里已有产物的节点；不能成环；count 只能是 1。返回批次（含估算总积分 `estimate_points`） |
+| POST | `/user/canvas/:id/batch` | `{ budget_points?, items: [{ node_id, layer, type, model, prompt, params, inputs: [{asset_id, role}], depends: [{node_id, role, from?}] }] }`。同一画布同时只能有一个进行中 / 暂停的批次；最多 80 个节点；节点必须在画布里；依赖指向本批次节点，或画布里已有产物的节点；不能成环；count 只能是 1。`from=last_frame` 表示上游是视频：等它成功后抽末帧，按 `role`（缺省 `first_frame`）作为输入，抽到的图片资产 id 记回依赖，重跑不再抽。模型参数表明确不收 `first_frame` 时该条失败；只收首帧、不收 `reference_video` 时去掉参考视频并把 `params.mode` 改成 `fl2v`。返回批次（含估算总积分 `estimate_points`） |
 | GET | `/user/canvas/:id/batch` | 画布最近一个批次（含 `items`），没有时 `data=null` |
 | POST | `/user/batch/:id/pause` / `resume` / `cancel` / `retry-failed` | 暂停只停止提交（已提交的继续跑并同步结果）；取消只停掉还没提交的条目。已经交给模型的图片 / 视频 / 音频继续跑、不退分，worker 仍同步它们的结果；只重跑失败把 failed / skipped 条目放回 waiting，批次回到 running |
 
 worker 每轮：
 1. 已提交条目按任务状态同步（成功记 `asset_id`，失败 / 取消记 `error`）；
 2. 依赖失败 / 跳过 / 取消的等待条目级联标 `skipped`（error「上游节点 X 没有生成成功」）；
-3. 依赖都成功的等待条目按 `seq` 提交：输入 = 静态 `inputs` + 依赖节点产物（按依赖的 `role`，不在批次里的依赖取画布节点当前 `assetId`）。并发满留到下一轮；`spent + 本条估算 > budget` 时暂停（`pause_reason`）；积分不足暂停；其他错误该条标失败；
+3. `from=last_frame` 且上游视频已成功的，先抽末帧再记回依赖；抽帧失败或模型不收首帧则该条标失败。然后依赖都成功的等待条目按 `seq` 提交：输入 = 静态 `inputs` + 依赖节点产物（按依赖的 `role`；末帧用抽到的图片，不在批次里的依赖取画布节点当前 `assetId`）。并发满留到下一轮；`spent + 本条估算 > budget` 时暂停（`pause_reason`）；积分不足暂停；其他错误该条标失败；
 4. 没有等待 / 已提交条目时批次标 `done`，发站内信，写事件 `batch_done`（创建时写 `batch_start`）。
 
 任务提交逻辑从控制器抽成 `service.StartTask`，与 `POST /user/task` 共用（并发、存储、估价、能力校验、首帧适配、预扣、提交网关）。

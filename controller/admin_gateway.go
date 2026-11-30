@@ -251,6 +251,8 @@ type gatewayModelImportItem struct {
 	MemberPointsPerUnit int    `json:"member_points_per_unit"`
 	// Resolutions 视频模型支持的分辨率（逗号分隔），fetch-models 从网关分辨率倍率表推出；已存在的模型只在原值为空时补上
 	Resolutions string `json:"resolutions"`
+	// PriceFactors 相对基准档的分辨率 / 参考视频倍率（JSON）。已有模型也更新这列，不改单价。
+	PriceFactors string `json:"price_factors"`
 }
 
 // AdminImportGatewayModels 把网关模型导入 model_price（POST /admin/gateway/models/import）。
@@ -311,6 +313,9 @@ func AdminImportGatewayModels(c *gin.Context) {
 			if res := model.NormalizeResolutions(m.Resolutions); res != "" && strings.TrimSpace(old.Resolutions) == "" {
 				fields["resolutions"] = res
 			}
+			if factors := strings.TrimSpace(m.PriceFactors); factors != "" && factors != old.PriceFactors {
+				fields["price_factors"] = factors
+			}
 			if len(fields) > 0 {
 				_ = model.UpdateModelPriceFields(old.Id, fields)
 			}
@@ -336,6 +341,7 @@ func AdminImportGatewayModels(c *gin.Context) {
 			PointsPerUnit:       points,
 			MemberPointsPerUnit: member,
 			Resolutions:         model.NormalizeResolutions(m.Resolutions),
+			PriceFactors:        strings.TrimSpace(m.PriceFactors),
 		}
 		withPromo := autoPromo && service.ApplyNewModelPromo(p)
 		if err := p.Insert(); err != nil {

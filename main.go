@@ -152,6 +152,7 @@ func ensureRootUser() error {
 // startBackgroundTasks 后台任务：setting 热同步、充值订单过期。
 // 联调实例（WORKER_TAG 非空）只跑配置同步与三个 worker（各自只领同标签作业），全局维护任务交给生产进程。
 func startBackgroundTasks() {
+	go providers.RefreshStoredPriceFactors()
 	dev := common.IsDevInstance()
 	if dev {
 		common.SysLog("WORKER_TAG=" + common.WorkerTag() + "：联调实例，只处理同标签的媒体 / 合成 / 批量作业，不跑账单 / 超时退分 / 触达 / 清理等全局任务")

@@ -16,14 +16,60 @@ import (
 
 // 末帧提取（续写）：取视频最后一帧存成 JPG 资产，作为下一段的首帧参考图。
 
-// ExtractLastFrame 返回新建的图片资产；无 ffmpeg 或失败时返回错误。
+// ExtractLastFrame 返回新建的图片资产。视频在 OSS 上时用截帧参数取最后一帧，否则用本机 ffmpeg。
 func ExtractLastFrame(userId int, video *model.Asset) (*model.Asset, error) {
-	if video == nil || video.Type != model.AssetTypeVideo {
+	if video == nil || AssetFrameKind(video) != model.AssetTypeVideo {
 		return nil, errors.New("只能对视频取末帧")
 	}
 	if DefaultStorage == nil {
 		return nil, errors.New("存储未配置")
 	}
+	data, err := lastFrameJPEG(video)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, errors.New("取末帧失败")
+	}
+	key := NewStorageKey(fmt.Sprintf("lastframe-%d.jpg", video.Id))
+	url, err := DefaultStorage.Save(key, bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("保存末帧失败：%v", err)
+	}
+	asset := &model.Asset{
+		UserId: userId, TeamId: video.TeamId, ProjectId: video.ProjectId, Type: model.AssetTypeImage,
+		Name: fmt.Sprintf("末帧 · %s", truncate(video.Name, 40)), Url: url, StorageKey: key,
+		Mime: "image/jpeg", Size: int64(len(data)), Source: model.AssetSourceGenerated,
+	}
+	if err := asset.Insert(); err != nil {
+		_ = DefaultStorage.Remove(key)
+		return nil, err
+	}
+	common.SysLog(fmt.Sprintf("lastframe extracted asset=%d from video=%d", asset.Id, video.Id))
+	return asset, nil
+}
+
+// lastFrameJPEG 优先用 OSS 截最后一帧（不依赖本机 ffmpeg），不行再走 ffmpeg。
+func lastFrameJPEG(video *model.Asset) ([]byte, error) {
+	if strings.HasPrefix(video.Url, "http") {
+		if data := snapshotViaOSSProcess(video.Url, lastFrameSnapshotQuery(video.Duration)); len(data) > 0 {
+			return data, nil
+		}
+	}
+	data, err := lastFrameViaFFmpeg(video)
+	if len(data) > 0 {
+		return data, nil
+	}
+	if strings.HasPrefix(video.Url, "http") {
+		return nil, errors.New("取末帧失败")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, errors.New("取末帧失败")
+}
+
+func lastFrameViaFFmpeg(video *model.Asset) ([]byte, error) {
 	if !FFmpegAvailable() {
 		return nil, errors.New("服务器未安装 ffmpeg，暂不能续写")
 	}
@@ -48,7 +94,6 @@ func ExtractLastFrame(userId int, video *model.Asset) (*model.Asset, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), coverFFmpegTimeout)
 	defer cancel()
-	// sseof 从结尾回退取帧；部分容器不支持时退回 -ss 0
 	var out, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, bin, "-hide_banner", "-loglevel", "error", "-sseof", "-0.5", "-i", input,
 		"-update", "1", "-frames:v", "1", "-q:v", "3", "-f", "image2", "-vcodec", "mjpeg", "pipe:1")
@@ -63,20 +108,5 @@ func ExtractLastFrame(userId int, video *model.Asset) (*model.Asset, error) {
 			return nil, fmt.Errorf("取末帧失败：%s", truncate(strings.TrimSpace(stderr.String()), 120))
 		}
 	}
-	key := NewStorageKey(fmt.Sprintf("lastframe-%d.jpg", video.Id))
-	url, err := DefaultStorage.Save(key, bytes.NewReader(out.Bytes()))
-	if err != nil {
-		return nil, fmt.Errorf("保存末帧失败：%v", err)
-	}
-	asset := &model.Asset{
-		UserId: userId, TeamId: video.TeamId, ProjectId: video.ProjectId, Type: model.AssetTypeImage,
-		Name: fmt.Sprintf("末帧 · %s", truncate(video.Name, 40)), Url: url, StorageKey: key,
-		Mime: "image/jpeg", Size: int64(out.Len()), Source: model.AssetSourceGenerated,
-	}
-	if err := asset.Insert(); err != nil {
-		_ = DefaultStorage.Remove(key)
-		return nil, err
-	}
-	common.SysLog(fmt.Sprintf("lastframe extracted asset=%d from video=%d", asset.Id, video.Id))
-	return asset, nil
+	return out.Bytes(), nil
 }

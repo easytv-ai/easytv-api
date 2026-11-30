@@ -97,7 +97,7 @@ func TestFetchGatewayModels(t *testing.T) {
 		byModel[m.Model] = m
 	}
 	// 按秒：$0.05/秒 × 720p 倍率 1 → ¥0.365/秒 → ceil(21.9)=22
-	if m := byModel["kling-v1"]; m.QuotaType != 2 || m.Type != model.TaskTypeVideo || m.Unit != model.PriceUnitSecond || !near(m.PriceYuan, 0.365) || m.SuggestPoints != 22 {
+	if m := byModel["kling-v1"]; m.QuotaType != 2 || m.Type != model.TaskTypeVideo || m.Unit != model.PriceUnitSecond || !near(m.PriceYuan, 0.365) || m.SuggestPoints != 22 || m.PriceFactors != `{"resolution":{"1080P":1.5,"720P":1}}` {
 		t.Fatalf("kling-v1: %+v", m)
 	}
 	// 按量文本：0.075 倍率 = $0.15/百万 token，输出 ×4，按 500 入 + 1000 出估算 → $0.000675 → ¥0.0049 → 1
@@ -227,6 +227,12 @@ func TestFetchGatewayModelsVideoRatiosMap(t *testing.T) {
 	}
 	if models[1].Resolutions != "1080P,2K" {
 		t.Fatalf("wan2.7-t2v resolutions = %q", models[1].Resolutions)
+	}
+	if models[0].PriceFactors != `{"resolution":{"480P":0.444819,"720P":1}}` {
+		t.Fatalf("seedance-2.5 factors = %s", models[0].PriceFactors)
+	}
+	if models[1].PriceFactors != `{"resolution":{"1080P":1,"2K":1.5}}` {
+		t.Fatalf("wan2.7-t2v factors = %s", models[1].PriceFactors)
 	}
 }
 

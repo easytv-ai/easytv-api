@@ -317,6 +317,14 @@ func SetTaskProviderRef(id int, ref string) error {
 	return DB.Model(&GenerationTask{}).Where("id = ?", id).Update("provider_task_id", ref).Error
 }
 
+// SetTaskInputs 改写已入库任务的输入素材。首帧里夹着视频时，抽成图片后写回，前端才能把图填进首帧槽。
+func SetTaskInputs(id int, inputs string) error {
+	if id <= 0 {
+		return nil
+	}
+	return DB.Model(&GenerationTask{}).Where("id = ?", id).Update("inputs", inputs).Error
+}
+
 // GetRunningTasksWithProviderRef 仍在网关执行、且记录了网关任务 ID 的 running 任务（重启后恢复轮询用）。
 func GetRunningTasksWithProviderRef(taskType string) ([]*GenerationTask, error) {
 	var list []*GenerationTask
