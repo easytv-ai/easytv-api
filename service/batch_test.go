@@ -361,11 +361,12 @@ func TestAdvanceBatchWaitsToChainLastFrame(t *testing.T) {
 }
 
 func TestLastFrameSnapshotQuery(t *testing.T) {
-	if got := lastFrameSnapshotQuery(0); !strings.Contains(got, "t_999999999") || !strings.Contains(got, "w_0,h_0") {
-		t.Fatalf("没有时长时应截到片尾：%s", got)
+	if got := lastFrameSnapshotQuery(0); got != "" {
+		t.Fatalf("没有时长时不要用超长 t，OSS 会返回最后一个关键帧：%s", got)
 	}
-	if got := lastFrameSnapshotQuery(5); !strings.Contains(got, "t_4800") {
-		t.Fatalf("5 秒片应截在结束前：%s", got)
+	got := lastFrameSnapshotQuery(5)
+	if !strings.Contains(got, "t_4999") || strings.Contains(got, "m_fast") {
+		t.Fatalf("5 秒片应贴着片尾精确截帧，不能用关键帧模式：%s", got)
 	}
 }
 

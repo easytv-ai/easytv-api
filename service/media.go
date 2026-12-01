@@ -755,7 +755,7 @@ func mediaExtractFrame(ctx context.Context, dir string, src *model.Asset, srcPat
 	args := []string{"-y"}
 	switch at {
 	case "last":
-		// 容器不支持从结尾回退时改用最后一帧的 select 兜底
+		// 从结尾回退 0.5 秒。失败时按探测到的时长再跳一次，见下方。
 		args = append(args, "-sseof", "-0.5", "-i", srcPath, "-update", "1", "-frames:v", "1",
 			"-q:v", "3", "-f", "image2", "-vcodec", "mjpeg", out)
 	default:
@@ -772,8 +772,13 @@ func mediaExtractFrame(ctx context.Context, dir string, src *model.Asset, srcPat
 	}
 	_, err := runMediaFFmpeg(ctx, out, args...)
 	if err != nil && at == "last" {
-		// 容器不支持从结尾回退取帧（-sseof）时，退回取首帧
-		args = []string{"-y", "-i", srcPath, "-vf", "select=eq(n\\,0)", "-frames:v", "1", "-q:v", "3", "-f", "image2", "-vcodec", "mjpeg", out}
+		// 容器不支持从结尾回退时，按探测到的时长跳到片尾前。不能退回第 0 帧，否则衔接会接到上一段开头。
+		seek := src.Duration - 0.2
+		if seek <= 0 {
+			return nil, fmt.Errorf("取帧失败：%v", err)
+		}
+		args = []string{"-y", "-ss", strconv.FormatFloat(seek, 'f', 3, 64), "-i", srcPath,
+			"-frames:v", "1", "-q:v", "3", "-f", "image2", "-vcodec", "mjpeg", out}
 		_, err = runMediaFFmpeg(ctx, out, args...)
 	}
 	if err != nil {
