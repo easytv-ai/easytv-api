@@ -75,6 +75,9 @@ const (
 	ComposeImageModel = "ComposeImageModel"
 	ComposeVideoModel = "ComposeVideoModel"
 	ComposeAudioModel = "ComposeAudioModel"
+	// RemoveBgModel 画布「去除背景」和「多视角」共用的图片模型。空 = 前端按定价顺序取第一个能带原图的图片模型。
+	// 积分跟这个模型在模型定价里的有效单价走，不单独写一个功能价。
+	RemoveBgModel = "RemoveBgModel"
 	// VisionTextModel 看图文本模型：画布反推提示词 / 智能识别 / 拉片解读都用它（API.md 30）。
 	// 空 = 前端按模型名偏好自动挑（gemini → claude → gpt-5 / 4.1 → qwen-vl），后端拉片解读取第一个可用文本模型。
 	VisionTextModel = "VisionTextModel"
@@ -184,6 +187,8 @@ type GrowthConfig struct {
 	ComposeImageModel string `json:"compose_image_model"`
 	ComposeVideoModel string `json:"compose_video_model"`
 	ComposeAudioModel string `json:"compose_audio_model"`
+	// 画布去除背景、多视角共用的图片模型；空串表示没配置，前端按定价顺序自动挑
+	RemoveBgModel string `json:"remove_bg_model"`
 	// 看图文本模型；空串表示没配置，前端按偏好自动挑
 	VisionTextModel string `json:"vision_text_model"`
 	// 语音转字幕模型（API.md 35）；空串表示按 transcribe 能力位自动挑
@@ -261,6 +266,7 @@ func GetGrowthConfig() GrowthConfig {
 		ComposeImageModel:  GetSettingString(ComposeImageModel),
 		ComposeVideoModel:  GetSettingString(ComposeVideoModel),
 		ComposeAudioModel:  GetSettingString(ComposeAudioModel),
+		RemoveBgModel:      strings.TrimSpace(GetSettingString(RemoveBgModel)),
 		VisionTextModel:    strings.TrimSpace(GetSettingString(VisionTextModel)),
 		TranscribeModel:    GetTranscribeModel(),
 
