@@ -69,7 +69,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/prompt/sources", controller.GetPublicPromptSources)
 		apiRouter.GET("/prompt/:id", controller.GetPublicPrompt)
 		// 风格库（API.md 34）：匿名可看，套用记一次
-		apiRouter.GET("/style", controller.GetPublicStyles)
+		apiRouter.GET("/style", middleware.TryUserAuth(), controller.GetPublicStyles)
 		apiRouter.GET("/style/categories", controller.GetPublicStyleCategories)
 		apiRouter.POST("/style/:id/use", middleware.UserAuth(), controller.UseStyle)
 		apiRouter.GET("/work/:id/process", controller.GetWorkProcess)
@@ -269,12 +269,15 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.PUT("/workflow/:id", controller.UpdateMyWorkflow)
 				selfRoute.DELETE("/workflow/:id", controller.DeleteMyWorkflow)
 				// 我的风格（API.md 34.5）
+				selfRoute.GET("/style/recent", controller.GetRecentStyles)
+				selfRoute.GET("/style/favorites", controller.GetFavoriteStyles)
 				selfRoute.GET("/style", controller.GetMyStyles)
 				selfRoute.POST("/style", controller.CreateMyStyle)
 				selfRoute.PUT("/style/:id", controller.UpdateMyStyle)
 				selfRoute.DELETE("/style/:id", controller.DeleteMyStyle)
 				selfRoute.POST("/style/:id/submit", controller.SubmitMyStyle)
 				selfRoute.POST("/style/:id/withdraw", controller.WithdrawMyStyle)
+				selfRoute.POST("/style/:id/favorite", controller.ToggleStyleFavorite)
 				// 片段重拍 / 续写 / 超分（API.md 10.3）
 				selfRoute.POST("/task/:id/retake", middleware.UserCriticalRateLimit("task"), controller.RetakeMyTask)
 				selfRoute.POST("/task/:id/extend", middleware.UserCriticalRateLimit("task"), controller.ExtendMyTask)

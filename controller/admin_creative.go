@@ -714,14 +714,14 @@ func (p *skillPayload) fields() (map[string]any, string) {
 	if p.Guide != nil {
 		guide := strings.TrimSpace(*p.Guide)
 		if len([]rune(guide)) > service.SkillGuideMaxChars {
-			return nil, "执行规则不能超过 4000 字符"
+			return nil, fmt.Sprintf("技能指令不能超过 %d 字符", service.SkillGuideMaxChars)
 		}
 		fields["guide"] = guide
 	}
 	if p.OutputFormat != nil {
 		format := strings.TrimSpace(*p.OutputFormat)
 		if len([]rune(format)) > service.SkillGuideMaxChars {
-			return nil, "输出格式不能超过 4000 字符"
+			return nil, fmt.Sprintf("输出格式不能超过 %d 字符", service.SkillGuideMaxChars)
 		}
 		fields["output_format"] = format
 	}
@@ -735,7 +735,11 @@ func (p *skillPayload) fields() (map[string]any, string) {
 		fields["output"] = trimLimit(*p.Output, 500)
 	}
 	if p.Prompt != nil {
-		fields["prompt"] = strings.TrimSpace(*p.Prompt)
+		prompt := strings.TrimSpace(*p.Prompt)
+		if len([]rune(prompt)) > service.SkillPromptMaxChars {
+			return nil, fmt.Sprintf("提示词模板不能超过 %d 字符", service.SkillPromptMaxChars)
+		}
+		fields["prompt"] = prompt
 	}
 	if p.SortOrder != nil {
 		fields["sort_order"] = *p.SortOrder
@@ -763,6 +767,10 @@ func AdminCreateSkill(c *gin.Context) {
 	fields, msg := req.fields()
 	if msg != "" {
 		common.ApiErrorMsg(c, msg)
+		return
+	}
+	if strings.TrimSpace(strField(fields, "guide")) == "" && strings.TrimSpace(strField(fields, "prompt")) == "" {
+		common.ApiErrorMsg(c, "请填写技能指令")
 		return
 	}
 	s := &model.Skill{}

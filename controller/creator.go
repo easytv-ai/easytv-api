@@ -24,8 +24,8 @@ func SubmitMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, "技能已提交或已上架")
 		return
 	}
-	if strings.TrimSpace(s.Title) == "" || strings.TrimSpace(s.Prompt) == "" {
-		common.ApiErrorMsg(c, "上架前请填写标题和提示词")
+	if strings.TrimSpace(s.Title) == "" || (strings.TrimSpace(s.Guide) == "" && strings.TrimSpace(s.Prompt) == "") {
+		common.ApiErrorMsg(c, "上架前请填写标题和技能指令")
 		return
 	}
 	if strings.TrimSpace(s.CoverUrl) == "" {

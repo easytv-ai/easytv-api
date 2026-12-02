@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"strings"
 
 	"easytv-api/common"
@@ -144,8 +145,9 @@ type userSkillPayload struct {
 	Description *string `json:"description"`
 	Category    *string `json:"category"`
 	CoverUrl    *string `json:"cover_url"`
+	VideoUrl    *string `json:"video_url"`
 	Prompt      *string `json:"prompt"`
-	// 执行契约（只影响文本任务）
+	// Guide 技能指令（Markdown）。只注入文本任务。
 	Guide        *string `json:"guide"`
 	OutputFormat *string `json:"output_format"`
 	Scene        *string `json:"scene"`
@@ -173,27 +175,27 @@ func (p *userSkillPayload) fields() (map[string]any, string) {
 	if p.CoverUrl != nil {
 		f["cover_url"] = trimLimit(*p.CoverUrl, 1000)
 	}
+	if p.VideoUrl != nil {
+		f["video_url"] = trimLimit(*p.VideoUrl, 1000)
+	}
 	if p.Prompt != nil {
 		prompt := strings.TrimSpace(*p.Prompt)
-		if prompt == "" {
-			return nil, "请填写提示词模板"
-		}
-		if len(prompt) > 4000 {
-			return nil, "提示词模板不能超过 4000 字符"
+		if len([]rune(prompt)) > service.SkillPromptMaxChars {
+			return nil, fmt.Sprintf("提示词模板不能超过 %d 字符", service.SkillPromptMaxChars)
 		}
 		f["prompt"] = prompt
 	}
 	if p.Guide != nil {
 		guide := strings.TrimSpace(*p.Guide)
 		if len([]rune(guide)) > service.SkillGuideMaxChars {
-			return nil, "执行规则不能超过 4000 字符"
+			return nil, fmt.Sprintf("技能指令不能超过 %d 字符", service.SkillGuideMaxChars)
 		}
 		f["guide"] = guide
 	}
 	if p.OutputFormat != nil {
 		format := strings.TrimSpace(*p.OutputFormat)
 		if len([]rune(format)) > service.SkillGuideMaxChars {
-			return nil, "输出格式不能超过 4000 字符"
+			return nil, fmt.Sprintf("输出格式不能超过 %d 字符", service.SkillGuideMaxChars)
 		}
 		f["output_format"] = format
 	}
@@ -207,6 +209,11 @@ func (p *userSkillPayload) fields() (map[string]any, string) {
 		f["output"] = trimLimit(*p.Output, 500)
 	}
 	return f, ""
+}
+
+func strField(f map[string]any, k string) string {
+	v, _ := f[k].(string)
+	return v
 }
 
 // applyCanvasTemplate 把用户画布的 graph 写进字段（去掉任务状态与资产 ID）。
@@ -247,7 +254,8 @@ func applyTeamShare(userId int, shared *bool, f map[string]any) string {
 	return ""
 }
 
-// CreateMySkill 新建私有 Skill（POST /user/skill）：title / prompt 必填，`{{prompt}}` 为灵感占位。
+// CreateMySkill 新建私有 Skill（POST /user/skill）。
+// 名称必填；技能指令或旧提示词模板至少有一份，否则 Agent 没有可执行的内容。
 func CreateMySkill(c *gin.Context) {
 	userId := c.GetInt("id")
 	var req userSkillPayload
@@ -255,13 +263,17 @@ func CreateMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	if req.Title == nil || req.Prompt == nil {
-		common.ApiErrorMsg(c, "请填写名称和提示词模板")
+	if req.Title == nil || strings.TrimSpace(*req.Title) == "" {
+		common.ApiErrorMsg(c, "请填写技能名称")
 		return
 	}
 	f, msg := req.fields()
 	if msg != "" {
 		common.ApiErrorMsg(c, msg)
+		return
+	}
+	if strings.TrimSpace(strField(f, "guide")) == "" && strings.TrimSpace(strField(f, "prompt")) == "" {
+		common.ApiErrorMsg(c, "请填写技能指令")
 		return
 	}
 	if msg := applyCanvasTemplate(userId, req.CanvasId, f); msg != "" {
@@ -272,10 +284,7 @@ func CreateMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, msg)
 		return
 	}
-	str := func(k string) string {
-		v, _ := f[k].(string)
-		return v
-	}
+	str := func(k string) string { return strField(f, k) }
 	nickname := ""
 	if u, err := model.GetUserById(userId); err == nil && u != nil {
 		nickname = u.Nickname
@@ -284,18 +293,21 @@ func CreateMySkill(c *gin.Context) {
 		}
 	}
 	s := &model.Skill{
-		UserId:      userId,
-		Title:       str("title"),
-		Description: str("description"),
-		AuthorName:  nickname,
-		Category:    str("category"),
-		CoverUrl:    str("cover_url"),
-		Prompt:      str("prompt"),
-		Scene:       str("scene"),
-		Howto:       str("howto"),
-		Output:      str("output"),
-		Status:      model.SkillStatusOn,
-		Graph:       str("graph"),
+		UserId:       userId,
+		Title:        str("title"),
+		Description:  str("description"),
+		AuthorName:   nickname,
+		Category:     str("category"),
+		CoverUrl:     str("cover_url"),
+		VideoUrl:     str("video_url"),
+		Prompt:       str("prompt"),
+		Guide:        str("guide"),
+		OutputFormat: str("output_format"),
+		Scene:        str("scene"),
+		Howto:        str("howto"),
+		Output:       str("output"),
+		Status:       model.SkillStatusOn,
+		Graph:        str("graph"),
 	}
 	if v, ok := f["graph_nodes"].(int); ok {
 		s.GraphNodes = v

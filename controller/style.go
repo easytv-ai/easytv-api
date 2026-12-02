@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -13,13 +14,57 @@ import (
 
 // ===== 风格库：公开 + 管理端（API.md 34）=====
 
-// styleViews 批量转响应视图。
+// styleViews 批量转响应视图，并带上作者昵称。官方行作者为「官方」。
 func styleViews(list []*model.Style, admin bool) []map[string]any {
 	out := make([]map[string]any, 0, len(list))
 	for _, item := range list {
 		out = append(out, item.View(admin))
 	}
-	return out
+	return withStyleAuthors(list, out)
+}
+
+// markStyleFavorited 登录用户补 favorited。匿名请求一律 false。
+func markStyleFavorited(c *gin.Context, list []*model.Style, views []map[string]any) {
+	set := model.StyleFavoriteSet(c.GetInt("id"), styleIDs(list))
+	for i, item := range list {
+		if i >= len(views) {
+			break
+		}
+		views[i]["favorited"] = set[item.Id]
+	}
+}
+
+func styleIDs(list []*model.Style) []int {
+	ids := make([]int, 0, len(list))
+	for _, item := range list {
+		ids = append(ids, item.Id)
+	}
+	return ids
+}
+
+// withStyleAuthors 给视图补 author。官方固定「官方」，用户风格取昵称。
+func withStyleAuthors(list []*model.Style, views []map[string]any) []map[string]any {
+	ids := make([]int, 0, len(list))
+	for _, item := range list {
+		if item.UserId > 0 {
+			ids = append(ids, item.UserId)
+		}
+	}
+	names := map[int]string{}
+	if len(ids) > 0 {
+		names = model.GetUserNicknames(ids)
+	}
+	for i, item := range list {
+		if i >= len(views) {
+			break
+		}
+		if item.UserId == 0 {
+			views[i]["author"] = "官方"
+			continue
+		}
+		views[i]["author"] = names[item.UserId]
+	}
+	return views
 }
 
 // GetPublicStyles 风格列表（GET /style?keyword=&tag=&category=&kind=）：官方已上架 + 用户已收录。
@@ -34,6 +79,7 @@ func GetPublicStyles(c *gin.Context) {
 		Tag:      strings.TrimSpace(c.Query("tag")),
 		Category: strings.TrimSpace(c.Query("category")),
 		Kind:     kind,
+		Model:    strings.TrimSpace(c.Query("model")),
 		Public:   true,
 	}
 	list, total, err := model.GetStyles(filter, parsePageInfo(c))
@@ -41,7 +87,9 @@ func GetPublicStyles(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
-	pagedResponse(c, styleViews(list, false), total)
+	views := styleViews(list, false)
+	markStyleFavorited(c, list, views)
+	pagedResponse(c, views, total)
 }
 
 // GetPublicStyleCategories 分类页签（GET /style/categories）。
@@ -71,6 +119,7 @@ func UseStyle(c *gin.Context) {
 		return
 	}
 	model.IncreaseStyleUses(id)
+	_ = model.TouchStyleRecent(c.GetInt("id"), id)
 	common.ApiSuccess(c, gin.H{"id": id, "uses": s.Uses + 1})
 }
 
@@ -84,6 +133,8 @@ type stylePayload struct {
 	Tags      *[]string `json:"tags"`
 	Category  *string   `json:"category"`
 	Kinds     *[]string `json:"kinds"`
+	Models    *[]string `json:"models"`
+	RefUrls   *[]string `json:"ref_urls"`
 	SortOrder *int      `json:"sort_order"`
 	Status    *int      `json:"status"`
 	// SourceAssetId 「定风格」来源图资产 ID，只留痕（用户侧）
@@ -141,7 +192,29 @@ func (p *stylePayload) fields() (map[string]any, string) {
 		f["tags"] = trimLimit(strings.Join(cleaned, ","), 255)
 	}
 	if p.Category != nil {
-		f["category"] = trimLimit(*p.Category, 50)
+		category := trimLimit(*p.Category, 50)
+		if !model.IsStyleCategory(category) {
+			return nil, "无效的分类"
+		}
+		f["category"] = category
+	}
+	if p.Models != nil {
+		cleaned, msg := cleanStyleModels(*p.Models)
+		if msg != "" {
+			return nil, msg
+		}
+		f["models"] = strings.Join(cleaned, ",")
+	}
+	if p.RefUrls != nil {
+		cleaned, msg := cleanStyleRefURLs(*p.RefUrls)
+		if msg != "" {
+			return nil, msg
+		}
+		raw, err := json.Marshal(cleaned)
+		if err != nil {
+			return nil, "参考图无效"
+		}
+		f["ref_urls"] = string(raw)
 	}
 	if p.Kinds != nil {
 		cleaned := []string{}
@@ -177,6 +250,49 @@ func (p *stylePayload) fields() (map[string]any, string) {
 	return f, ""
 }
 
+// cleanStyleModels 去重并限制模型标识。空数组表示全部图片模型。
+func cleanStyleModels(models []string) ([]string, string) {
+	cleaned := []string{}
+	seen := map[string]bool{}
+	for _, item := range models {
+		v := trimLimit(item, 80)
+		if v == "" || seen[v] {
+			continue
+		}
+		if strings.ContainsAny(v, ", \t") {
+			return nil, "无效的模型"
+		}
+		seen[v] = true
+		cleaned = append(cleaned, v)
+		if len(cleaned) > model.StyleModelMax {
+			return nil, "适用模型过多"
+		}
+	}
+	return cleaned, ""
+}
+
+// cleanStyleRefURLs 参考图只收 http(s) 或本站 /upload/ 地址，最多 20 张。
+func cleanStyleRefURLs(urls []string) ([]string, string) {
+	cleaned := []string{}
+	for _, item := range urls {
+		v := strings.TrimSpace(item)
+		if v == "" {
+			continue
+		}
+		if len(v) > 1000 {
+			return nil, "参考图地址过长"
+		}
+		if !strings.HasPrefix(v, "https://") && !strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "/upload/") {
+			return nil, "参考图地址无效"
+		}
+		cleaned = append(cleaned, v)
+		if len(cleaned) > model.StyleRefMax {
+			return nil, "参考图最多 20 张"
+		}
+	}
+	return cleaned, ""
+}
+
 // styleFromFields 用整理后的字段拼一条新行（创建时用）。
 func styleFromFields(f map[string]any) *model.Style {
 	str := func(k string) string {
@@ -193,6 +309,8 @@ func styleFromFields(f map[string]any) *model.Style {
 		Tags:     str("tags"),
 		Category: str("category"),
 		Kinds:    str("kinds"),
+		Models:   str("models"),
+		RefUrls:  str("ref_urls"),
 	}
 	if v, ok := f["sort_order"].(int); ok {
 		s.SortOrder = v
@@ -222,6 +340,11 @@ func adminStyleViews(list []*model.Style) []map[string]any {
 	for _, item := range list {
 		view := item.View(true)
 		view["user_nickname"] = names[item.UserId]
+		if item.UserId == 0 {
+			view["author"] = "官方"
+		} else {
+			view["author"] = names[item.UserId]
+		}
 		out = append(out, view)
 	}
 	return out

@@ -115,6 +115,8 @@ func migrateDB() error {
 		&Prompt{},
 		&PromptSource{},
 		&Style{},
+		&StyleRecent{},
+		&StyleFavorite{},
 		// 增长域（API.md 7）
 		&TrackEvent{},
 		&UserTask{},

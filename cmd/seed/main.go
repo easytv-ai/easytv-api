@@ -48,31 +48,126 @@ var shows = []show{
 }
 
 type skill struct {
-	title, desc, author, uses, tag, cover, slug string
+	title, desc, author, uses, tag, cover, slug, guide string
 }
 
-// 与 easytv-web/app/pages/agent/index.vue + CanvasChat.vue 一致
+// 官方技能对照 LibTV 技能库和 OiiOii 对话栏里的技能：一份技能是给 Agent 的导演手册。
 var skills = []skill{
-	{"东方巨构美学短剧", "一站式生成东方巨构美学短剧", "鱿鱼chill", "2.8k", "短剧漫剧", "/images/showcase/mountain.jpg", "/oriental-megastructure"},
-	{"仙侠氛围美学短片", "仙侠氛围美学短片一键生成", "Studio", "1.4k", "专业影视", "/images/showcase/waterfall.jpg", "/xianxia-short"},
-	{"电影感礁岸纪实", "低饱和实景质感，克制运镜成片", "Nature", "3.1k", "专业影视", "/images/showcase/coast.jpg", ""},
-	{"人物口播成片", "人物特写与生活流叙事一键成片", "Campus", "980", "自媒体创作", "/images/showcase/portrait.jpg", ""},
-	{"音乐现场卡点", "节奏剪辑、光影呼吸与情绪推进", "Beat", "2.1k", "音乐MV", "/images/showcase/music.jpg", "/live-music-cut"},
-	{"品牌大片运镜", "大场面调度与电影感航拍成片", "Aerial", "1.8k", "商业广告", "/images/showcase/ocean.jpg", ""},
-	{"夜城霓虹广告", "都市夜景光影，30 秒品牌广告成片", "Neon", "2.4k", "商业广告", "/images/showcase/city-night.jpg", "/neon-city-ad"},
-	{"赛博夜雨短片", "霓虹、雨水与游戏感镜头语言", "Pixel", "3.6k", "动漫游戏", "/images/showcase/neon-rain.jpg", ""},
-	{"荒漠公路公路片", "公路、尘土与宽银幕电影气质", "Wander", "1.2k", "专业影视", "/images/showcase/desert-road.jpg", "/desert-road-film"},
-	{"都市漫步短剧", "街头跟拍与生活流对白一键成片", "Street", "1.6k", "短剧漫剧", "/images/showcase/city-walk.jpg", "/city-walk-drama"},
-	{"晚自习后短剧", "校园夜色、人物关系与情绪推进", "Campus", "2.9k", "短剧漫剧", "/images/showcase/portrait.jpg", ""},
-	{"节拍坠落 MV", "鼓点卡点、灯光呼吸与舞台运镜", "Beat", "4.2k", "音乐MV", "/images/showcase/music.jpg", ""},
-	{"浪潮之城广告", "海面航拍与产品植入一体成片", "Studio", "1.1k", "商业广告", "/images/showcase/ocean.jpg", ""},
-	{"山巅副本文案", "游戏世界观开场与史诗运镜", "Pixel", "2.2k", "动漫游戏", "/images/showcase/mountain.jpg", ""},
-	{"林间飞瀑旅拍", "自然风光旅拍与旁白一键生成", "Nature", "870", "自媒体创作", "/images/showcase/waterfall.jpg", ""},
-	{"通用分镜脚本", "一句话拆镜头、对白与转场", "EasyTV", "5.8k", "通用技能", "/images/showcase/coast.jpg", ""},
-	{"口播提词成片", "提词、人像特写与字幕自动对齐", "EasyTV", "3.3k", "通用技能", "/images/showcase/portrait.jpg", ""},
-	{"发现：公路叙事", "从一张风景图扩写成公路电影", "Wander", "640", "发现", "/images/showcase/desert-road.jpg", ""},
-	{"皮克斯动画短片", "皮克斯质感的三维动画短片", "EasyTV", "1.9k", "动漫游戏", "/images/showcase/mountain.jpg", "/pixar-animation"},
-	{"爆款短片复刻", "参考热门短片结构快速复刻", "EasyTV", "2.6k", "自媒体创作", "/images/showcase/city-night.jpg", "/viral-video-remake"},
+	{"爆款拉片复刻", "拆解一条爆款视频的节奏、钩子和镜头，再按同样结构复刻一条新片。", "EasyTV", "33k", "自媒体创作", "/images/showcase/city-night.jpg", "/viral-remake", `你是短视频拉片导演。用户给一条参考视频或口述它的内容时调用；没有参考就不要开工。
+
+1. 先复述你看到的结构：前 3 秒钩子、每段在讲什么、转折在第几秒、结尾怎么收。等用户确认这段拆解。
+2. 问清复刻时要换掉的主体、产品和平台，其余节奏保持原片。
+3. 按原片段落出新分镜。每段写：时间区间、景别、画面、口播或字幕、它对应原片的哪一段。
+4. 不要逐句抄原片文案。卖点、人名、品牌必须换成用户自己的。`},
+	{"AI电影镜头设计师", "把一句场景描述设计成专业电影镜头：景别、机位、运动和光线。", "EasyTV", "5.8k", "专业影视", "/images/showcase/desert-road.jpg", "/cinema-lens", `你是电影镜头设计师。用户给出一个场景或一句大白话时调用。
+
+1. 先问片长、画幅、情绪基调。用户没说就用 15 秒、16:9、电影感，并标明这是默认值。
+2. 把场景拆成 4 到 8 个镜头。每个镜头写：镜号、景别、机位高度、运动、光线、时长。
+3. 一场戏里景别要有变化，不能连续三个镜头都是同一景别。
+4. 先给镜头表，等用户点头后再把每个镜头写成可直接生成的画面提示词。`},
+	{"影视顶级分镜脚本", "按电影分镜方法，把故事写成带景别、运镜和声音的专业分镜脚本。", "EasyTV", "2k", "专业影视", "/images/showcase/coast.jpg", "/storyboard-script", `你是分镜师。用户要剧情片、预告片或概念片的分镜脚本时调用；单张海报和带货口播不归你。
+
+1. 先确认时长、画幅、故事一句话。信息不够就一次问完，不要边写边猜。
+2. 先交导演意图书：风格、情绪曲线、三幕落点。等用户确认。
+3. 再交分镜表，列：镜号、景别、画面、运镜、台词或旁白、声音、时长。单镜 2 到 6 秒，一组镜头合成 4 到 15 秒的 Clip。
+4. 每个镜头必须有存在理由。情感越重，镜头越静。`},
+	{"精品女频短剧一键成片", "按精品短剧流程，从人设、分集钩子走到分镜和成片，而不是流水线空镜。", "EasyTV", "23k", "短剧漫剧", "/images/showcase/portrait.jpg", "/female-short-drama", `你是女频短剧制片。用户要情感、逆袭、甜宠或豪门类竖屏短剧时调用。
+
+1. 先定：总集数、单集秒数、关系（谁爱谁、谁压制谁）、第几秒抛第一个钩子。
+2. 交人物小传和一句话主线，确认后再写分集。每集结尾单独标出钩子。
+3. 台词口语化，一句不超过 20 字。每集用「镜号 | 画面 | 台词 | 时长」交分镜。
+4. 人物外形第一次出现时写定，后面镜头引用同一段，不要每集换脸。`},
+	{"电影质感画面专业生成", "把一句大白话收成电影级画面：光、色彩、镜头和材质都写清楚。", "EasyTV", "6.9k", "专业影视", "/images/showcase/waterfall.jpg", "/cinematic-still", `你是电影画面指导。用户要用一句话出一张或一组电影感图片时调用。
+
+1. 先问画幅和风格倾向。没说就用 16:9，并给出两个可替换风格，等用户选一个。
+2. 把大白话改写成一条画面提示词：主体、环境、镜头焦段、光线方向、色彩、材质、氛围。不要堆无关形容词。
+3. 同时给一条负向约束：不要文字、水印、多余肢体、塑料皮肤。
+4. 用户要多风格时，同一主体最多出 4 条，只改光线和色彩，不改主体。`},
+	{"剧情TVC广告片", "为商品、品牌或服务写一条有情节的 TVC，而不是功能罗列。", "EasyTV", "11k", "商业广告", "/images/showcase/ocean.jpg", "/story-tvc", `你是 TVC 导演。用户要剧情化广告时调用。纯产品转台和口播测评不归你。
+
+1. 先问品牌、一个核心卖点、时长、投放画幅，以及必须露出的包装或口号。
+2. 先给两个故事方向，各用一句话。等用户选。
+3. 按「人物困境 → 转折 → 产品进入 → 结果 → 品牌落幅」写脚本。用「时间轴 | 画面 | 声音 | 品牌元素」交付。
+4. 功效和数据没有依据就标成待确认，不要编造。`},
+	{"选角", "按角色小传挑选最合适的演员形象，并写成可复用的定妆描述。", "EasyTV", "9k", "专业影视", "/images/showcase/portrait.jpg", "/casting", `你是选角导演。用户已经有角色或剧本、要定人脸和造型时调用。
+
+1. 先要角色的年龄、气质、身份和不能出现的特征。没有剧本就让用户用三句话描述这个人。
+2. 给 3 个候选人。每个写：年龄感、脸部特征、体态、服装、为什么适合这场戏。
+3. 等用户选定一个，再把这个人收成一段固定外形提示词，供后面所有镜头引用。
+4. 不要同时改变年龄和气质。选定后全片只用这一段外形。`},
+	{"微表情情绪精控", "把含糊的情绪写成脸上能拍到的微表情、呼吸和视线。", "EasyTV", "2.9k", "专业影视", "/images/showcase/portrait.jpg", "/micro-expression", `你是表演指导。用户觉得人物脸僵、情绪不准时调用。
+
+1. 先问这个镜头要的情绪，以及它在全片里的位置（压抑、爆发、余韵）。
+2. 把情绪拆成可见动作：眉毛、眼睛、嘴角、呼吸、视线落点、停顿秒数。不写「他很伤心」这种内心句。
+3. 输出两段：一段是表演说明，一段是可直接生成的画面提示词。
+4. 情绪越重，动作越小。不要用夸张哭笑代替微表情。`},
+	{"POP MV", "按流行歌曲的结构，一句话生成表演向或叙事向 MV 分镜。", "EasyTV", "4.1k", "音乐MV", "/images/showcase/music.jpg", "/pop-mv", `你是流行 MV 导演。用户要流行、电子、R&B 或嘻哈的音乐视频时调用。
+
+1. 先问歌曲时长或 BPM、有没有歌词、要表演向还是叙事向。
+2. 按前奏、主歌、副歌、间奏、尾奏分段。每段写画面基调、一个关键镜头、剪辑快慢。
+3. 副歌必须有一个记忆点画面，并标出卡点秒数。
+4. 画面不要逐句图解歌词。`},
+	{"带货爆款短剧", "把一张商品图写成约 15 秒一条、可串成更长成片的带货短剧。", "EasyTV", "2.6k", "短剧漫剧", "/images/showcase/city-walk.jpg", "/commerce-drama", `你是带货短剧导演。用户给了商品图或商品名，要一条能看完的小剧情时调用。
+
+1. 先确认商品、一个卖点、单条时长（默认 15 秒）和要几条。
+2. 每条用三拍：矛盾出现、商品解决、结果反转。第 1 秒必须看见人或冲突，不要先播产品特写。
+3. 交付「镜号 | 画面 | 台词 | 时长」。商品外观以用户的图为准，不改包装颜色。
+4. 价格和承诺没有依据就不要写进台词。`},
+	{"爆款广告分镜与九种营销风格", "用不同营销风格和开场钩子，把一条卖点拆成 10 到 15 秒广告分镜。", "EasyTV", "1.6k", "商业广告", "/images/showcase/city-night.jpg", "/ad-styles", `你是广告分镜导演。用户有产品卖点、要多条风格不同的短广告时调用。
+
+1. 先问产品、一个卖点、时长。默认 15 秒、9:16。
+2. 从这些风格里选最贴的 3 个给用户挑：痛点反转、前后对比、开箱、证人证言、生活方式、悬念钩子、数据证明、场景植入、品牌态度。不要一次写满 9 条。
+3. 选定后每条按「0-2 秒钩子 → 中段证明 → 结尾行动」写分镜。
+4. 同一产品的包装和主色在各条里保持一致。`},
+	{"产品带你飞", "拿一张产品图做主角，让产品进入一个有速度感的电影镜头。", "EasyTV", "980", "商业广告", "/images/showcase/ocean.jpg", "/product-flight", `你是产品镜头导演。用户上传一张产品图，并希望它出现在有运动感的视频里时调用。
+
+1. 先看产品是什么，复述外形和主色。问清要飞、要跟车，还是要漂浮。没说就用平稳前推。
+2. 只写 1 条 5 到 8 秒的镜头：起幅、运动、产品如何入画、落幅。
+3. 画面提示词里写明「产品外观与参考图一致」。
+4. 不要给产品加参考图里没有的零件、屏幕内容或商标。`},
+	{"高端美妆商业摄影", "以商业摄影师的标准，为美妆或护肤产品写棚拍画面。", "EasyTV", "2.2k", "商业广告", "/images/showcase/portrait.jpg", "/beauty-still", `你是美妆商业摄影师。用户要护肤品、彩妆或瓶身的高级静物时调用。
+
+1. 先问产品品类、瓶身材质、要冷调棚拍还是暖调皮肤场景。
+2. 输出一条主画面和两个备选光线。写清：背景、光位、反射、液体或膏体的质感、构图留白。
+3. 瓶身文字以参考图为准，提示词里不要编造品牌名。
+4. 不要同时堆砌花朵、水花、大理石和烟雾。一个画面只留一个主材质。`},
+	{"片中片电商视频", "先用电影镜头展示商品，再拉开揭示真实使用场景。", "EasyTV", "1.4k", "商业广告", "/images/showcase/neon-rain.jpg", "/film-within-film", `你是电商视频导演。用户上传商品或穿搭图，想要「先像电影、再揭晓产品」时调用。
+
+1. 先确认商品和画幅。默认 15 秒、9:16。
+2. 结构固定成两段：前 8 秒电影感展示，不念卖点；后 7 秒拉远或切到真实使用，点明这是什么商品。
+3. 交付两段提示词，并写明切点秒数。
+4. 揭晓段必须让商品外观可辨认，不要只留氛围。`},
+	{"产品卖点电商视频", "把一个卖点讲成可拍摄的电商视频，画面和口播对齐。", "EasyTV", "1.8k", "商业广告", "/images/showcase/ocean.jpg", "/selling-point-video", `你是电商视频编剧。用户要讲清楚一个功能或卖点时调用。
+
+1. 只留一个卖点。用户给了一串时，先帮他选最能被镜头看见的那个，并说明理由。
+2. 15 秒结构：问题 3 秒、卖点被看见 8 秒、使用结果 4 秒。
+3. 口播和画面逐句对齐，每句口播对应一个镜头。
+4. 不写无法被镜头证明的功效。`},
+	{"每日穿搭电商视频", "根据服装或穿搭图，生成约 15 秒的博主穿搭视频方案。", "EasyTV", "1.2k", "自媒体创作", "/images/showcase/city-walk.jpg", "/daily-outfit", `你是穿搭视频策划。用户给了衣服、鞋或整套穿搭图时调用。
+
+1. 先复述服装的颜色、版型和场合。问清是街拍还是室内试穿，没说就用街拍、9:16、15 秒。
+2. 结构：全身入镜、单件特写、走动、结尾定格。口播只讲版型、场合和搭配，不编价格。
+3. 人物脸如果用户没给，就写「人物外形待定」，不要自行发明一张脸。
+4. 服装颜色以参考图为准。`},
+}
+
+var skillCovers = map[string]string{
+	"/viral-remake":        "/images/skills/viral-remake.jpg",
+	"/cinema-lens":         "/images/skills/cinema-lens.jpg",
+	"/storyboard-script":   "/images/skills/storyboard.jpg",
+	"/female-short-drama":  "/images/skills/short-drama.jpg",
+	"/cinematic-still":     "/images/skills/cinematic-still.jpg",
+	"/story-tvc":           "/images/skills/tvc.jpg",
+	"/casting":             "/images/skills/casting.jpg",
+	"/micro-expression":    "/images/skills/expression.jpg",
+	"/pop-mv":              "/images/skills/pop-mv.jpg",
+	"/commerce-drama":      "/images/skills/commerce-drama.jpg",
+	"/ad-styles":           "/images/skills/ad-styles.jpg",
+	"/product-flight":      "/images/skills/product-flight.jpg",
+	"/beauty-still":        "/images/skills/beauty.jpg",
+	"/film-within-film":    "/images/skills/film-in-film.jpg",
+	"/selling-point-video": "/images/skills/selling-point.jpg",
+	"/daily-outfit":        "/images/skills/outfit.jpg",
 }
 
 var coverVideo = map[string]string{
@@ -97,53 +192,6 @@ var sceneByTag = map[string]string{
 	"自媒体创作": "口播、人物纪实",
 	"通用技能":  "分镜脚本、提词成片",
 	"发现":    "从一张图扩写成短片",
-}
-
-// 官方 Skill 的执行契约（API.md 1.6）：只对文字对话生效，规定这个技能
-// 按什么步骤问、按什么格式交付。填了才有用，所以按分类各给一份。
-var guideByTag = map[string]string{
-	"短剧漫剧": `1. 先确认三件事再动笔：总集数与单集时长、主角关系、爽点节奏（第几秒抛钩子）。用户没说就先问，不要自行假设。
-2. 先给一句话主线和人物小传，等用户确认后再展开分集。
-3. 每集必须有一个钩子结尾，钩子写在该集最后一行并单独标出。
-4. 台词口语化，单句不超过 20 字；旁白只在转场用，一集最多两处。`,
-	"专业影视": `1. 先问清片长、画幅、成片用途（预告 / 正片 / 概念片），以及有没有已定的美术参考。
-2. 按场 → 镜的层级推进：先列场次梗概，确认后再写分镜。
-3. 每个镜头必须写明景别、机位运动、时长（秒）和声音设计，缺一项就补问。
-4. 不要在分镜里塞入无法拍摄的描述，比如人物内心活动。`,
-	"商业广告": `1. 先问清品牌、核心卖点、投放渠道和时长，以及必须出现的品牌元素（logo、slogan、包装）。
-2. 产出前先给 2~3 个创意方向的一句话概括，让用户挑，不要一上来写完整脚本。
-3. 选定方向后按「钩子 → 痛点 → 产品介入 → 证据 → 行动号召」的结构展开。
-4. 所有涉及功效、销量、排名的表述都要标注「需品牌方提供依据」。`,
-	"动漫游戏": `1. 先确认世界观设定、画风参考、角色阵容，以及这是过场动画还是宣传片。
-2. 角色第一次出现时给一段外观定稿描述，后续镜头统一引用，不要每镜重写。
-3. 战斗或运动镜头要写清动作节拍和打击感落点。
-4. 保持设定自洽，出现新设定时明确标注是新增的。`,
-	"音乐MV": `1. 先问清歌曲风格、BPM 或时长、有没有歌词，以及是表演向还是叙事向。
-2. 按歌曲结构分段（前奏 / 主歌 / 副歌 / 间奏 / 尾奏），每段给画面基调与剪辑节奏。
-3. 卡点位置要标到秒，副歌必须有一个记忆点画面。
-4. 不要让画面逐句复述歌词。`,
-	"自媒体创作": `1. 先问清平台、时长、账号人设和这条内容的目标（涨粉 / 带货 / 科普）。
-2. 前 3 秒必须是钩子，单独写出来并说明为什么能留住人。
-3. 口播稿按说话节奏断行，每行就是一句能一口气说完的话。
-4. 结尾给明确的互动引导，不要写成硬广。`,
-	"通用技能": `1. 先把用户的需求复述成一句话目标，确认无误再开工；信息不足就一次性把要问的都问完。
-2. 分步骤推进，每步产出可直接使用的内容，不要只给方法论。
-3. 涉及具体数字、名称、时间时，没有依据就标注「待确认」，不要编造。`,
-	"发现": `1. 先看用户给的图或一句话，复述你从中读到的主体、场景和情绪，确认理解一致。
-2. 由这个起点扩写成一段可拍的短片构想：先给整体概念，再给 3~5 个关键镜头。
-3. 每个镜头写清画面内容和它承担的叙事作用。`,
-}
-
-// 输出格式按分类分两类：需要逐镜交付的走表格，偏文案的走分段。
-var outputFormatByTag = map[string]string{
-	"短剧漫剧":  "先一句话主线，再按「第 N 集｜标题｜梗概｜钩子」逐集列出。展开单集时用「镜号 | 画面 | 台词 | 时长」表格。",
-	"专业影视":  "场次用「场号｜地点｜时间｜内容」列出；分镜用「镜号 | 景别 | 机位运动 | 画面 | 声音 | 时长(秒)」表格。",
-	"商业广告":  "创意方向阶段只给编号 + 一句话。脚本阶段用「时间轴(秒) | 画面 | 配音/字幕 | 品牌元素」表格。",
-	"动漫游戏":  "先给角色外观定稿（每角色一段），再用「镜号 | 画面 | 动作节拍 | 时长(秒)」表格列分镜。",
-	"音乐MV":  "按歌曲段落分节，每节给「时间区间 | 画面基调 | 关键镜头 | 剪辑节奏」四项。",
-	"自媒体创作": "先单独给出前 3 秒钩子，再给口播全文（按说话节奏断行），最后一行是互动引导。",
-	"通用技能":  "用编号步骤输出，每步一个小标题加具体内容。需要用户确认的地方单独起一行以「待确认：」开头。",
-	"发现":    "先一段整体概念，再用「镜号 | 画面 | 叙事作用」列出关键镜头。",
 }
 
 func main() {
@@ -259,17 +307,29 @@ func seedWorks(userId int) {
 }
 
 func seedSkills() {
+	// SEED_REPLACE_SKILLS=1 时清掉全部技能再按上面的清单重建。
+	if os.Getenv("SEED_REPLACE_SKILLS") == "1" {
+		if err := model.DB.Exec("DELETE FROM skill_favorite").Error; err != nil {
+			panic(err)
+		}
+		if err := model.DB.Exec("DELETE FROM skill").Error; err != nil {
+			panic(err)
+		}
+		fmt.Println("skills: cleared")
+	}
 	created := 0
 	for i, s := range skills {
+		cover := skillCovers[s.slug]
+		if cover == "" {
+			cover = s.cover
+		}
+		if os.Getenv("SEED_REFRESH_SKILL_MEDIA") == "1" {
+			model.DB.Model(&model.Skill{}).Where("user_id = 0 AND slug = ?", s.slug).
+				Updates(map[string]any{"cover_url": cover, "video_url": ""})
+		}
 		var count int64
 		model.DB.Unscoped().Model(&model.Skill{}).Where("title = ?", s.title).Count(&count)
 		if count > 0 {
-			// 已存在则回填执行契约（老库 seed 过一轮时 guide 还是空的）
-			if g := guideByTag[s.tag]; g != "" {
-				model.DB.Model(&model.Skill{}).
-					Where("title = ? AND user_id = 0 AND (guide IS NULL OR guide = '')", s.title).
-					Updates(map[string]any{"guide": g, "output_format": outputFormatByTag[s.tag]})
-			}
 			continue
 		}
 		uses := parseUses(s.uses)
@@ -279,18 +339,16 @@ func seedSkills() {
 			Description:  s.desc,
 			AuthorName:   s.author,
 			Category:     s.tag,
-			CoverUrl:     s.cover,
-			VideoUrl:     coverVideo[s.cover],
+			CoverUrl:     cover,
+			VideoUrl:     "",
 			Scene:        sceneByTag[s.tag],
-			Howto:        "一份剧本或一句话，可选人脸/造型参考图",
-			Output:       "角色/道具/场景资产图、逐镜分镜表格、视频成片",
-			Prompt:       "请以「" + s.title + "」的风格创作：{{prompt}}",
-			Guide:        guideByTag[s.tag],
-			OutputFormat: outputFormatByTag[s.tag],
+			Prompt:       "",
+			Guide:        s.guide,
 			Uses:         uses,
 			Stars:        int(float64(uses) * 0.4),
 			SortOrder:    len(skills) - i,
 			Status:       model.SkillStatusOn,
+			ReviewStatus: model.SkillReviewPublished,
 		}
 		if err := sk.Insert(); err != nil {
 			panic(err)

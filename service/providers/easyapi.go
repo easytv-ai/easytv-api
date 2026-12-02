@@ -806,6 +806,86 @@ func imageTaskRefs(task *model.GenerationTask) (refs []*model.Asset, mask *model
 	return refs, mask, nil
 }
 
+// stylePresetImageURLs 任务套了风格库时，取出仍可用的参考图地址。
+// 风格不存在、已下架或不是本人的私有风格时不送参考图，提示词片段仍由创作台拼好。
+func stylePresetImageURLs(task *model.GenerationTask) []string {
+	id, ok := parseParams(task.Params).intVal("style_preset")
+	if !ok || id <= 0 {
+		return nil
+	}
+	s, err := model.GetStyleById(id)
+	if err != nil || !model.CanUseStyle(s, task.UserId) {
+		return nil
+	}
+	return s.RefURLList()
+}
+
+// appendStyleRefFiles 把风格参考图读成编辑接口的文件，总数不超过 imageRefMax。单张失败则整单失败。
+func appendStyleRefFiles(files *[]ImageFile, urls []string) error {
+	for _, raw := range urls {
+		if len(*files) >= imageRefMax {
+			return nil
+		}
+		file, err := readRemoteImageURL(raw)
+		if err != nil {
+			return err
+		}
+		*files = append(*files, file)
+	}
+	return nil
+}
+
+// appendStyleRefURLs 把风格参考图接到 generations 的图片地址后面，总数不超过 imageRefMax。
+func appendStyleRefURLs(urls []string, extra []string) []string {
+	for _, raw := range extra {
+		if len(urls) >= imageRefMax {
+			break
+		}
+		v := strings.TrimSpace(raw)
+		if v != "" {
+			urls = append(urls, v)
+		}
+	}
+	return urls
+}
+
+// readRemoteImageURL 读一张风格参考图。本地 /upload/ 走磁盘，公网地址下载。
+func readRemoteImageURL(raw string) (ImageFile, error) {
+	name := path.Base(strings.TrimSpace(raw))
+	if i := strings.IndexAny(name, "?#"); i >= 0 {
+		name = name[:i]
+	}
+	if name == "" || name == "." || name == "/" {
+		name = "style-ref.png"
+	}
+	var r io.ReadCloser
+	if key, ok := localUploadKey(raw); ok {
+		if strings.Contains(key, "..") {
+			return ImageFile{}, errors.New("无效的风格参考图地址")
+		}
+		f, err := os.Open(filepath.Join(service.UploadDir, filepath.FromSlash(key)))
+		if err != nil {
+			return ImageFile{}, fmt.Errorf("读取风格参考图失败：%v", err)
+		}
+		r = f
+	} else {
+		body, err := openResult(raw)
+		if err != nil {
+			return ImageFile{}, fmt.Errorf("读取风格参考图失败：%v", err)
+		}
+		r = body
+	}
+	defer r.Close()
+	data, err := io.ReadAll(io.LimitReader(r, imageRefMaxBytes+1))
+	if err != nil {
+		return ImageFile{}, err
+	}
+	if len(data) > imageRefMaxBytes {
+		return ImageFile{}, fmt.Errorf("风格参考图超过 %d MB", imageRefMaxBytes>>20)
+	}
+	return ImageFile{Name: name, Data: data}, nil
+}
+
 // readAssetImage 读素材字节（edits 表单上传用）：本地存储读盘，绝对地址下载。
 func readAssetImage(a *model.Asset) (ImageFile, error) {
 	name := path.Base(a.Url)
@@ -875,16 +955,22 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 		_ = service.FailTask(task.Id, err.Error())
 		return
 	}
+	styleURLs := stylePresetImageURLs(task)
+	if mask != nil {
+		// 局部修改只对原图和蒙版有意义，风格参考图不插进去
+		styleURLs = nil
+	}
 	quality := imageQuality(model.InferImageInput(task.Model), params)
 	var url, b64 string
 	switch {
-	case len(refs) == 0 && mask != nil:
+	case len(refs) == 0 && len(styleURLs) == 0 && mask != nil:
 		err = errors.New("局部修改缺少原图")
-	case len(refs) == 0 || mode == model.ImageInputNone:
-		// 不支持参考图的模型：用户直接提交的参考图在创建接口已拒绝，走到这里的只有主体库并入的参考图，保留提示词里的主体描述
+	case len(refs) == 0 && len(styleURLs) == 0 || mode == model.ImageInputNone:
+		// 不支持参考图的模型：用户直接提交的参考图在创建接口已拒绝，走到这里的只有主体库并入的参考图，保留提示词里的主体描述。
+		// 风格库的参考图同样不送，提示词里已经拼了风格片段。
 		url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, nil, schemaScalars(params))
 	case mode == model.ImageInputEdits:
-		files := make([]ImageFile, 0, len(refs))
+		files := make([]ImageFile, 0, len(refs)+len(styleURLs))
 		for _, a := range refs {
 			f, readErr := readAssetImage(a)
 			if readErr != nil {
@@ -892,6 +978,9 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 				break
 			}
 			files = append(files, f)
+		}
+		if err == nil {
+			err = appendStyleRefFiles(&files, styleURLs)
 		}
 		var maskFile *ImageFile
 		if err == nil && mask != nil {
@@ -910,7 +999,7 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 			url, b64, err = p.EditImage(task.Model, task.Prompt, size, quality, files, maskFile, schemaScalars(params))
 		}
 	default:
-		urls := make([]string, 0, len(refs))
+		urls := make([]string, 0, len(refs)+len(styleURLs))
 		for _, a := range refs {
 			refUrl, urlErr := gatewayAssetUrl(a)
 			if urlErr != nil {
@@ -918,6 +1007,9 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 				break
 			}
 			urls = append(urls, refUrl)
+		}
+		if err == nil {
+			urls = appendStyleRefURLs(urls, styleURLs)
 		}
 		if err == nil && mask != nil {
 			err = fmt.Errorf("模型 %s 不支持蒙版局部修改，请换 gpt-image 系模型", task.Model)

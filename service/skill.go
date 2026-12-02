@@ -6,14 +6,17 @@ import (
 	"easytv-api/model"
 )
 
-// SkillGuideMaxChars 执行规则与输出格式各自的长度上限。
-// 契约整段会挤占上下文，太长反而把用户真正的需求顶出窗口。
-const SkillGuideMaxChars = 4000
+// SkillPromptMaxChars 旧提示词模板的长度上限（按字符，不按字节）。
+const SkillPromptMaxChars = 4000
 
-// ApplySkillGuide 把技能声明的执行规则与输出格式拼到提示词最前面。
+// SkillGuideMaxChars 技能指令的长度上限。
+// 指令是一整份 Markdown 手册，要装得下分镜流程；列类型用 mediumtext。
+const SkillGuideMaxChars = 30000
+
+// ApplySkillGuide 把技能指令与旧的输出格式拼到提示词最前面。
 //
 // 调用方负责只对文本任务使用：图片 / 视频的提示词直接送进模型，
-// 混入「按以下步骤执行」这类指令只会把画面带偏。
+// 混入导演流程只会把画面带偏。
 func ApplySkillGuide(s *model.Skill, prompt string) string {
 	if s == nil {
 		return prompt
@@ -25,7 +28,7 @@ func ApplySkillGuide(s *model.Skill, prompt string) string {
 	}
 	var b strings.Builder
 	if guide != "" {
-		b.WriteString("【执行规则】\n")
+		b.WriteString("【技能指令】\n")
 		b.WriteString(guide)
 		b.WriteString("\n\n")
 	}
