@@ -263,6 +263,8 @@ func AdminImportGatewayModels(c *gin.Context) {
 	var req struct {
 		Models    []gatewayModelImportItem `json:"models"`
 		AutoPromo *bool                    `json:"auto_promo"`
+		// Reprice 显式按网关新规则重算已有模型价格（默认 false 保留运营手填价）。
+		Reprice *bool `json:"reprice"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -279,6 +281,7 @@ func AdminImportGatewayModels(c *gin.Context) {
 	}
 
 	autoPromo := req.AutoPromo == nil || *req.AutoPromo
+	reprice := req.Reprice != nil && *req.Reprice
 	created, updated, skipped, promoted := 0, 0, 0, 0
 	skippedModels := make([]string, 0)
 	promotedModels := make([]string, 0)
@@ -318,6 +321,17 @@ func AdminImportGatewayModels(c *gin.Context) {
 			}
 			if factors := strings.TrimSpace(m.PriceFactors); factors != "" && factors != old.PriceFactors {
 				fields["price_factors"] = factors
+			}
+			// 显式重算：覆盖单价/单位/分档（运营确认后才走这里），不动会员价/促销/状态。
+			if reprice && m.PointsPerUnit > 0 {
+				fields["points_per_unit"] = m.PointsPerUnit
+				fields["unit"] = unit
+				if res := model.NormalizeResolutions(m.Resolutions); res != "" {
+					fields["resolutions"] = res
+				}
+				if factors := strings.TrimSpace(m.PriceFactors); factors != "" {
+					fields["price_factors"] = factors
+				}
 			}
 			if len(fields) > 0 {
 				_ = model.UpdateModelPriceFields(old.Id, fields)
@@ -377,6 +391,7 @@ func AdminGatewayBalance(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{
 		"remain_usd":    b.RemainUSD,
 		"used_usd":      b.UsedUSD,
+		"used_known":    b.UsedKnown,
 		"unlimited":     b.Unlimited,
 		"source":        b.Source,
 		"fetched_at":    b.FetchedAt,

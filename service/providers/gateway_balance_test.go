@@ -53,7 +53,7 @@ func TestFetchGatewayBalanceUnlimitedToken(t *testing.T) {
 
 func TestFetchGatewayAccountBalance(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/user/self" {
+		if r.URL.Path != "/user/quota" {
 			w.WriteHeader(404)
 			return
 		}
@@ -65,10 +65,26 @@ func TestFetchGatewayAccountBalance(t *testing.T) {
 	}))
 	defer srv.Close()
 	b, err := FetchGatewayAccountBalance(srv.URL+"/", "at-1", "7")
-	if err != nil || b.RemainUSD != -0.81 || b.UsedUSD != 134420 || b.Source != "account" || b.Unlimited {
+	if err != nil || b.RemainUSD != -0.81 || b.UsedUSD != 134420 || b.Source != "account" || b.Unlimited || !b.UsedKnown {
 		t.Fatalf("账户余额按 500000 quota = $1 换算，允许负数：%+v %v", b, err)
 	}
 	if _, err := FetchGatewayAccountBalance(srv.URL, "bad", "7"); err == nil || !strings.Contains(err.Error(), "未登录") {
 		t.Fatalf("鉴权失败要带上网关原话：%v", err)
+	}
+}
+
+// TestFetchGatewayAccountBalanceYuanOnly 最新接口只回 balance_yuan 时按汇率折美元；缺 used 标记不可信。
+func TestFetchGatewayAccountBalanceYuanOnly(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user/quota" {
+			w.WriteHeader(404)
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"data":{"quota":1000000,"balance_yuan":14.6}}`))
+	}))
+	defer srv.Close()
+	b, err := FetchGatewayAccountBalance(srv.URL, "at", "7")
+	if err != nil || b.RemainUSD != 2 || b.UsedKnown {
+		t.Fatalf("quota 优先、缺 used 应 UsedKnown=false：%+v %v", b, err)
 	}
 }

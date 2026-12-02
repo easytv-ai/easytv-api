@@ -24,7 +24,9 @@ type GatewayBalance struct {
 	UsedUSD float64 `json:"used_usd"`
 	// Unlimited sk 令牌不限额：账单接口只回占位值，看不到账户余额（要配系统访问令牌走账户接口）
 	Unlimited bool `json:"unlimited"`
-	// Source account = 网关账户（/api/user/self）；token = sk 令牌账单接口
+	// UsedKnown 累计用量是否可信（账户接口缺 used 字段时为 false，前端显示 —）
+	UsedKnown bool `json:"used_known"`
+	// Source account = 网关账户（/user/quota）；token = sk 令牌账单接口
 	Source    string `json:"source"`
 	FetchedAt int64  `json:"fetched_at"`
 }

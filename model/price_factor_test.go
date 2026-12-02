@@ -54,3 +54,49 @@ func TestScalePoints(t *testing.T) {
 		t.Fatalf("zero = %d", got)
 	}
 }
+
+// TestImageChargeFactor 图片输出尺寸档 + 输入图数量倍率（加法而非连乘）。
+func TestImageChargeFactor(t *testing.T) {
+	p := &ModelPrice{PriceFactors: `{"image_input_ratio":0.08,"image_output_tier":{"1K":1,"2K":2}}`}
+	if got := p.ImageChargeFactor("1K", 0); got != 1 {
+		t.Fatalf("1K no input = %v", got)
+	}
+	if got := p.ImageChargeFactor("2K", 0); got != 2 {
+		t.Fatalf("2K = %v", got)
+	}
+	if got := p.ImageChargeFactor("1K", 2); math.Abs(got-1.16) > 1e-9 {
+		t.Fatalf("1K + 2 inputs = %v", got)
+	}
+	if got := p.ImageChargeFactor("2048x2048", 1); math.Abs(got-2.08) > 1e-9 {
+		t.Fatalf("2K size + 1 input = %v", got)
+	}
+	if got := (&ModelPrice{}).ImageChargeFactor("2K", 3); got != 1 {
+		t.Fatalf("empty = %v", got)
+	}
+}
+
+// TestChargeFactorForTaskMedia 参考图与输出音频倍率。
+func TestChargeFactorForTaskMedia(t *testing.T) {
+	p := &ModelPrice{PriceFactors: `{"resolution":{"720P":1},"reference_image_ratio":1.1,"audio_output_ratio":1.333333}`}
+	if got := p.ChargeFactorForTask("720P", 5, false, 0, true, false); math.Abs(got-1.1) > 1e-9 {
+		t.Fatalf("reference image = %v", got)
+	}
+	if got := p.ChargeFactorForTask("720P", 5, false, 0, false, true); math.Abs(got-1.333333) > 1e-6 {
+		t.Fatalf("audio output = %v", got)
+	}
+	if got := p.ChargeFactorForTask("720P", 5, false, 0, true, true); math.Abs(got-1.1*1.333333) > 1e-6 {
+		t.Fatalf("both = %v", got)
+	}
+}
+
+func TestNormalizePriceImageTier(t *testing.T) {
+	cases := map[string]string{"1k": "1K", "2k": "2K", "1024x1024": "1K", "2048*2048": "2K", "": "1K", "4k": "2K"}
+	for in, want := range cases {
+		if got := NormalizePriceImageTier(in, 0, 0); got != want {
+			t.Fatalf("%q = %q, want %q", in, got, want)
+		}
+	}
+	if got := NormalizePriceImageTier("", 2048, 2048); got != "2K" {
+		t.Fatalf("width/height 2K = %q", got)
+	}
+}

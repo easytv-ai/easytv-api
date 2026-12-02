@@ -372,8 +372,8 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 	if count < 1 {
 		count = 1
 	}
-	// 分段配音（API.md 25.1）：每段各调一次 TTS，按段数计费
-	if taskType == model.TaskTypeAudio {
+	// 分段配音（API.md 25.1）：按次计费的旧音频模型按段数放大；按秒计费时秒数已含分段，不再乘段数。
+	if taskType == model.TaskTypeAudio && price.Unit != model.PriceUnitSecond {
 		if segs, ok := params["segments"].([]any); ok && len(segs) > count {
 			count = len(segs)
 		}
@@ -390,23 +390,131 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 		if edit, _ := params["edit"].(string); edit == "upscale" {
 			return upscaleBillPoints(unitPrice, paramInt(params, "width", 0), paramInt(params, "height", 0), paramInt(params, "scale", 2), count), price, nil
 		}
+		// 表达式分档：输出尺寸档 + 输入图片数量。
+		inputImages := countInputImages(inputsJSON)
+		tier := model.NormalizePriceImageTier(paramString(params, "size"), paramInt(params, "width", 0), paramInt(params, "height", 0))
+		factor := price.ImageChargeFactor(tier, inputImages)
+		return model.ScalePoints(unitPrice*count, factor), price, nil
 	}
 	seconds := 0
 	units := count
 	if price.Unit == model.PriceUnitSecond {
-		seconds = paramInt(params, "duration", 5)
+		seconds = paramInt(params, "duration", 0)
 		if seconds < 1 {
-			seconds = 5
+			seconds = audioOrVideoSeconds(taskType, params)
 		}
 		units = seconds * count
 	}
 	hasVideo := inputsHaveReferenceVideo(inputsJSON)
+	hasImage := countInputImages(inputsJSON) > 0 || inputsHaveRole(inputsJSON, "first_frame")
+	hasAudioOut := paramBool(params, "audio") || paramBool(params, "generate_audio")
 	inputSeconds := 0
 	if hasVideo && price.NeedsReferenceSeconds() {
 		inputSeconds = referenceVideoSeconds(inputsJSON)
 	}
-	factor := price.ChargeFactor(paramString(params, "resolution"), seconds, hasVideo, inputSeconds)
+	factor := price.ChargeFactorForTask(paramString(params, "resolution"), seconds, hasVideo, inputSeconds, hasImage, hasAudioOut)
 	return model.ScalePoints(unitPrice*units, factor), price, nil
+}
+
+// WithAudioDuration 音频任务缺 duration 时按文本/分段估算秒数写回 params，
+// 让按秒计费的预扣与前端估算同源（单段 TTS 的文本在 task.Prompt，不在 params）。
+func WithAudioDuration(paramsJSON, prompt string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(paramsJSON), &m) != nil || m == nil {
+		m = map[string]any{}
+	}
+	if _, ok := m["duration"]; ok {
+		return paramsJSON
+	}
+	withText := map[string]any{}
+	for k, v := range m {
+		withText[k] = v
+	}
+	withText["text"] = prompt
+	m["duration"] = audioOrVideoSeconds(model.TaskTypeAudio, withText)
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+// audioOrVideoSeconds 缺 duration 时的秒数兜底：音频按文本/分段估算，视频默认 5。
+func audioOrVideoSeconds(taskType string, params map[string]any) int {
+	if taskType != model.TaskTypeAudio {
+		return 5
+	}
+	if segs, ok := params["segments"].([]any); ok && len(segs) > 0 {
+		total := 0.0
+		for i, s := range segs {
+			m, _ := s.(map[string]any)
+			text, _ := m["text"].(string)
+			total += float64(len([]rune(strings.TrimSpace(text)))) / 4.0
+			if i < len(segs)-1 {
+				pause := 0.35
+				if p, ok := m["pause"].(float64); ok && p > 0 {
+					pause = p
+				}
+				total += pause
+			}
+		}
+		if n := int(math.Ceil(total)); n >= 1 {
+			return n
+		}
+		return 1
+	}
+	if text, _ := params["text"].(string); strings.TrimSpace(text) != "" {
+		if n := int(math.Ceil(float64(len([]rune(strings.TrimSpace(text)))) / 4.0)); n >= 1 {
+			return n
+		}
+		return 1
+	}
+	return 5
+}
+
+func paramBool(params map[string]any, key string) bool {
+	switch v := params[key].(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true") || v == "1"
+	case float64:
+		return v != 0
+	}
+	return false
+}
+
+// countInputImages 统计输入素材里的图片张数（参考图/首帧/风格等角色都算输入图）。
+func countInputImages(inputsJSON string) int {
+	var inputs []struct {
+		Role string `json:"role"`
+	}
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil {
+		return 0
+	}
+	n := 0
+	for _, in := range inputs {
+		role := strings.ToLower(strings.TrimSpace(in.Role))
+		if role == "reference_video" || role == "reference_audio" {
+			continue
+		}
+		if role != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func inputsHaveRole(inputsJSON, role string) bool {
+	var inputs []struct {
+		Role string `json:"role"`
+	}
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil {
+		return false
+	}
+	for _, in := range inputs {
+		if strings.EqualFold(strings.TrimSpace(in.Role), role) {
+			return true
+		}
+	}
+	return false
 }
 
 // referenceVideoSeconds 参考视频的秒数合计，四舍五入到整数秒。没有时长记 0，不拿一个假秒数去加价。

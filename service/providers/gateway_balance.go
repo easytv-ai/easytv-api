@@ -14,8 +14,8 @@ import (
 	"easytv-api/setting"
 )
 
-// 网关余额（API.md 38）。网关提供 OpenAI 兼容的账单接口，两条路：
-//   - 账户：GET {控制台}/api/user/self，头 Authorization: Bearer <系统访问令牌> + EasyAPI-User: <用户 id>，
+// 网关余额（API.md 38）。两条路：
+//   - 账户：GET {网关}/user/quota（最新账户额度接口），头 Authorization: Bearer <系统访问令牌> + EasyAPI-User: <用户 id>，
 //     data.quota = 剩余、data.used_quota = 累计用量（quota 单位，500000 = $1）。这是会欠费的那个数。
 //   - 令牌：GET /v1/dashboard/billing/subscription（hard_limit_usd）+ /billing/usage（total_usage 美分）。
 //     sk 令牌不限额时 hard_limit_usd 固定回 100000000，看不到账户余额，只能报 unlimited。
@@ -38,9 +38,9 @@ func init() {
 	}
 }
 
-// FetchGatewayAccountBalance 用控制台系统访问令牌查网关账户余额（/api/user/self）。
+// FetchGatewayAccountBalance 用系统访问令牌查网关账户余额（最新 /user/quota）。
 func FetchGatewayAccountBalance(consoleUrl, accessToken, userId string) (service.GatewayBalance, error) {
-	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(consoleUrl, "/")+"/api/user/self", nil)
+	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(consoleUrl, "/")+"/user/quota", nil)
 	if err != nil {
 		return service.GatewayBalance{}, err
 	}
@@ -57,14 +57,16 @@ func FetchGatewayAccountBalance(consoleUrl, accessToken, userId string) (service
 		return service.GatewayBalance{}, err
 	}
 	if res.StatusCode >= 400 {
-		return service.GatewayBalance{}, gatewayCallError(res.StatusCode, "/api/user/self", gatewayErrorMessage(raw))
+		return service.GatewayBalance{}, gatewayCallError(res.StatusCode, "/user/quota", gatewayErrorMessage(raw))
 	}
 	var body struct {
 		Success bool   `json:"success"`
 		Message string `json:"message"`
 		Data    struct {
-			Quota     float64 `json:"quota"`
-			UsedQuota float64 `json:"used_quota"`
+			Quota       *float64 `json:"quota"`
+			UsedQuota   *float64 `json:"used_quota"`
+			BalanceYuan *float64 `json:"balance_yuan"`
+			UsedYuan    *float64 `json:"used_yuan"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
@@ -77,11 +79,22 @@ func FetchGatewayAccountBalance(consoleUrl, accessToken, userId string) (service
 		}
 		return service.GatewayBalance{}, errors.New("网关账户查询失败：" + msg)
 	}
-	return service.GatewayBalance{
-		RemainUSD: body.Data.Quota / gatewayQuotaPerUSD,
-		UsedUSD:   body.Data.UsedQuota / gatewayQuotaPerUSD,
-		Source:    "account",
-	}, nil
+	out := service.GatewayBalance{Source: "account", UsedKnown: body.Data.UsedQuota != nil || body.Data.UsedYuan != nil}
+	if body.Data.Quota != nil {
+		out.RemainUSD = *body.Data.Quota / gatewayQuotaPerUSD
+	} else if body.Data.BalanceYuan != nil {
+		if rate := setting.GetPricingUsdRate(); rate > 0 {
+			out.RemainUSD = *body.Data.BalanceYuan / rate
+		}
+	}
+	if body.Data.UsedQuota != nil {
+		out.UsedUSD = *body.Data.UsedQuota / gatewayQuotaPerUSD
+	} else if body.Data.UsedYuan != nil {
+		if rate := setting.GetPricingUsdRate(); rate > 0 {
+			out.UsedUSD = *body.Data.UsedYuan / rate
+		}
+	}
+	return out, nil
 }
 
 // FetchGatewayBalance 用 sk 令牌查令牌额度与累计用量（账单接口）。
@@ -107,6 +120,7 @@ func FetchGatewayBalance(baseUrl, apiKey string) (service.GatewayBalance, error)
 	raw, err = p.doRaw(http.MethodGet, fmt.Sprintf("/v1/dashboard/billing/usage?start_date=%s&end_date=%s", start.Format("2006-01-02"), end.Format("2006-01-02")), nil, "")
 	if err == nil && json.Unmarshal(raw, &usage) == nil {
 		out.UsedUSD = usage.TotalUsage / 100
+		out.UsedKnown = true
 	}
 	if sub.HardLimitUSD >= gatewayUnlimitedSentinel {
 		out.Unlimited = true

@@ -13,11 +13,16 @@ import (
 // video_input_add_seconds > 0 时，参考视频倍率是 (1 + 该值/秒数) × video_input[分辨率]，对应网关表达式 1 + N/seconds。
 // video_input_bill_seconds 为真时，参考视频不另乘倍率：计费秒数 = 输出秒数 + 参考视频秒数，单价仍按输出分辨率。万相 3.0 走这条。
 type PriceFactorTable struct {
-	Resolution            map[string]float64 `json:"resolution,omitempty"`
-	VideoInput            map[string]float64 `json:"video_input,omitempty"`
-	VideoInputRatio       float64            `json:"video_input_ratio,omitempty"`
-	VideoInputAddSeconds  float64            `json:"video_input_add_seconds,omitempty"`
-	VideoInputBillSeconds bool               `json:"video_input_bill_seconds,omitempty"`
+	Resolution               map[string]float64 `json:"resolution,omitempty"`
+	VideoInput               map[string]float64 `json:"video_input,omitempty"`
+	VideoInputRatio          float64            `json:"video_input_ratio,omitempty"`
+	VideoInputAddSeconds     float64            `json:"video_input_add_seconds,omitempty"`
+	VideoInputBillSeconds    bool               `json:"video_input_bill_seconds,omitempty"`
+	ReferenceImageRatio      float64            `json:"reference_image_ratio,omitempty"`
+	ReferenceImageAddSeconds float64            `json:"reference_image_add_seconds,omitempty"`
+	AudioOutputRatio         float64            `json:"audio_output_ratio,omitempty"`
+	ImageInputRatio          float64            `json:"image_input_ratio,omitempty"`
+	ImageOutputTier          map[string]float64 `json:"image_output_tier,omitempty"`
 }
 
 // ParsePriceFactors 解析定价上的倍率表；没有有效倍率时返回 nil。
@@ -33,7 +38,7 @@ func (p *ModelPrice) ParsePriceFactors() *PriceFactorTable {
 	if json.Unmarshal([]byte(raw), &table) != nil {
 		return nil
 	}
-	if len(table.Resolution) == 0 && len(table.VideoInput) == 0 && table.VideoInputRatio <= 0 && table.VideoInputAddSeconds <= 0 && !table.VideoInputBillSeconds {
+	if len(table.Resolution) == 0 && len(table.VideoInput) == 0 && table.VideoInputRatio <= 0 && table.VideoInputAddSeconds <= 0 && !table.VideoInputBillSeconds && table.ReferenceImageRatio <= 0 && table.ReferenceImageAddSeconds <= 0 && table.AudioOutputRatio <= 0 && table.ImageInputRatio <= 0 && len(table.ImageOutputTier) == 0 {
 		return nil
 	}
 	return &table
@@ -43,8 +48,13 @@ func (p *ModelPrice) ParsePriceFactors() *PriceFactorTable {
 // seconds 用本次输出秒数；不足 1 秒且表达式含 1+N/秒 时按 5 秒，和按秒计费的缺省时长一致。
 // inputSeconds 是参考视频的秒数。video_input_bill_seconds 时计费秒数 = 输出 + 参考，单价仍按输出分辨率。
 func (p *ModelPrice) ChargeFactor(resolution string, seconds int, hasVideoInput bool, inputSeconds int) float64 {
+	return p.ChargeFactorForTask(resolution, seconds, hasVideoInput, inputSeconds, false, false)
+}
+
+// ChargeFactorForTask 视频任务的完整倍率：分辨率、参考视频、参考图与输出音频。
+func (p *ModelPrice) ChargeFactorForTask(resolution string, seconds int, hasVideoInput bool, inputSeconds int, hasImageInput bool, hasAudioOutput bool) float64 {
 	table := p.ParsePriceFactors()
-	if table == nil && !hasVideoInput {
+	if table == nil && !hasVideoInput && !hasImageInput && !hasAudioOutput {
 		return 1
 	}
 	mult := 1.0
@@ -64,10 +74,50 @@ func (p *ModelPrice) ChargeFactor(resolution string, seconds int, hasVideoInput 
 			mult *= videoInputFactor(table, key, seconds)
 		}
 	}
+	if hasImageInput && table != nil {
+		mult *= referenceImageFactor(table, seconds)
+	}
+	if hasAudioOutput && table != nil && table.AudioOutputRatio > 0 {
+		mult *= table.AudioOutputRatio
+	}
 	if mult <= 0 {
 		return 1
 	}
 	return mult
+}
+
+// ImageChargeFactor 图片任务的倍率：输出尺寸档 + 输入图片数量。
+func (p *ModelPrice) ImageChargeFactor(outputTier string, inputCount int) float64 {
+	table := p.ParsePriceFactors()
+	if table == nil {
+		return 1
+	}
+	factor := 1.0
+	if value, ok := table.ImageOutputTier[NormalizePriceImageTier(outputTier, 0, 0)]; ok && value > 0 {
+		factor = value
+	}
+	if inputCount > 0 && table.ImageInputRatio > 0 {
+		factor += table.ImageInputRatio * float64(inputCount)
+	}
+	if factor <= 0 {
+		return 1
+	}
+	return factor
+}
+
+func referenceImageFactor(table *PriceFactorTable, seconds int) float64 {
+	ratio := table.ReferenceImageRatio
+	if ratio <= 0 {
+		ratio = 1
+	}
+	if table.ReferenceImageAddSeconds > 0 {
+		sec := seconds
+		if sec < 1 {
+			sec = 5
+		}
+		return (1 + table.ReferenceImageAddSeconds/float64(sec)) * ratio
+	}
+	return ratio
 }
 
 // NeedsReferenceSeconds 这次计价要不要把参考视频的秒数加进计费时长。
@@ -184,4 +234,35 @@ func NormalizePriceResolution(key string) string {
 		return ""
 	}
 	return digits + "P"
+}
+
+// NormalizePriceImageTier 把图片输出尺寸归一成 1K / 2K 档：显式 2k/4k 或宽高面积 ≥4M 记 2K，
+// 其余（含 1k、1024x1024、未知）记 1K。size 形如 "1024x1024" / "2048*2048" / "2k"。
+func NormalizePriceImageTier(size string, width, height int) string {
+	v := strings.ToLower(strings.TrimSpace(size))
+	v = strings.ReplaceAll(v, "*", "x")
+	v = strings.ReplaceAll(v, "×", "x")
+	if strings.Contains(v, "2k") || strings.Contains(v, "4k") {
+		return "2K"
+	}
+	if w, h, ok := parseImageSize(v); ok {
+		width, height = w, h
+	}
+	if width > 0 && height > 0 && int64(width)*int64(height) >= 4_000_000 {
+		return "2K"
+	}
+	return "1K"
+}
+
+func parseImageSize(v string) (int, int, bool) {
+	if !strings.Contains(v, "x") {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(v, "x", 2)
+	w, errW := strconv.Atoi(strings.TrimSpace(parts[0]))
+	h, errH := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if errW != nil || errH != nil || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
 }

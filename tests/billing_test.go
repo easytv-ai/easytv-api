@@ -228,6 +228,48 @@ func TestEstimateTaskPointsUpscale(t *testing.T) {
 	expect(`{"scale":4,"width":1024,"height":1024}`, false, 8)
 }
 
+// TestEstimateTaskPointsImageTiers 图片表达式分档：2K 输出 ×2 + 输入图 ×0.08（加法）。
+func TestEstimateTaskPointsImageTiers(t *testing.T) {
+	mock := initMockDB(t)
+	factors := `{"image_input_ratio":0.08,"image_output_tier":{"1K":1,"2K":2}}`
+	row := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status", "price_factors"}).
+			AddRow(1, "qwen-image", "image", "千问图", "image", 7, 0, 1, factors)
+	}
+	expect := func(params, inputs string, want int) {
+		t.Helper()
+		mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(row())
+		points, _, err := service.EstimateTaskPointsWithInputs("image", "qwen-image", params, inputs, false)
+		if err != nil || points != want {
+			t.Fatalf("params=%s inputs=%s points=%d want=%d err=%v", params, inputs, points, want, err)
+		}
+	}
+	expect(`{"count":1,"size":"1024x1024"}`, `[]`, 7)
+	expect(`{"count":1,"size":"2048x2048"}`, `[]`, 14)
+	expect(`{"count":1,"size":"2048x2048"}`, `[{"asset_id":1,"role":"reference_image"}]`, 15)
+	expect(`{"count":1}`, `[{"asset_id":1,"role":"reference_image"},{"asset_id":2,"role":"style"}]`, 9)
+}
+
+// TestEstimateTaskPointsAudioSeconds 音频统一按秒：显式 duration 与分段文本估算。
+func TestEstimateTaskPointsAudioSeconds(t *testing.T) {
+	mock := initMockDB(t)
+	row := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status"}).
+			AddRow(1, "tts", "audio", "配音", "second", 1, 0, 1)
+	}
+	expect := func(params string, want int) {
+		t.Helper()
+		mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(row())
+		points, _, err := service.EstimateTaskPoints("audio", "tts", params, false)
+		if err != nil || points != want {
+			t.Fatalf("params=%s points=%d want=%d err=%v", params, points, want, err)
+		}
+	}
+	expect(`{"duration":10}`, 10)
+	expect(`{"segments":[{"text":"abcdefgh"},{"text":"abcd"}]}`, 4)
+	expect(`{}`, 5)
+}
+
 // TestBillingRoutesRequireAuth 付费域用户/管理路由未登录拒绝，公开路由可访问。
 func TestBillingRoutesRequireAuth(t *testing.T) {
 	mock := initMockDB(t)

@@ -333,6 +333,10 @@ func CreateTask(c *gin.Context) {
 	if req.Voice != "" {
 		params = service.WithVoiceParam(params, trimLimit(req.Voice, 40))
 	}
+	// 音频按秒计费：缺 duration 时按台词/分段估算秒数，预扣与前端估算同源。
+	if req.Type == model.TaskTypeAudio {
+		params = service.WithAudioDuration(params, prompt)
+	}
 	// 技能执行契约：主体描述等用户内容都拼完之后再包一层，让规则稳定排在最前面
 	if req.Type == model.TaskTypeText {
 		prompt = service.ApplySkillGuide(skill, prompt)
