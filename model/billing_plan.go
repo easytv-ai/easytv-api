@@ -601,6 +601,17 @@ func DeleteModelPrice(id int) error {
 	return deleteOne(DB.Where("id = ?", id), &ModelPrice{})
 }
 
+// ClearModelPriceLabels 清空全部展示名（model_price.label）。
+// 早期从网关导入时把 description 写进了展示名，Web 端会把长英文介绍当成模型名；
+// 运营确认后一次性清空，再按自定义短名重新填写。不动价格、状态与能力配置。
+func ClearModelPriceLabels() (int64, error) {
+	res := DB.Model(&ModelPrice{}).Where("label <> ''").Updates(map[string]any{
+		"label":      "",
+		"updated_at": common.GetTimestamp(),
+	})
+	return res.RowsAffected, res.Error
+}
+
 // SeedModelsFromEnvIfEmpty 存量迁移：model_price 表为空且存在旧环境变量 EASYAPI_*_MODELS 时，
 // 按其清单导入（积分单价默认 1，运营后续经管理端调整）。env 仅作首次迁移，不参与运行期。
 func SeedModelsFromEnvIfEmpty() {

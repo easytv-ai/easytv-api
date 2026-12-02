@@ -244,7 +244,6 @@ func AdminFetchGatewayModels(c *gin.Context) {
 // gatewayModelImportItem 导入用模型条目（model 必填；其余缺省取合理默认）。
 type gatewayModelImportItem struct {
 	Model               string `json:"model"`
-	Label               string `json:"label"`
 	Type                string `json:"type"`
 	Unit                string `json:"unit"`
 	PointsPerUnit       int    `json:"points_per_unit"`
@@ -256,7 +255,9 @@ type gatewayModelImportItem struct {
 }
 
 // AdminImportGatewayModels 把网关模型导入 model_price（POST /admin/gateway/models/import）。
-// 已存在的模型只补 label/type/unit（不动已调价格）；新模型必须带正积分，缺省或 0 的跳过并在 skipped_models 里返回，由运营手动定价。
+// 已存在的模型只补 type/unit（不动展示名、价格与状态）；新模型必须带正积分，缺省或 0 的跳过并在 skipped_models 里返回，由运营手动定价。
+// 展示名（model_price.label）是运营自定义的名称，网关只有一段 description，不能拿来当名字；
+// 所以导入不写展示名，新行留空，Web 端回退显示模型标识。
 // 新模型默认按 GrowthNewModelPromo* 写入首发价，请求 auto_promo=false 可关闭本次导入的自动首发价。
 func AdminImportGatewayModels(c *gin.Context) {
 	var req struct {
@@ -296,13 +297,9 @@ func AdminImportGatewayModels(c *gin.Context) {
 		default:
 			unit = model.PriceUnitCall
 		}
-		label := firstNonEmpty(strings.TrimSpace(m.Label), name)
 		if old, ok := existing[name]; ok {
-			// 已存在：仅补齐 label/type/unit，不改价格与状态
+			// 已存在：仅补 type/unit，不改展示名、价格与状态
 			fields := map[string]any{}
-			if old.Label != label {
-				fields["label"] = label
-			}
 			if old.Type != taskType {
 				fields["type"] = taskType
 			}
@@ -336,7 +333,6 @@ func AdminImportGatewayModels(c *gin.Context) {
 		p := &model.ModelPrice{
 			Model:               name,
 			Type:                taskType,
-			Label:               label,
 			Unit:                unit,
 			PointsPerUnit:       points,
 			MemberPointsPerUnit: member,
@@ -360,15 +356,6 @@ func AdminImportGatewayModels(c *gin.Context) {
 		"created": created, "updated": updated, "skipped": skipped, "skipped_models": skippedModels,
 		"promoted": promoted, "promoted_models": promotedModels,
 	})
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 // AdminGatewayBalance GET /admin/gateway/balance?refresh=1：网关令牌剩余额度与近 30 天用量（API.md 38）。

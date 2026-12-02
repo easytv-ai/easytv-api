@@ -699,6 +699,19 @@ func AdminDeleteModelPrice(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
+// AdminClearModelPriceLabels 清空全部模型展示名（POST /admin/model-price/clear-labels）。
+// 早期从网关导入把 description 写进了 label，Web 选择器里全是长英文介绍；
+// 运营确认后一次性清空，Web 回退显示模型标识，再逐个填自定义展示名。
+func AdminClearModelPriceLabels(c *gin.Context) {
+	cleared, err := model.ClearModelPriceLabels()
+	if err != nil {
+		respondModelError(c, err, "清空展示名失败")
+		return
+	}
+	common.SysLog(fmt.Sprintf("admin %d cleared %d model price labels", c.GetInt("id"), cleared))
+	common.ApiSuccess(c, gin.H{"cleared": cleared})
+}
+
 // ----- 订单 -----
 
 func AdminGetOrders(c *gin.Context) {
