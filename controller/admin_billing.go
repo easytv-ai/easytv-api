@@ -712,6 +712,18 @@ func AdminClearModelPriceLabels(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{"cleared": cleared})
 }
 
+// AdminAutoFillModelPriceLabels 只给未设置展示名的模型补上由模型标识生成的可读名称
+// （POST /admin/model-price/auto-labels）；已有展示名不动。
+func AdminAutoFillModelPriceLabels(c *gin.Context) {
+	filled, err := model.AutoFillModelPriceLabels()
+	if err != nil {
+		respondModelError(c, err, "补全展示名失败")
+		return
+	}
+	common.SysLog(fmt.Sprintf("admin %d auto-filled %d model price labels", c.GetInt("id"), filled))
+	common.ApiSuccess(c, gin.H{"filled": filled})
+}
+
 // ----- 订单 -----
 
 func AdminGetOrders(c *gin.Context) {

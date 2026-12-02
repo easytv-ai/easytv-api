@@ -196,6 +196,7 @@ func SetAdminRouter(router *gin.Engine) {
 		rootRouter.POST("/model-price/sync-gateway", controller.AdminSyncAllModelPricesGateway)
 		rootRouter.POST("/model-price/:id/sync-gateway", controller.AdminSyncModelPriceGateway)
 		rootRouter.POST("/model-price/clear-labels", controller.AdminClearModelPriceLabels)
+		rootRouter.POST("/model-price/auto-labels", controller.AdminAutoFillModelPriceLabels)
 		rootRouter.DELETE("/model-price/:id", controller.AdminDeleteModelPrice)
 
 		// 生成网关与存储（EasyAPI 网关配置 / 七牛 / 上传前缀，热更新）

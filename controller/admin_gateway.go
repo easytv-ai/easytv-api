@@ -255,9 +255,9 @@ type gatewayModelImportItem struct {
 }
 
 // AdminImportGatewayModels 把网关模型导入 model_price（POST /admin/gateway/models/import）。
-// 已存在的模型只补 type/unit（不动展示名、价格与状态）；新模型必须带正积分，缺省或 0 的跳过并在 skipped_models 里返回，由运营手动定价。
+// 已存在的模型只补 type/unit 与空展示名（不动价格、状态和已有展示名）；新模型必须带正积分，缺省或 0 的跳过并在 skipped_models 里返回，由运营手动定价。
 // 展示名（model_price.label）是运营自定义的名称，网关只有一段 description，不能拿来当名字；
-// 所以导入不写展示名，新行留空，Web 端回退显示模型标识。
+// 导入时按模型标识生成可读名（qwen-image-2.0-pro → Qwen Image 2.0 Pro），只填空值，不覆盖手改名。
 // 新模型默认按 GrowthNewModelPromo* 写入首发价，请求 auto_promo=false 可关闭本次导入的自动首发价。
 func AdminImportGatewayModels(c *gin.Context) {
 	var req struct {
@@ -298,13 +298,19 @@ func AdminImportGatewayModels(c *gin.Context) {
 			unit = model.PriceUnitCall
 		}
 		if old, ok := existing[name]; ok {
-			// 已存在：仅补 type/unit，不改展示名、价格与状态
+			// 已存在：补 type/unit 和空展示名，不改价格与状态
 			fields := map[string]any{}
 			if old.Type != taskType {
 				fields["type"] = taskType
 			}
 			if old.Unit != unit {
 				fields["unit"] = unit
+			}
+			// 展示名只补空：运营手填过或已自动生成过就不覆盖
+			if strings.TrimSpace(old.Label) == "" {
+				if pretty := model.PrettyModelName(name); pretty != "" {
+					fields["label"] = pretty
+				}
 			}
 			// 分辨率只补空：运营手工填过就不覆盖
 			if res := model.NormalizeResolutions(m.Resolutions); res != "" && strings.TrimSpace(old.Resolutions) == "" {
@@ -333,6 +339,7 @@ func AdminImportGatewayModels(c *gin.Context) {
 		p := &model.ModelPrice{
 			Model:               name,
 			Type:                taskType,
+			Label:               model.PrettyModelName(name),
 			Unit:                unit,
 			PointsPerUnit:       points,
 			MemberPointsPerUnit: member,

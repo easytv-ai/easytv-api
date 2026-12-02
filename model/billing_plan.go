@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"easytv-api/common"
 
@@ -599,6 +600,52 @@ func UpdateModelPriceFields(id int, fields map[string]any) error {
 
 func DeleteModelPrice(id int) error {
 	return deleteOne(DB.Where("id = ?", id), &ModelPrice{})
+}
+
+// PrettyModelName 把模型标识转成可读展示名：qwen-image-2.0-pro → Qwen Image 2.0 Pro。
+// 与 Web 端 prettyModelSlug 同口径：取最后一个 / 或 : 后的段，-/_ 变空格，每个词首字母大写。
+func PrettyModelName(modelName string) string {
+	name := strings.Trim(strings.TrimSpace(modelName), "/:")
+	if name == "" {
+		return ""
+	}
+	if i := strings.LastIndexAny(name, "/:"); i >= 0 {
+		name = name[i+1:]
+	}
+	if name == "" {
+		return ""
+	}
+	name = strings.NewReplacer("-", " ", "_", " ").Replace(name)
+	parts := strings.Fields(name)
+	for i, part := range parts {
+		runes := []rune(part)
+		if len(runes) > 0 {
+			runes[0] = unicode.ToUpper(runes[0])
+			parts[i] = string(runes)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// AutoFillModelPriceLabels 只给还没配展示名的模型补上由模型标识生成的可读名称，
+// 已有展示名（运营手填或上次自动生成）一律不动。返回补全条数。
+func AutoFillModelPriceLabels() (int64, error) {
+	var list []*ModelPrice
+	if err := DB.Where("TRIM(label) = ? OR label IS NULL", "").Find(&list).Error; err != nil {
+		return 0, err
+	}
+	var filled int64
+	for _, p := range list {
+		name := PrettyModelName(p.Model)
+		if name == "" {
+			continue
+		}
+		if err := UpdateModelPriceFields(p.Id, map[string]any{"label": name}); err != nil {
+			return filled, err
+		}
+		filled++
+	}
+	return filled, nil
 }
 
 // ClearModelPriceLabels 清空全部展示名（model_price.label）。

@@ -209,6 +209,7 @@ func TestRootOnlyRoutes(t *testing.T) {
 		{"PUT", "/admin/billing/promo"},
 		{"POST", "/admin/model-price"},
 		{"POST", "/admin/model-price/clear-labels"},
+		{"POST", "/admin/model-price/auto-labels"},
 		{"DELETE", "/admin/plan/1"},
 		{"PUT", "/admin/gateway/config"},
 		{"GET", "/admin/gateway/fetch-models"},

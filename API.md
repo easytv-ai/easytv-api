@@ -669,7 +669,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | GET / POST / PUT / DELETE | `/admin/plan`、`/admin/plan/:id` | 会员计划 CRUD（下架用 PUT status） |
 | GET / POST / PUT / DELETE | `/admin/points-pack`、`/admin/points-pack/:id` | 积分包 CRUD |
 | GET / PUT | `/admin/billing/promo` | 促销与团队配置（写 setting `BillingPromo`） |
-| GET / POST / PUT / DELETE | `/admin/model-price`、`/admin/model-price/:id` | 模型定价；GET 支持 `page?`, `page_size?`(默认10上限100)，`sort_by?`(model/type/unit/points_per_unit)，`order?`(asc/desc)；`POST /admin/model-price/clear-labels`（root）清空全部自定义展示名 |
+| GET / POST / PUT / DELETE | `/admin/model-price`、`/admin/model-price/:id` | 模型定价；GET 支持 `page?`, `page_size?`(默认10上限100)，`sort_by?`(model/type/unit/points_per_unit)，`order?`(asc/desc)；`POST /admin/model-price/clear-labels`（root）清空全部自定义展示名；`POST /admin/model-price/auto-labels`（root）只给空展示名补上由模型标识生成的可读名 |
 | GET | `/admin/order` | `kind?, status?, user_id?, keyword?(order_no/用户)`，附带 `user_name` |
 | POST | `/admin/order/:id/close` | 关闭待支付订单 |
 | POST | `/admin/order/:id/mark-paid` | 线下收款 / 联调：手动标记已支付并履约 |
@@ -828,7 +828,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | PUT | `/admin/user/:id/identity` | AdminAuth | `{ identity }` 运营身份：`easytv_official` / `enterprise` / `easytv_teacher` / `easytv_teaching_assistant`；空 / `__none__` 去掉；普通管理员不能改管理员账号；已实现 |
 | PUT | `/admin/user/:id/bind` | RootAuth | `{ mobile?, wechat_unbind? }` 换绑手机 / 解绑微信，不走短信；至少保留一种登录方式；已实现 |
 | GET / POST / PUT | `/admin/model-price`、`/admin/model-price/:id` | 已有 | 请求 / 响应新增 `promo_points_per_unit, promo_label(≤20 字), promo_starts_at, promo_ends_at`（促销价置 0 取消）；响应附带 `promo_active, effective_points_per_unit, effective_member_points_per_unit`；列表 `sort_by` 新增 `promo_points_per_unit, promo_ends_at`；新增 GET 单条；已实现 |
-| POST | `/admin/gateway/models/import` | 已有 | 新模型入库时按 `GrowthNewModelPromoRate/Days/Label` 自动写首发价（促销价 = ceil(标准价 × 比例)，从导入时起 N 天；比例 0 或 1 关闭），请求可带 `auto_promo=false` 关闭本次；响应新增 `promoted, promoted_models`；已实现。导入 **不写 `label`（展示名）**：网关只有 description，不能当自定义名，新行留空、已有行不覆盖 |
+| POST | `/admin/gateway/models/import` | 已有 | 新模型入库时按 `GrowthNewModelPromoRate/Days/Label` 自动写首发价（促销价 = ceil(标准价 × 比例)，从导入时起 N 天；比例 0 或 1 关闭），请求可带 `auto_promo=false` 关闭本次；响应新增 `promoted, promoted_models`；已实现。导入时按模型标识生成可读展示名（`qwen-image-2.0-pro` → `Qwen Image 2.0 Pro`）：新行写入，已有行只在 `label` 为空时补，已有展示名不覆盖 |
 | GET / PUT | `/admin/billing/promo` | 已有 | `BillingPromo` 新增 `banner_enabled, banner_link`，实现选「读写 `GrowthPromoBanner*` 键」：PUT 时这两项写到 setting 键而不进 BillingPromo JSON，增长面板改 `GrowthPromoBannerEnabled/Link` 效果相同；已实现 |
 
 ### 7.6 前端页面 ↔ 接口
@@ -2125,6 +2125,7 @@ POST /user/media/jobs
 | POST | `/admin/model-price/:id/sync-gateway` | root。`force=1` 覆盖已有值（缺省只填空字段）。返回 `{ price, result: { id, model, changes[], notes[]?, skipped?, error? } }` |
 | POST | `/admin/model-price/sync-gateway` | root。全部定价行逐个同步，返回 `{ results[], updated, skipped, failed }` |
 | POST | `/admin/model-price/clear-labels` | root。清空全部 `model_price.label`（早期网关导入把 description 写进展示名），返回 `{ cleared }`；价格、状态、能力位不动。Web 端随后回退显示模型标识，运营再逐个填自定义展示名 |
+| POST | `/admin/model-price/auto-labels` | root。只给 `label` 为空的模型补上由模型标识生成的可读名（`qwen-image-2.0-pro` → `Qwen Image 2.0 Pro`），已有展示名不动，返回 `{ filled }`；可在「清空展示名」后一键恢复可读名 |
 
 翻译规则（`providers.ParseGatewayParams`）：`duration` 的 `enum` → `durations`，没有 enum 用 `min~max` 展开整数档（超过 16 档视为连续值不展开）；`resolution.enum` → `resolutions`；有 `generate_audio` / `audio` 属性 → 加 `native_audio`；`input_references.items.properties.role`（或 `.type`）的枚举里有 `reference_video`（或 `video`）才同步成 `video_reference`，没有就摘掉——上游 `input` 里写 `video` 不算数，2026-09-18 实测 Kling 3.0 Omni 声明了 video 输入但 role 只有 `first_frame / last_frame / reference_image`，带参考视频报 `Image format is invalid`；`aspect_ratio.enum` 目前没有对应列，只在 `notes` 里回显，不算改动。除 `video_reference` 外能力位只增不减。网关没给结构化参数、或网关详情 404（该模型对本令牌不可见，如 gpt-image / gemini / sora 系）的模型返回 `skipped`，不报错；其它网关错误才计入 `failed`。
 
