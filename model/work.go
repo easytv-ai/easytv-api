@@ -10,11 +10,13 @@ import (
 
 // Work 作品：从资产发布出来的成片，公开信息流的数据源。见 API.md 1.5。
 type Work struct {
-	Id          int  `json:"id" gorm:"comment:作品ID"`
-	UserId      int  `json:"user_id" gorm:"index;comment:作者用户ID"`
-	ProjectId   int  `json:"project_id" gorm:"default:0;comment:所属项目ID"`
-	CanvasId    int  `json:"canvas_id" gorm:"default:0;comment:发布时所在画布ID（制作过程）"`
-	ShowProcess bool `json:"show_process" gorm:"default:true;comment:播放页是否公开制作过程"`
+	Id        int `json:"id" gorm:"comment:作品ID"`
+	UserId    int `json:"user_id" gorm:"index;comment:作者用户ID"`
+	ProjectId int `json:"project_id" gorm:"default:0;comment:所属项目ID"`
+	CanvasId  int `json:"canvas_id" gorm:"default:0;comment:发布时所在画布ID（制作过程）"`
+	// 不能写 gorm:"default:true"（gorm v1.25.2，同 canvas_agent_step.OK）：
+	// INSERT 会省略布尔零值，取消勾选的 false 会被库默认值盖成 true。未传时由 CreateWork 在 Go 里默认 true。
+	ShowProcess bool `json:"show_process" gorm:"comment:播放页是否公开制作过程"`
 	// 做同款：开源作品允许他人把来源画布复制到自己的项目
 	SourceCanvasId int    `json:"source_canvas_id" gorm:"default:0;comment:做同款来源画布 ID（必须属于作者）"`
 	SourceSkillId  int    `json:"source_skill_id" gorm:"default:0;comment:使用的 Skill ID，0 无"`

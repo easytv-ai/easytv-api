@@ -554,23 +554,7 @@ func GetWorkProcess(c *gin.Context) {
 		return
 	}
 	var graph struct {
-		Nodes []struct {
-			Id         string `json:"id"`
-			ParentNode string `json:"parentNode"`
-			Position   struct {
-				X float64 `json:"x"`
-				Y float64 `json:"y"`
-			} `json:"position"`
-			Data struct {
-				Kind    string `json:"kind"`
-				Label   string `json:"label"`
-				Prompt  string `json:"prompt"`
-				Content string `json:"content"`
-				Model   string `json:"model"`
-				RefUrl  string `json:"refUrl"`
-				AssetId int    `json:"assetId"`
-			} `json:"data"`
-		} `json:"nodes"`
+		Nodes []processGraphNode `json:"nodes"`
 		Edges []struct {
 			Source string `json:"source"`
 			Target string `json:"target"`
@@ -582,28 +566,8 @@ func GetWorkProcess(c *gin.Context) {
 			return
 		}
 	}
-	nodes := make([]gin.H, 0, len(graph.Nodes))
-	for _, n := range graph.Nodes {
-		if n.Data.Kind == "" || n.Data.Kind == "group" {
-			continue
-		}
-		// 只暴露资产地址（生成产物 / 上传素材），文本节点内容直接给
-		content := ""
-		if n.Data.Kind == "text" || n.Data.AssetId > 0 {
-			content = n.Data.Content
-		}
-		nodes = append(nodes, gin.H{
-			"id":      n.Id,
-			"kind":    n.Data.Kind,
-			"label":   n.Data.Label,
-			"prompt":  n.Data.Prompt,
-			"content": content,
-			"model":   n.Data.Model,
-			"ref_url": n.Data.RefUrl,
-			"x":       n.Position.X,
-			"y":       n.Position.Y,
-		})
-	}
+	// 组内坐标是相对父组的。公开页不挂 parent，必须先换成画布绝对坐标，否则各组的子节点会叠在同一处。
+	nodes := buildWorkProcessNodes(graph.Nodes)
 	edges := make([]gin.H, 0, len(graph.Edges))
 	for _, e := range graph.Edges {
 		edges = append(edges, gin.H{"source": e.Source, "target": e.Target})
