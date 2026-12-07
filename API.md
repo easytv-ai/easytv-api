@@ -270,6 +270,7 @@
 | PUT | `/user/project/:id` | 改名/描述/封面 | `{ name?, description?, cover_url? }` |
 | DELETE | `/user/project/:id` | 进回收站（级联其画布） | |
 | POST | `/user/project/:id/restore` | 恢复 | |
+| DELETE | `/user/project/:id/purge` | 彻底删除回收站中的项目（含画布），不可恢复 | |
 | GET | `/user/canvas` | 画布列表 | `project_id?, page, page_size` |
 | GET | `/user/canvas/trash` | 画布回收站 | 分页，附 `deleted_at` |
 | POST | `/user/canvas/:id/restore` | 恢复画布（所属项目在回收站则一并恢复） | |

@@ -425,6 +425,20 @@ func AdminRestoreProject(id int) error {
 	})
 }
 
+// PurgeUserProject 彻底删除回收站里的项目及其画布。不在回收站的项目不会被删。
+func PurgeUserProject(userId, id int) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		result := tx.Unscoped().Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).Delete(&Project{})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrNotFound
+		}
+		return tx.Unscoped().Where("project_id = ? AND user_id = ?", id, userId).Delete(&Canvas{}).Error
+	})
+}
+
 // AdminDeleteProject 管理端物理删除（含画布）。
 func AdminDeleteProject(id int) error {
 	return DB.Transaction(func(tx *gorm.DB) error {

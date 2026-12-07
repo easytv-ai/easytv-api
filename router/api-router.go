@@ -135,6 +135,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.PUT("/project/:id", controller.UpdateProject)
 				selfRoute.DELETE("/project/:id", controller.TrashProject)
 				selfRoute.POST("/project/:id/restore", controller.RestoreProject)
+				selfRoute.DELETE("/project/:id/purge", controller.PurgeProject)
 				selfRoute.POST("/project/:id/move", controller.MoveProject) // 项目换空间（API.md 20）
 				// 项目评论批注（API.md 10.10）
 				selfRoute.GET("/project/:id/comment", controller.GetProjectComments)

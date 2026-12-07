@@ -195,6 +195,25 @@ func TrashProject(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
+// PurgeProject 彻底删除回收站中的项目（DELETE /user/project/:id/purge）。只删已经在回收站里的，删后不可恢复。
+func PurgeProject(c *gin.Context) {
+	userId := c.GetInt("id")
+	id := paramInt(c, "id")
+	if id == 0 {
+		common.ApiErrorMsg(c, "无效的项目 ID")
+		return
+	}
+	ownerId, ok := projectOwnerForAdmin(c, userId, id, true)
+	if !ok {
+		return
+	}
+	if err := model.PurgeUserProject(ownerId, id); err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
+	common.ApiSuccess(c, nil)
+}
+
 // RestoreProject 从回收站恢复（POST /user/project/:id/restore）。
 func RestoreProject(c *gin.Context) {
 	userId := c.GetInt("id")
