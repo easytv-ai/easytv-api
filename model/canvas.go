@@ -354,6 +354,42 @@ func stripAssetRefs(v any) {
 	}
 }
 
+// CanvasGraph 删除或恢复项目时要带着的画布图。
+type CanvasGraph struct {
+	UserId int
+	Graph  string
+}
+
+// CanvasGraphsByProject 取出项目下的画布图。userId>0 只取该作者的；unscoped 连回收站里的一起取。
+func CanvasGraphsByProject(projectId, userId int, unscoped bool) ([]CanvasGraph, error) {
+	if projectId <= 0 {
+		return nil, nil
+	}
+	q := DB.Model(&Canvas{}).Select("user_id, graph").Where("project_id = ?", projectId)
+	if unscoped {
+		q = DB.Unscoped().Model(&Canvas{}).Select("user_id, graph").Where("project_id = ?", projectId)
+	}
+	if userId > 0 {
+		q = q.Where("user_id = ?", userId)
+	}
+	var rows []CanvasGraph
+	err := q.Find(&rows).Error
+	return rows, err
+}
+
+// CanvasGraphById 取一张画布的图。unscoped 时回收站里的也能取到。
+func CanvasGraphById(id int, unscoped bool) (*CanvasGraph, error) {
+	q := DB.Model(&Canvas{}).Select("user_id, graph").Where("id = ?", id)
+	if unscoped {
+		q = DB.Unscoped().Model(&Canvas{}).Select("user_id, graph").Where("id = ?", id)
+	}
+	row := &CanvasGraph{}
+	if err := q.Take(row).Error; err != nil {
+		return nil, wrapNotFound(err)
+	}
+	return row, nil
+}
+
 // CopySharedCanvas 把分享的画布复制成当前用户的新项目 + 画布。
 func CopySharedCanvas(userId int, src *Canvas) (*Canvas, error) {
 	return CopyCanvasToUser(userId, src, "副本 · "+src.Name, "从分享链接复制", 0)

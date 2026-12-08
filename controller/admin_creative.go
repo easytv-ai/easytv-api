@@ -159,18 +159,28 @@ func AdminSetProjectStatus(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	var err error
 	switch req.Status {
 	case 1:
-		err = model.AdminRestoreProject(id)
+		if err := model.AdminRestoreProject(id); err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		if graphs, err := model.CanvasGraphsByProject(id, 0, false); err == nil {
+			service.RestoreCanvasGraphs(graphs)
+		}
 	case 2:
-		err = model.AdminTrashProject(id)
+		graphs, err := model.CanvasGraphsByProject(id, 0, false)
+		if err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		if err := model.AdminTrashProject(id); err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		service.ReleaseCanvasGraphs(graphs)
 	default:
 		common.ApiErrorMsg(c, "无效的状态")
-		return
-	}
-	if err != nil {
-		respondModelError(c, err, "更新失败")
 		return
 	}
 	common.ApiSuccess(c, nil)
@@ -183,10 +193,16 @@ func AdminDeleteProject(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的项目 ID")
 		return
 	}
+	graphs, err := model.CanvasGraphsByProject(id, 0, true)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
 	if err := model.AdminDeleteProject(id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
+	service.ReleaseCanvasGraphs(graphs)
 	common.SysLog(fmt.Sprintf("admin %d hard-deleted project %d", c.GetInt("id"), id))
 	common.ApiSuccess(c, nil)
 }
@@ -238,18 +254,28 @@ func AdminSetCanvasStatus(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	var err error
 	switch req.Status {
 	case 1:
-		err = model.AdminRestoreCanvas(id)
+		if err := model.AdminRestoreCanvas(id); err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		if graph, err := model.CanvasGraphById(id, false); err == nil {
+			service.RestoreCanvasGraphs([]model.CanvasGraph{*graph})
+		}
 	case 2:
-		err = model.AdminTrashCanvas(id)
+		graph, err := model.CanvasGraphById(id, false)
+		if err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		if err := model.AdminTrashCanvas(id); err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		service.ReleaseCanvasGraphs([]model.CanvasGraph{*graph})
 	default:
 		common.ApiErrorMsg(c, "无效的状态")
-		return
-	}
-	if err != nil {
-		respondModelError(c, err, "更新失败")
 		return
 	}
 	common.ApiSuccess(c, nil)
@@ -262,10 +288,16 @@ func AdminDeleteCanvas(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的画布 ID")
 		return
 	}
+	graph, err := model.CanvasGraphById(id, true)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
 	if err := model.AdminDeleteCanvas(id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
+	service.ReleaseCanvasGraphs([]model.CanvasGraph{*graph})
 	common.ApiSuccess(c, nil)
 }
 

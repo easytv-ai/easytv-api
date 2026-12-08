@@ -152,7 +152,7 @@ func FitFirstFrame(userId int, img *model.Asset, w, h int) (*model.Asset, error)
 	asset := &model.Asset{
 		UserId: userId, TeamId: img.TeamId, ProjectId: img.ProjectId, Type: model.AssetTypeImage,
 		Name: fmt.Sprintf("首帧 %dx%d · %s", w, h, truncate(img.Name, 30)), Url: url, StorageKey: key,
-		Mime: "image/jpeg", Size: int64(out.Len()), Source: model.AssetSourceGenerated,
+		Mime: "image/jpeg", Size: int64(out.Len()), Source: model.AssetSourceMedia,
 	}
 	if err := asset.Insert(); err != nil {
 		_ = DefaultStorage.Remove(key)

@@ -39,7 +39,7 @@ func ExtractLastFrame(userId int, video *model.Asset) (*model.Asset, error) {
 	asset := &model.Asset{
 		UserId: userId, TeamId: video.TeamId, ProjectId: video.ProjectId, Type: model.AssetTypeImage,
 		Name: fmt.Sprintf("末帧 · %s", truncate(video.Name, 40)), Url: url, StorageKey: key,
-		Mime: "image/jpeg", Size: int64(len(data)), Source: model.AssetSourceGenerated,
+		Mime: "image/jpeg", Size: int64(len(data)), Source: model.AssetSourceMedia,
 	}
 	if err := asset.Insert(); err != nil {
 		_ = DefaultStorage.Remove(key)

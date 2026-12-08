@@ -50,6 +50,20 @@ const (
 	AssetSourceImport = "import"
 )
 
+// LibrarySources 资产页两个桶，对齐画布产品的常见分法：
+// 生成历史放模型产出和成片导出；上传放用户自己传的和从别的空间引进的副本。
+// 裁切、抽帧、蒙版是加工文件，不进这两个桶。显式查其它 source 时返回 nil，按原值精确过滤。
+func LibrarySources(bucket string) []string {
+	switch bucket {
+	case AssetSourceGenerated:
+		return []string{AssetSourceGenerated, AssetSourceCompose}
+	case AssetSourceUpload:
+		return []string{AssetSourceUpload, AssetSourceImport}
+	default:
+		return nil
+	}
+}
+
 // AssetTypeFromMime 按 MIME 推断资产类型。
 func AssetTypeFromMime(mime string) string {
 	mime = strings.ToLower(mime)
@@ -190,7 +204,9 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	if filter.Type != "" {
 		query = query.Where("type = ?", filter.Type)
 	}
-	if filter.Source != "" {
+	if sources := LibrarySources(filter.Source); sources != nil {
+		query = query.Where("source IN ?", sources)
+	} else if filter.Source != "" {
 		query = query.Where("source = ?", filter.Source)
 	} else if filter.OmitMedia {
 		query = query.Where("source <> ?", AssetSourceMedia)

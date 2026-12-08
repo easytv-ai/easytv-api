@@ -59,6 +59,55 @@ func ReleaseDroppedMedia(ownerUserId int, oldGraph, newGraph string) {
 	ReleaseMediaAssets(ownerUserId, RemovedGraphAssetIds(oldGraph, newGraph))
 }
 
+// ReleaseCanvasGraphs 这些画布已经删掉：图上的抽帧、裁切、蒙版没有别处再用就进回收站。
+// 必须在画布行已经软删或物理删掉之后调用，否则引用检查还会看见这张图。
+func ReleaseCanvasGraphs(rows []model.CanvasGraph) {
+	byOwner := map[int][]int{}
+	for _, row := range rows {
+		if row.UserId <= 0 || row.Graph == "" {
+			continue
+		}
+		seen := map[int]struct{}{}
+		for _, id := range byOwner[row.UserId] {
+			seen[id] = struct{}{}
+		}
+		for id := range GraphAssetIds(row.Graph) {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			byOwner[row.UserId] = append(byOwner[row.UserId], id)
+		}
+	}
+	for owner, ids := range byOwner {
+		ReleaseMediaAssets(owner, ids)
+	}
+}
+
+// RestoreCanvasGraphs 项目或画布从回收站回来：把当时清掉、还在回收站里的加工文件一并恢复。
+func RestoreCanvasGraphs(rows []model.CanvasGraph) {
+	ids := map[int]struct{}{}
+	for _, row := range rows {
+		for id := range GraphAssetIds(row.Graph) {
+			ids[id] = struct{}{}
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	list := make([]int, 0, len(ids))
+	for id := range ids {
+		list = append(list, id)
+	}
+	var assets []*model.Asset
+	if err := model.DB.Unscoped().Where("id IN ? AND source = ? AND deleted_at IS NOT NULL", list, model.AssetSourceMedia).Find(&assets).Error; err != nil {
+		return
+	}
+	for _, a := range assets {
+		_ = model.RestoreAsset(a.UserId, a.Id)
+	}
+}
+
 // ReleaseTaskInputMedia 生成成功后：这次用掉的蒙版、临时片段，没有摆在画布上就进回收站。
 // 失败或已取消的任务不在这里清，重试还要读原文件。
 func ReleaseTaskInputMedia(taskUserId, canvasId int, inputsJSON string) {

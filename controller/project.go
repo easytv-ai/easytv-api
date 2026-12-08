@@ -188,10 +188,16 @@ func TrashProject(c *gin.Context) {
 	if !ok {
 		return
 	}
+	graphs, err := model.CanvasGraphsByProject(id, ownerId, false)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
 	if err := model.TrashProject(ownerId, id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
+	service.ReleaseCanvasGraphs(graphs)
 	common.ApiSuccess(c, nil)
 }
 
@@ -207,10 +213,16 @@ func PurgeProject(c *gin.Context) {
 	if !ok {
 		return
 	}
+	graphs, err := model.CanvasGraphsByProject(id, ownerId, true)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
 	if err := model.PurgeUserProject(ownerId, id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
+	service.ReleaseCanvasGraphs(graphs)
 	common.ApiSuccess(c, nil)
 }
 
@@ -229,6 +241,9 @@ func RestoreProject(c *gin.Context) {
 	if err := model.RestoreProject(ownerId, id); err != nil {
 		respondModelError(c, err, "恢复失败")
 		return
+	}
+	if graphs, err := model.CanvasGraphsByProject(id, ownerId, false); err == nil {
+		service.RestoreCanvasGraphs(graphs)
 	}
 	common.ApiSuccess(c, nil)
 }

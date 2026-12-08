@@ -286,7 +286,7 @@
 | PUT | `/user/canvas/:id/chat/:sid` | 覆盖保存标题和消息 | 请求体同新建 |
 | DELETE | `/user/canvas/:id/chat/:sid` | 删除一段对话 | |
 | DELETE | `/user/canvas/:id/chat` | 清空这张画布的对话历史 | `{ deleted }` |
-| GET | `/user/asset` | 资产列表 | `type?, project_id?, source?, keyword?, page, page_size`。不传 `source` 时不含加工文件（`source=media`：裁切 / 抽帧 / 蒙版） |
+| GET | `/user/asset` | 资产列表 | `type?, project_id?, source?, keyword?, page, page_size`。`source=generated` 含成片导出，`source=upload` 含跨空间引进的副本。不传 `source` 时不含加工文件（`source=media`：裁切 / 抽帧 / 蒙版） |
 | POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`，可选 `source=media`（加工文件，默认 `upload`）；返回 asset。请求体在解析表单前按 `UPLOAD_MAX_MB` + 1 MB 表单余量限制，超限（按 `Content-Length` 或实际读取量）返回 `文件超过大小限制（单个文件最大 N MB）`，不落盘 |
 | DELETE | `/user/asset/:id` | 进回收站（文件保留 30 天） | |
 | GET | `/user/asset/trash` | 资产回收站 | 分页，可选 `source`（与列表相同；资产页只看 `generated`） |
