@@ -793,6 +793,8 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 	if err != nil {
 		return err
 	}
+	// 蒙版、临时片段这类加工文件：生成已经成功，没摆在画布上就清掉
+	ReleaseTaskInputMedia(t.UserId, t.CanvasId, t.Inputs)
 	if t.Type == model.TaskTypeVideo {
 		// 首条视频：新手任务与邀请奖励的触发点（API.md 7.4）
 		TrackOnce(t.UserId, model.TrackEventFirstVideo, map[string]any{"task_no": t.TaskNo, "model": t.Model})

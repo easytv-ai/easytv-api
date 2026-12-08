@@ -229,6 +229,9 @@ func SaveCanvas(c *gin.Context) {
 		model.TouchProject(cv.ProjectId)
 	}
 	service.CanvasLive().Saved(id, userId, newVersion)
+	if graph, ok := fields["graph"].(string); ok {
+		service.ReleaseDroppedMedia(cv.UserId, cv.Graph, graph)
+	}
 	common.ApiSuccess(c, gin.H{
 		"id":         id,
 		"version":    newVersion,

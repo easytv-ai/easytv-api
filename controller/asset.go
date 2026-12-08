@@ -28,6 +28,7 @@ func GetMyAssets(c *gin.Context) {
 		Type:      strings.TrimSpace(c.Query("type")),
 		Source:    strings.TrimSpace(c.Query("source")),
 		Keyword:   strings.TrimSpace(c.Query("keyword")),
+		OmitMedia: strings.TrimSpace(c.Query("source")) == "",
 	}
 	if filter.Type != "" && !model.IsValidAssetType(filter.Type) {
 		common.ApiErrorMsg(c, "无效的资产类型")
@@ -140,6 +141,11 @@ func UploadAsset(c *gin.Context) {
 		return
 	}
 
+	source := model.AssetSourceUpload
+	// 裁切、抽帧、蒙版等加工文件：不进资产列表，用完或节点删掉后由服务端清掉
+	if strings.TrimSpace(c.PostForm("source")) == model.AssetSourceMedia {
+		source = model.AssetSourceMedia
+	}
 	asset := &model.Asset{
 		UserId:     userId,
 		TeamId:     teamId,
@@ -150,7 +156,7 @@ func UploadAsset(c *gin.Context) {
 		StorageKey: key,
 		Mime:       mimeType,
 		Size:       header.Size,
-		Source:     model.AssetSourceUpload,
+		Source:     source,
 	}
 	if err := asset.Insert(); err != nil {
 		_ = service.DefaultStorage.Remove(key)
@@ -257,9 +263,9 @@ func TrashMyAssets(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{"trashed": free, "in_use": inUse, "missing": missing})
 }
 
-// GetMyTrashAssets 资产回收站（GET /user/asset/trash）。
+// GetMyTrashAssets 资产回收站（GET /user/asset/trash?source=）。
 func GetMyTrashAssets(c *gin.Context) {
-	list, total, err := model.GetUserTrashAssets(c.GetInt("id"), parsePageInfo(c))
+	list, total, err := model.GetUserTrashAssets(c.GetInt("id"), strings.TrimSpace(c.Query("source")), parsePageInfo(c))
 	if err != nil {
 		respondModelError(c, err, "查询失败")
 		return

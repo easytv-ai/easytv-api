@@ -166,6 +166,8 @@ type AssetFilter struct {
 	Type      string
 	Source    string
 	Keyword   string
+	// OmitMedia 用户资产列表默认不收加工文件（裁切 / 抽帧 / 蒙版，source=media）。显式传 source 时不忽略。
+	OmitMedia bool
 	// 用户侧空间（API.md 20）：Space=true 时 TeamId=0 只取 team_id=0（配合 UserId），TeamId>0 取该团队全部资产（忽略 UserId）
 	Space  bool
 	TeamId int
@@ -190,6 +192,8 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	}
 	if filter.Source != "" {
 		query = query.Where("source = ?", filter.Source)
+	} else if filter.OmitMedia {
+		query = query.Where("source <> ?", AssetSourceMedia)
 	}
 	if filter.Keyword != "" {
 		query = query.Where("name LIKE ?", "%"+filter.Keyword+"%")
@@ -299,9 +303,12 @@ func AdminDeleteAsset(id int) error {
 	return nil
 }
 
-// GetUserTrashAssets 用户回收站资产。
-func GetUserTrashAssets(userId int, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
-	query := DB.Unscoped().Model(&Asset{}).Where("user_id = ? AND deleted_at IS NOT NULL", userId)
+// GetUserTrashAssets 用户回收站资产。source 非空时只看该来源，资产页与列表一样只收 generated。
+func GetUserTrashAssets(userId int, source string, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
+	query := DB.Unscoped().Model(&Asset{}).Where("user_id = ? AND deleted_at IS NOT NULL AND source <> ?", userId, AssetSourceMedia)
+	if source != "" {
+		query = query.Where("source = ?", source)
+	}
 	if err = query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
