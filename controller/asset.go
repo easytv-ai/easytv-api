@@ -273,6 +273,24 @@ func GetMyTrashAssets(c *gin.Context) {
 	pagedResponse(c, list, total)
 }
 
+// PurgeMyAsset 彻底删除回收站中的资产（DELETE /user/asset/:id/purge）。只删已经在回收站里的，文件一并清掉。
+func PurgeMyAsset(c *gin.Context) {
+	id := paramInt(c, "id")
+	if id == 0 {
+		common.ApiErrorMsg(c, "无效的资产 ID")
+		return
+	}
+	key, err := model.PurgeUserAsset(c.GetInt("id"), id)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
+	if key != "" && service.DefaultStorage != nil {
+		_ = service.DefaultStorage.Remove(key)
+	}
+	common.ApiSuccess(c, nil)
+}
+
 // RestoreMyAsset 恢复资产（POST /user/asset/:id/restore）。
 func RestoreMyAsset(c *gin.Context) {
 	id := paramInt(c, "id")

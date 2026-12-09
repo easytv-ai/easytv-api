@@ -332,6 +332,26 @@ func GetUserTrashAssets(userId int, source string, pageInfo *common.PageInfo) (l
 	return list, total, err
 }
 
+// PurgeUserAsset 彻底删除回收站里的一条资产。不在回收站的不会删。
+// 返回需要从存储删掉的 key；同一地址还有别的资产行用着时返回空串。
+func PurgeUserAsset(userId, id int) (string, error) {
+	var asset Asset
+	err := DB.Unscoped().Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).First(&asset).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+	if err = DB.Unscoped().Delete(&asset).Error; err != nil {
+		return "", err
+	}
+	if asset.StorageKey != "" && !assetUrlStillReferenced(asset.Url, asset.Id) {
+		return asset.StorageKey, nil
+	}
+	return "", nil
+}
+
 // RestoreAsset 用户恢复资产。
 func RestoreAsset(userId, id int) error {
 	result := DB.Unscoped().Model(&Asset{}).Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).Update("deleted_at", nil)

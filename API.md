@@ -291,6 +291,7 @@
 | DELETE | `/user/asset/:id` | 进回收站（文件保留 30 天） | |
 | GET | `/user/asset/trash` | 资产回收站 | 分页，可选 `source`（与列表相同；资产页只看 `generated`） |
 | POST | `/user/asset/:id/restore` | 恢复资产 | |
+| DELETE | `/user/asset/:id/purge` | 彻底删除回收站中的资产，文件一并清掉，不可恢复 | |
 | POST | `/user/self/mobile` | 绑定 / 换绑手机号 | `{ mobile, code }`，验证码走 `GET /sms/verification`；短信注册账号的 username 同步改为新号 |
 | GET | `/generation/models` | 可用模型（匿名） | 返回 `[{ provider, model, type, label }]` |
 | GET | `/generation/models/detail` | 模型详情（匿名，见 28） | `model?`（兼容 `model_name`）；返回积分定价 + 网关展示元数据 |

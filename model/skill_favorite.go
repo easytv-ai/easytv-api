@@ -96,6 +96,9 @@ func GetFavoriteSkills(userId int, category, keyword string, pageInfo *common.Pa
 	if err != nil {
 		return nil, 0, err
 	}
+	if list == nil {
+		list = []*Skill{}
+	}
 	for _, s := range list {
 		s.Favorited = true
 	}
