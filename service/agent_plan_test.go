@@ -292,6 +292,7 @@ func TestAgentSystemPromptFrozen(t *testing.T) {
 		"apply_graph", "update_prompt", "regenerate", "add_node", "connect",
 		"{{ref:", "search_models", "get_kind_schema", "list_templates", "get_canvas", "validate_graph", "estimate_points",
 		"一个节点只有一个输入口",
+		"你看着办",
 	} {
 		if !strings.Contains(AgentSystemPrompt, want) {
 			t.Fatalf("AgentSystemPrompt 缺少 %q", want)
@@ -320,6 +321,24 @@ func TestBuildAgentPromptCarriesContext(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("提示词缺少 %q\n%s", want, prompt)
 		}
+	}
+	if strings.Contains(prompt, "【当前技能】") {
+		t.Fatal("没选技能时不应出现【当前技能】")
+	}
+}
+
+func TestBuildAgentPromptIncludesSkill(t *testing.T) {
+	prompt := BuildAgentPrompt(AgentPromptInput{
+		Mode: "generate", Question: "复刻一条 15 秒广告",
+		SkillTitle: "爆款拉片复刻", SkillGuide: "没有参考就不要开工。",
+	})
+	for _, want := range []string{"【当前技能】", "爆款拉片复刻", "没有参考就不要开工。", "apply_graph", "不要编造镜头内容"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("提示词缺少 %q\n%s", want, prompt)
+		}
+	}
+	if !strings.Contains(prompt, "用户这次的要求：复刻一条 15 秒广告") {
+		t.Fatal("技能手册不应盖住用户原话")
 	}
 }
 

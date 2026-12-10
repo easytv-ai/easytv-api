@@ -2268,7 +2268,8 @@ L1 智能引用、L2 Slash 快捷入口全在前端，不动接口；L3 工作�
 ```json
 {"question":"做一条 15 秒竖屏宠物零食广告，产品图当首帧，配一段欢快女声旁白",
  "mode":"generate","model":"gpt-4o-mini",
- "nodes":[AssistNode…],"history":[{"role":"user","content":"…"}],"max_rounds":6}
+ "nodes":[AssistNode…],"history":[{"role":"user","content":"…"}],"max_rounds":6,
+ "skill_id":12}
 ```
 
 | 字段 | 必填 | 说明 |
@@ -2279,10 +2280,12 @@ L1 智能引用、L2 Slash 快捷入口全在前端，不动接口；L3 工作�
 | `nodes` | 否 | 画布上下文（选区 + 上下游摘要），最多 40 条；服务端会补节点上次生成的真实记录 |
 | `history` | 否 | 之前的对话，最多 8 条 |
 | `max_rounds` | 否 | 夹到 `[1,8]`；缺省 → 运营配置（patch 默认 4 / generate 默认 6） |
+| `skill_id` | 否 | 对话栏选中的技能。须是官方 / 已上架 / 本人技能，否则 `技能不存在或未上架`。手册写入规划提示词的【当前技能】，不拼进 `question`（`question` 仍 ≤ 1000 字）。0 或不传表示没选技能 |
+| `image_ids` | 否 | 本轮用户附带的图片资产 id，最多 4 张，须是本人的图片。第一轮规划会把画面一并送给模型；不是图片或不存在则 `附带的图片不存在` |
 
 返回 `data = taskView(task)`（同 13 节的任务视图，含 `id/status/progress/error_msg/points_frozen/cost_points`）；免积分对话下 `points_frozen=0`、`cost_points=0`（见 32.5）。前端拿 `data.id` 轮询下一个接口。
 
-错误（`success:false`）：`请输入问题` / `问题太长了，最多 1000 字` / `暂无可用的文本模型` / `模型 xxx 暂未接入` / `对话式工作流生成暂未开启` / `今日 AI 对话次数已用完（N 次），开通会员可无限次使用`（当日免费次数用尽，`data.reason=chat_quota_exceeded`、`data.daily_limit=N`，见 32.5 / 32.8） / `资源不存在`（画布不属于自己或无权）/ `你在团队里是查看者，只能查看这张画布` / `无效的参数`（请求体不是 JSON）/ `操作过于频繁，请稍后再试`（`UserCriticalRateLimit("task")`，60s/30 次，HTTP 仍是 200）。
+错误（`success:false`）：`请输入问题` / `问题太长了，最多 1000 字` / `技能不存在或未上架` / `附带的图片不存在` / `暂无可用的文本模型` / `模型 xxx 暂未接入` / `对话式工作流生成暂未开启` / `今日 AI 对话次数已用完（N 次），开通会员可无限次使用`（当日免费次数用尽，`data.reason=chat_quota_exceeded`、`data.daily_limit=N`，见 32.5 / 32.8） / `资源不存在`（画布不属于自己或无权）/ `你在团队里是查看者，只能查看这张画布` / `无效的参数`（请求体不是 JSON）/ `操作过于频繁，请稍后再试`（`UserCriticalRateLimit("task")`，60s/30 次，HTTP 仍是 200）。
 
 ### 32.3 `GET /user/canvas/:id/agent/:task_id`
 
