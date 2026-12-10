@@ -81,6 +81,9 @@ type AgentLoopInput struct {
 	TeamId       int
 	Model        string // 文本模型
 	Question     string
+	SkillTitle   string // 选中技能的名字；与 SkillGuide 都空时提示词不加【当前技能】
+	SkillGuide   string // 技能手册（已截断）
+	Images       []*model.Asset
 	Mode         string // generate / patch
 	MaxRounds    int
 	RoundTimeout time.Duration
@@ -185,13 +188,20 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 		// parseRetry 每轮开头归零：重试额度是「每轮 1 次」，不是「每任务 1 次」
 		parseRetry := 0
 		for {
+			seeImages := round == 1 && len(issues) == 0 && len(toolFeed) == 0 && len(in.Images) > 0
 			prompt := BuildAgentPrompt(AgentPromptInput{
 				Mode: in.Mode, Kinds: AgentKindSchemas(), Models: agentCatalogHints(in.Catalog),
 				Templates: templates, Canvas: AgentCanvasText(in.Nodes, in.LastTasks), History: in.History,
-				Question: in.Question, Issues: issues, ToolFeed: toolFeed, Round: round, MaxRounds: maxRounds,
+				Question: in.Question, SkillTitle: in.SkillTitle, SkillGuide: in.SkillGuide,
+				HasImages: seeImages,
+				Issues:    issues, ToolFeed: toolFeed, Round: round, MaxRounds: maxRounds,
 				Knowledge: chatKnowledgeFromSetting(), Facts: in.Facts,
 			})
-			raw, err := agentChat(ctx, chatter, in.Model, prompt, in.RoundTimeout)
+			var roundImages []*model.Asset
+			if seeImages {
+				roundImages = in.Images
+			}
+			raw, err := agentChat(ctx, chatter, in.Model, prompt, in.RoundTimeout, roundImages)
 			if err != nil {
 				// 网络错不消耗「无进展」计数
 				lastErr = err
@@ -283,7 +293,7 @@ func appendAgentToolFeed(feed []string, line string) []string {
 }
 
 // agentChat 在 goroutine 里跑一轮模型调用，超时/取消都不阻塞循环。
-func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt string, timeout time.Duration) (string, error) {
+func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt string, timeout time.Duration, images []*model.Asset) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -301,7 +311,15 @@ func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt stri
 				ch <- outcome{err: fmt.Errorf("模型调用异常：%v", r)}
 			}
 		}()
-		text, err := chatter.ChatWithOptions(modelName, prompt, chatParamsFromSetting())
+		var text string
+		var err error
+		if vision, ok := chatter.(interface {
+			ChatWithImages(modelName, prompt string, images []*model.Asset) (string, error)
+		}); ok && len(images) > 0 {
+			text, err = vision.ChatWithImages(modelName, prompt, images)
+		} else {
+			text, err = chatter.ChatWithOptions(modelName, prompt, chatParamsFromSetting())
+		}
 		ch <- outcome{text, err}
 	}()
 	timer := time.NewTimer(timeout)
@@ -395,6 +413,12 @@ type AgentParams struct {
 	RoundsUsed int            `json:"rounds_used"`
 	// Free 创建时是否命中免积分对话开关（契约第 7 条）：一次落库，之后运营翻转开关不影响在途任务。
 	Free bool `json:"free,omitempty"`
+	// SkillTitle / SkillGuide 用户这次选中的技能。空则提示词不出现【当前技能】。
+	// 老任务没有这两字段，按空读，回放时提示词与当时没选技能一样。
+	SkillTitle string `json:"skill_title,omitempty"`
+	SkillGuide string `json:"skill_guide,omitempty"`
+	// ImageIds 本轮用户附带的图片，最多 4 张。只在第一轮送给模型看。
+	ImageIds []int `json:"image_ids,omitempty"`
 }
 
 type agentTaskParams struct {
@@ -409,6 +433,10 @@ type AgentRequest struct {
 	Nodes     []AssistNode `json:"nodes"`
 	History   []AssistTurn `json:"history"`
 	MaxRounds int          `json:"max_rounds"`
+	// SkillId 选中的技能。官方 / 已上架 / 本人技能会把手册写进规划提示词；0 表示没选。
+	SkillId int `json:"skill_id"`
+	// ImageIds 本轮附带的图片资产，最多 4 张。
+	ImageIds []int `json:"image_ids"`
 }
 
 func normalizeAgentMode(mode string) string {
@@ -542,6 +570,58 @@ func agentLoopNodes(refs []agentNodeRef) ([]AssistNode, map[string]*AgentNodeRec
 	return nodes, last
 }
 
+// loadAgentSkill 读取这次选中的技能。skillId<=0 表示没选。
+// 权限与 POST /user/task 的 skill_id 相同：官方或已上架，或本人的技能。
+func loadAgentSkill(userId, skillId int) (title, guide string, err error) {
+	if skillId <= 0 {
+		return "", "", nil
+	}
+	s, e := model.GetSkillById(skillId)
+	if e != nil || s == nil || !(s.PublicVisible() || s.UserId == userId) {
+		return "", "", errors.New("技能不存在或未上架")
+	}
+	return clipRunes(strings.TrimSpace(s.Title), 80), agentSkillGuideText(s), nil
+}
+
+// loadAgentImages 校验本轮附带的图片。最多 4 张，必须是本人的图片。
+func loadAgentImages(userId int, ids []int) ([]int, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	seen := map[int]bool{}
+	kept := make([]int, 0, 4)
+	for _, id := range ids {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if len(kept) >= 4 {
+			break
+		}
+		asset, err := model.GetUserAsset(userId, id)
+		if err != nil || asset.Type != model.AssetTypeImage {
+			return nil, errors.New("附带的图片不存在")
+		}
+		kept = append(kept, id)
+	}
+	return kept, nil
+}
+
+func agentImageAssets(userId int, ids []int) []*model.Asset {
+	out := make([]*model.Asset, 0, len(ids))
+	for _, id := range ids {
+		if len(out) >= 4 {
+			break
+		}
+		asset, err := model.GetUserAsset(userId, id)
+		if err != nil || asset.Type != model.AssetTypeImage {
+			continue
+		}
+		out = append(out, asset)
+	}
+	return out
+}
+
 // NewAgentTask 校验请求、补全上次生成记录、组装文本任务（未入库）。签名与 NewAssistTask 同形。
 func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.GenerationTask, GenerationProvider, error) {
 	// 运营开关（setting.AgentEnabled，缺省开启）：关掉后不再接受新任务，已在跑的任务照旧跑完
@@ -557,6 +637,14 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	}
 	if len([]rune(question)) > assistMaxQuestion {
 		return nil, nil, fmt.Errorf("问题太长了，最多 %d 字", assistMaxQuestion)
+	}
+	skillTitle, skillGuide, err := loadAgentSkill(userId, req.SkillId)
+	if err != nil {
+		return nil, nil, err
+	}
+	imageIds, err := loadAgentImages(userId, req.ImageIds)
+	if err != nil {
+		return nil, nil, err
 	}
 	mode := normalizeAgentMode(req.Mode)
 	modelName := AgentModel(req.Model)
@@ -579,7 +667,9 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	prompt := BuildAgentPrompt(AgentPromptInput{
 		Mode: mode, Kinds: AgentKindSchemas(), Models: agentCatalogHints(DBModelCatalog{}),
 		Canvas: AgentCanvasText(nodes, agentNodeRecords(last)), History: history,
-		Question: question, Round: 1, MaxRounds: maxRounds,
+		Question: question, SkillTitle: skillTitle, SkillGuide: skillGuide,
+		HasImages: len(imageIds) > 0,
+		Round:     1, MaxRounds: maxRounds,
 		Knowledge: setting.GetChatKnowledge(),
 		// 建任务时还没解析团队空间（resolveTaskTeam 在控制器里后才调），事实按个人空间算，不为此改签名。
 		Facts: agentFactsFor(userId, 0, freeChat),
@@ -587,7 +677,7 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	params := agentTaskParams{Agent: &AgentParams{
 		Question: question, Mode: mode, MaxRounds: maxRounds,
 		Nodes: agentNodeRefs(nodes, last), History: history,
-		Free: freeChat,
+		Free: freeChat, SkillTitle: skillTitle, SkillGuide: skillGuide, ImageIds: imageIds,
 	}}
 	raw, _ := json.Marshal(params)
 	return &model.GenerationTask{
@@ -680,7 +770,10 @@ func NewAgentRetryTask(userId int, cv *model.Canvas, src *model.GenerationTask, 
 	params := agentTaskParams{Agent: &AgentParams{
 		Question: srcParams.Agent.Question, Mode: mode, MaxRounds: rounds, RetryOf: src.Id,
 		Nodes: srcParams.Agent.Nodes, History: history,
-		Free: setting.IsChatFreeEnabled(),
+		Free:       setting.IsChatFreeEnabled(),
+		SkillTitle: srcParams.Agent.SkillTitle,
+		SkillGuide: srcParams.Agent.SkillGuide,
+		ImageIds:   srcParams.Agent.ImageIds,
 	}}
 	raw, _ := json.Marshal(params)
 	return &model.GenerationTask{
@@ -773,7 +866,9 @@ func RunAgentLoop(task *model.GenerationTask, chatter AgentChatter) {
 	nodes, last := agentLoopNodes(ap.Nodes)
 	isMember := IsMemberForPricing(task.UserId, task.TeamId)
 	in := AgentLoopInput{
-		UserId: task.UserId, TeamId: task.TeamId, Model: task.Model, Question: ap.Question, Mode: mode,
+		UserId: task.UserId, TeamId: task.TeamId, Model: task.Model, Question: ap.Question,
+		SkillTitle: ap.SkillTitle, SkillGuide: ap.SkillGuide,
+		Images: agentImageAssets(task.UserId, ap.ImageIds), Mode: mode,
 		MaxRounds: maxRounds, RoundTimeout: setting.GetAgentRoundTimeout(), TotalTimeout: setting.GetAgentTotalTimeout(),
 		MaxNodes: setting.GetAgentMaxNodes(), MaxPoints: setting.GetAgentMaxPoints(),
 		Nodes: nodes, LastTasks: last, History: ap.History, Canvas: cv,
