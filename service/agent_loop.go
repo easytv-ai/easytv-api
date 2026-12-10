@@ -101,10 +101,19 @@ type AgentLoopInput struct {
 	IsMember  bool
 	// Facts 平台事实（会员 / 免费对话 / 剩余次数 / 积分余额）正文，由调用方查好后注入。
 	// RunAgentRounds 是纯函数（不查库、单测里可能没有 DB），所以不在循环里现查；评测台 / 单测留空即可。
-	Facts     string
-	Templates func(keyword string, limit int) []AgentTemplate // nil 时 list_templates 工具返回「（没有可复用模板）」
-	Cancelled func() bool                                     // 每轮开始前调用；返回 true 立即停止。nil 表示不检查
-	Now       func() time.Time                                // 注入时钟（测总超时用）；nil → time.Now
+	Facts string
+	// ImageModel / VideoModel 向导默认图片、视频模型。空表示这一轮没有可用的默认模型。
+	ImageModel string
+	VideoModel string
+	Templates  func(keyword string, limit int) []AgentTemplate // nil 时 list_templates 工具返回「（没有可复用模板）」
+	Cancelled  func() bool                                     // 每轮开始前调用；返回 true 立即停止。nil 表示不检查
+	Now        func() time.Time                                // 注入时钟（测总超时用）；nil → time.Now
+	// ThoughtDelta 模型边生成边吐出的增量。reason 是思考通道，content 是正文。nil 表示不推。
+	ThoughtDelta func(reason, content string)
+	// ThoughtFlush 一轮模型返回后把还没写出的思考补上。nil 表示不推。
+	ThoughtFlush func()
+	// ToolNote 工具跑完后的说明，接在思考文字后面。nil 表示不推。
+	ToolNote func(line string)
 }
 
 // AgentLoopResult 循环结果。
@@ -155,6 +164,7 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 	opts := AgentValidateOptions{
 		Catalog: in.Catalog, IsMember: in.IsMember, MaxNodes: in.MaxNodes, MaxPoints: in.MaxPoints,
 		UserId: in.UserId, TeamId: in.TeamId,
+		ImageModel: in.ImageModel, VideoModel: in.VideoModel,
 	}
 	byId := map[string]assistNodeRef{}
 	for _, n := range in.Nodes {
@@ -196,12 +206,16 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 				HasImages: seeImages,
 				Issues:    issues, ToolFeed: toolFeed, Round: round, MaxRounds: maxRounds,
 				Knowledge: chatKnowledgeFromSetting(), Facts: in.Facts,
+				ImageModel: in.ImageModel, VideoModel: in.VideoModel,
 			})
 			var roundImages []*model.Asset
 			if seeImages {
 				roundImages = in.Images
 			}
-			raw, err := agentChat(ctx, chatter, in.Model, prompt, in.RoundTimeout, roundImages)
+			raw, err := agentChat(ctx, chatter, in.Model, prompt, in.RoundTimeout, roundImages, in.ThoughtDelta)
+			if in.ThoughtFlush != nil {
+				in.ThoughtFlush()
+			}
 			if err != nil {
 				// 网络错不消耗「无进展」计数
 				lastErr = err
@@ -219,6 +233,9 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 				sink.Step(AgentStepRecord{Round: round, Tool: parsed.Tool, Args: clipRunes(string(parsed.Args), 500),
 					Result: clipRunes(summary, 1000), OK: ok, Err: agentStepErr(ok, summary)})
 				toolFeed = appendAgentToolFeed(toolFeed, line)
+				if in.ToolNote != nil && strings.TrimSpace(summary) != "" {
+					in.ToolNote(summary)
+				}
 				break // 工具轮消耗一轮
 			}
 			if parsed.Kind != "plan" {
@@ -293,7 +310,8 @@ func appendAgentToolFeed(feed []string, line string) []string {
 }
 
 // agentChat 在 goroutine 里跑一轮模型调用，超时/取消都不阻塞循环。
-func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt string, timeout time.Duration, images []*model.Asset) (string, error) {
+// delta 非空且网关实现了 ChatStream 时，思考文字会边生成边交出来；流式失败且一个字都没有，再退回一次性调用。
+func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt string, timeout time.Duration, images []*model.Asset, delta func(reason, content string)) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -311,14 +329,26 @@ func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt stri
 				ch <- outcome{err: fmt.Errorf("模型调用异常：%v", r)}
 			}
 		}()
+		opts := chatParamsFromSetting()
 		var text string
 		var err error
-		if vision, ok := chatter.(interface {
-			ChatWithImages(modelName, prompt string, images []*model.Asset) (string, error)
-		}); ok && len(images) > 0 {
-			text, err = vision.ChatWithImages(modelName, prompt, images)
-		} else {
-			text, err = chatter.ChatWithOptions(modelName, prompt, chatParamsFromSetting())
+		streamed := false
+		if delta != nil {
+			if streamer, ok := chatter.(interface {
+				ChatStream(modelName, prompt string, opts ChatParams, images []*model.Asset, onDelta func(reasonDelta, contentDelta string)) (string, error)
+			}); ok {
+				text, err = streamer.ChatStream(modelName, prompt, opts, images, delta)
+				streamed = err == nil || text != ""
+			}
+		}
+		if !streamed {
+			if vision, ok := chatter.(interface {
+				ChatWithImages(modelName, prompt string, images []*model.Asset) (string, error)
+			}); ok && len(images) > 0 {
+				text, err = vision.ChatWithImages(modelName, prompt, images)
+			} else {
+				text, err = chatter.ChatWithOptions(modelName, prompt, opts)
+			}
 		}
 		ch <- outcome{text, err}
 	}()
@@ -419,6 +449,9 @@ type AgentParams struct {
 	SkillGuide string `json:"skill_guide,omitempty"`
 	// ImageIds 本轮用户附带的图片，最多 4 张。只在第一轮送给模型看。
 	ImageIds []int `json:"image_ids,omitempty"`
+	// ImageModel / VideoModel 这一轮实际用的向导默认图片、视频模型。
+	ImageModel string `json:"image_model,omitempty"`
+	VideoModel string `json:"video_model,omitempty"`
 }
 
 type agentTaskParams struct {
@@ -433,10 +466,14 @@ type AgentRequest struct {
 	Nodes     []AssistNode `json:"nodes"`
 	History   []AssistTurn `json:"history"`
 	MaxRounds int          `json:"max_rounds"`
-	// SkillId 选中的技能。官方 / 已上架 / 本人技能会把手册写进规划提示词；0 表示没选。
-	SkillId int `json:"skill_id"`
+	// SkillId 选中的一个技能。SkillIds 可带多个，选一个加一个。都空表示没选。
+	SkillId  int   `json:"skill_id"`
+	SkillIds []int `json:"skill_ids"`
 	// ImageIds 本轮附带的图片资产，最多 4 张。
 	ImageIds []int `json:"image_ids"`
+	// ImageModel / VideoModel 用户指定的出图、出视频模型。空表示 Auto，用向导默认。
+	ImageModel string `json:"image_model"`
+	VideoModel string `json:"video_model"`
 }
 
 func normalizeAgentMode(mode string) string {
@@ -455,6 +492,31 @@ func agentClampRounds(n int) int {
 		return AgentMaxRoundsHardLimit
 	}
 	return n
+}
+
+// agentConfiguredMediaModel 向导默认模型：后台 ComposeImageModel / ComposeVideoModel 优先，空或不可用时取该类型第一个已定价且已接入的模型。
+func agentConfiguredMediaModel(taskType string) string {
+	key := setting.ComposeImageModel
+	if taskType == model.TaskTypeVideo {
+		key = setting.ComposeVideoModel
+	}
+	if m := acceptedAgentMediaModel(taskType, setting.GetSettingString(key)); m != "" {
+		return m
+	}
+	return acceptedAgentMediaModel(taskType, PickDefaultModel(taskType))
+}
+
+// acceptedAgentMediaModel 只接受已定价、已接入、且类型对得上的模型。对不上就当没指定。
+func acceptedAgentMediaModel(taskType, name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	hint, err := (DBModelCatalog{}).Resolve(taskType, name)
+	if err != nil || hint == nil || hint.Type != taskType || hint.Model == "" {
+		return ""
+	}
+	return hint.Model
 }
 
 // AgentModel 规划用的文本模型：后台配置（setting.AgentModel，已定价 + 已接入）优先 → 请求指定
@@ -570,8 +632,36 @@ func agentLoopNodes(refs []agentNodeRef) ([]AssistNode, map[string]*AgentNodeRec
 	return nodes, last
 }
 
-// loadAgentSkill 读取这次选中的技能。skillId<=0 表示没选。
+// loadAgentSkills 读取这次选中的技能，多个按选择顺序拼进同一段手册。
 // 权限与 POST /user/task 的 skill_id 相同：官方或已上架，或本人的技能。
+func loadAgentSkills(userId int, ids []int) (title, guide string, err error) {
+	seen := map[int]bool{}
+	var titles []string
+	var guides []string
+	for _, id := range ids {
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if len(seen) > 8 {
+			break
+		}
+		oneTitle, oneGuide, oneErr := loadAgentSkill(userId, id)
+		if oneErr != nil {
+			return "", "", oneErr
+		}
+		if oneTitle == "" && oneGuide == "" {
+			continue
+		}
+		titles = append(titles, oneTitle)
+		if strings.TrimSpace(oneGuide) != "" {
+			guides = append(guides, "【"+oneTitle+"】\n"+oneGuide)
+		}
+	}
+	return strings.Join(titles, "、"), clipRunes(strings.Join(guides, "\n\n"), 8000), nil
+}
+
+// loadAgentSkill 读取一个技能。skillId<=0 表示没选。
 func loadAgentSkill(userId, skillId int) (title, guide string, err error) {
 	if skillId <= 0 {
 		return "", "", nil
@@ -638,7 +728,11 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	if len([]rune(question)) > assistMaxQuestion {
 		return nil, nil, fmt.Errorf("问题太长了，最多 %d 字", assistMaxQuestion)
 	}
-	skillTitle, skillGuide, err := loadAgentSkill(userId, req.SkillId)
+	skillIds := req.SkillIds
+	if len(skillIds) == 0 && req.SkillId > 0 {
+		skillIds = []int{req.SkillId}
+	}
+	skillTitle, skillGuide, err := loadAgentSkills(userId, skillIds)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -664,6 +758,15 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	}
 	// 一次性读开关：提示词事实与落库的 free 标记必须来自同一个瞬间
 	freeChat := setting.IsChatFreeEnabled()
+	// 指定了就用指定的；Auto（空或不可用）回落到向导默认图片 / 视频模型。
+	imageModel := acceptedAgentMediaModel(model.TaskTypeImage, req.ImageModel)
+	videoModel := acceptedAgentMediaModel(model.TaskTypeVideo, req.VideoModel)
+	if imageModel == "" {
+		imageModel = agentConfiguredMediaModel(model.TaskTypeImage)
+	}
+	if videoModel == "" {
+		videoModel = agentConfiguredMediaModel(model.TaskTypeVideo)
+	}
 	prompt := BuildAgentPrompt(AgentPromptInput{
 		Mode: mode, Kinds: AgentKindSchemas(), Models: agentCatalogHints(DBModelCatalog{}),
 		Canvas: AgentCanvasText(nodes, agentNodeRecords(last)), History: history,
@@ -672,12 +775,14 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 		Round:     1, MaxRounds: maxRounds,
 		Knowledge: setting.GetChatKnowledge(),
 		// 建任务时还没解析团队空间（resolveTaskTeam 在控制器里后才调），事实按个人空间算，不为此改签名。
-		Facts: agentFactsFor(userId, 0, freeChat),
+		Facts:      agentFactsFor(userId, 0, freeChat),
+		ImageModel: imageModel, VideoModel: videoModel,
 	})
 	params := agentTaskParams{Agent: &AgentParams{
 		Question: question, Mode: mode, MaxRounds: maxRounds,
 		Nodes: agentNodeRefs(nodes, last), History: history,
 		Free: freeChat, SkillTitle: skillTitle, SkillGuide: skillGuide, ImageIds: imageIds,
+		ImageModel: imageModel, VideoModel: videoModel,
 	}}
 	raw, _ := json.Marshal(params)
 	return &model.GenerationTask{
@@ -774,6 +879,8 @@ func NewAgentRetryTask(userId int, cv *model.Canvas, src *model.GenerationTask, 
 		SkillTitle: srcParams.Agent.SkillTitle,
 		SkillGuide: srcParams.Agent.SkillGuide,
 		ImageIds:   srcParams.Agent.ImageIds,
+		ImageModel: srcParams.Agent.ImageModel,
+		VideoModel: srcParams.Agent.VideoModel,
 	}}
 	raw, _ := json.Marshal(params)
 	return &model.GenerationTask{
@@ -868,6 +975,7 @@ func RunAgentLoop(task *model.GenerationTask, chatter AgentChatter) {
 	in := AgentLoopInput{
 		UserId: task.UserId, TeamId: task.TeamId, Model: task.Model, Question: ap.Question,
 		SkillTitle: ap.SkillTitle, SkillGuide: ap.SkillGuide,
+		ImageModel: ap.ImageModel, VideoModel: ap.VideoModel,
 		Images: agentImageAssets(task.UserId, ap.ImageIds), Mode: mode,
 		MaxRounds: maxRounds, RoundTimeout: setting.GetAgentRoundTimeout(), TotalTimeout: setting.GetAgentTotalTimeout(),
 		MaxNodes: setting.GetAgentMaxNodes(), MaxPoints: setting.GetAgentMaxPoints(),
@@ -881,7 +989,12 @@ func RunAgentLoop(task *model.GenerationTask, chatter AgentChatter) {
 		Cancelled: cancelled,
 	}
 	sink := &dbAgentStepSink{taskId: task.Id, canvasId: task.CanvasId, userId: task.UserId, maxRounds: maxRounds}
+	live := newAgentLive(task.Id)
+	in.ThoughtDelta = live.deltas
+	in.ThoughtFlush = live.sync
+	in.ToolNote = live.tool
 	result := RunAgentRounds(context.Background(), chatter, in, sink)
+	live.stop()
 	// 任务被取消：CancelTask 已经全额退分，这里不再改状态、不再动积分
 	if cancelled() {
 		return
@@ -902,6 +1015,7 @@ func RunAgentLoop(task *model.GenerationTask, chatter AgentChatter) {
 	// 免积分对话（契约第 5 条）：整段跳过按轮结算与退差，cost_points 保持 0；状态与对账字段照常。
 	actual := settleAgentLoop(task, used, isMember)
 	plan.TaskId, plan.Status = task.Id, model.TaskStatusSucceeded
+	plan.Thinking = live.text()
 	stored, _ := json.Marshal(plan)
 	// 对账字段（6.4）：实际轮数与计划字节数写回任务 params
 	ap.RoundsUsed, ap.PlanBytes = used, len(stored)

@@ -736,3 +736,31 @@ func TestListTemplatesFeedsGraph(t *testing.T) {
 		t.Fatalf("没有 graph 的条目不该多一行空结构：\n%s", text)
 	}
 }
+
+func TestCompileAgentGraphUsesPinnedModels(t *testing.T) {
+	cat := agentTestCatalog()
+	cat.hints["image|seedream"] = &AgentModelHint{Model: "seedream", Type: "image", Label: "Seedream", Unit: "image", Points: 6}
+	cat.points["image|seedream"] = 6
+	g := agentBaseGraph()
+	video := agentVideoNode("n3", 800, 0)
+	video.Data["params"] = map[string]any{"duration": 8, "resolution": "480P"}
+	g.Nodes = append(g.Nodes, video)
+	g.Edges = append(g.Edges, WorkflowEdge{Source: "n2", Target: "n3"})
+	compiled, report := CompileAgentGraph(g, AgentValidateOptions{
+		Catalog: cat, ImageModel: "seedream", VideoModel: "kling-v1",
+	})
+	if !report.OK {
+		t.Fatalf("指定模型后应能通过：%v", report.Errors)
+	}
+	if got := agentNodeOf(t, compiled, "n2").Data["model"]; got != "seedream" {
+		t.Fatalf("图片节点应改成 seedream，得到 %v", got)
+	}
+	vid := agentNodeOf(t, compiled, "n3")
+	if vid.Data["model"] != "kling-v1" {
+		t.Fatalf("视频节点应保持 kling-v1，得到 %v", vid.Data["model"])
+	}
+	params, _ := vid.Data["params"].(map[string]any)
+	if params["duration"] != 10 || params["resolution"] != "720P" {
+		t.Fatalf("档位应收到模型支持的值，得到 %v", params)
+	}
+}

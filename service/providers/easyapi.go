@@ -18,6 +18,7 @@
 package providers
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -496,6 +497,145 @@ func (p *EasyAPIProvider) ChatWithOptions(modelName, prompt string, opts service
 		return "", errors.New("网关未返回内容")
 	}
 	return strings.TrimSpace(resp.Choices[0].Message.Content), nil
+}
+
+// ChatStream 以 stream:true 调用 /v1/chat/completions。网关若忽略流式、直接回一整段 JSON，也按一次性结果处理。
+// onDelta 收到的是增量：reason 来自 reasoning_content / reasoning，content 是正文。
+func (p *EasyAPIProvider) ChatStream(modelName, prompt string, opts service.ChatParams, images []*model.Asset, onDelta func(reasonDelta, contentDelta string)) (string, error) {
+	body := chatRequestBody(modelName, prompt, opts)
+	if len(images) > 0 {
+		content := []map[string]any{{"type": "text", "text": prompt}}
+		for _, a := range images {
+			url, err := chatImageUrl(a)
+			if err != nil {
+				return "", err
+			}
+			content = append(content, map[string]any{"type": "image_url", "image_url": map[string]string{"url": url}})
+		}
+		body["messages"] = []map[string]any{{"role": "user", "content": content}}
+	}
+	body["stream"] = true
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequest(http.MethodPost, p.baseUrl+"/v1/chat/completions", bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+p.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := p.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("请求网关失败：%w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 400 {
+		data, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return "", gatewayCallError(res.StatusCode, "/v1/chat/completions", gatewayErrorMessage(data))
+	}
+	reader := bufio.NewReader(res.Body)
+	for {
+		peek, err := reader.Peek(1)
+		if err != nil {
+			return "", err
+		}
+		if peek[0] == ' ' || peek[0] == '\n' || peek[0] == '\r' || peek[0] == '\t' {
+			_, _ = reader.ReadByte()
+			continue
+		}
+		break
+	}
+	first, err := reader.Peek(1)
+	if err != nil {
+		return "", err
+	}
+	if first[0] == '{' {
+		data, err := io.ReadAll(reader)
+		if err != nil {
+			return "", err
+		}
+		return finishChatJSON(data, onDelta)
+	}
+	return readChatSSE(reader, onDelta)
+}
+
+func finishChatJSON(data []byte, onDelta func(string, string)) (string, error) {
+	var resp struct {
+		Choices []struct {
+			Message struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				Reasoning        string `json:"reasoning"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return "", fmt.Errorf("网关响应解析失败：%s", strings.TrimSpace(string(data)))
+	}
+	if len(resp.Choices) == 0 {
+		return "", errors.New("网关未返回内容")
+	}
+	msg := resp.Choices[0].Message
+	reason := msg.ReasoningContent
+	if reason == "" {
+		reason = msg.Reasoning
+	}
+	content := strings.TrimSpace(msg.Content)
+	if onDelta != nil && (reason != "" || content != "") {
+		onDelta(reason, content)
+	}
+	return content, nil
+}
+
+func readChatSSE(r io.Reader, onDelta func(string, string)) (string, error) {
+	var content strings.Builder
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" || payload == "[DONE]" {
+			if payload == "[DONE]" {
+				break
+			}
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal([]byte(payload), &chunk) != nil || len(chunk.Choices) == 0 {
+			continue
+		}
+		d := chunk.Choices[0].Delta
+		reason := d.ReasoningContent
+		if reason == "" {
+			reason = d.Reasoning
+		}
+		if onDelta != nil && (reason != "" || d.Content != "") {
+			onDelta(reason, d.Content)
+		}
+		content.WriteString(d.Content)
+	}
+	if err := sc.Err(); err != nil {
+		if content.Len() > 0 {
+			return content.String(), nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(content.String()), nil
 }
 
 // chatImageMax 文本任务随消息带的图片上限（反推提示词等看图场景）

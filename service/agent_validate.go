@@ -37,6 +37,9 @@ type AgentValidateOptions struct {
 	UserId      int               // 预留：素材归属校验
 	TeamId      int
 	ChangeIndex int // 该图属于第几条 change（写进 AgentIssue.ChangeIndex）
+	// ImageModel / VideoModel 向导默认图片、视频模型。非空时编译阶段改写节点上的 model。
+	ImageModel string
+	VideoModel string
 }
 
 // agentAssetForbidden 3.3 第 6 条：data 里禁止出现的素材与产物字段。
@@ -362,6 +365,11 @@ func compileAgentGraph(graph *CanvasWorkflowGraph, opts AgentValidateOptions) (*
 		if m, ok := data["model"].(string); ok {
 			data["model"] = strings.TrimSpace(m)
 		}
+		if pinned := agentPinnedModel(n.Kind, opts); pinned != "" && opts.Catalog != nil {
+			if h, err := opts.Catalog.Resolve(schema.TaskType, pinned); err == nil && h != nil && h.Type == schema.TaskType && h.Model != "" {
+				data["model"] = h.Model
+			}
+		}
 		if v, ok := data["videoMode"].(string); ok {
 			data["videoMode"] = strings.TrimSpace(v)
 		}
@@ -557,6 +565,9 @@ func compileAgentGraph(graph *CanvasWorkflowGraph, opts AgentValidateOptions) (*
 			}
 		}
 		if params, ok := data["params"].(map[string]any); ok {
+			if hint != nil && agentString(data["model"]) == agentPinnedModel(n.Kind, opts) && agentPinnedModel(n.Kind, opts) != "" {
+				snapPinnedParams(params, hint)
+			}
 			agentCheckParams(n.Id, params, hint, addErr)
 		}
 		if n.Kind == "video" || n.Kind == "director" {
@@ -651,6 +662,54 @@ func agentHasUpstreamKind(edges []WorkflowEdge, kindOf map[string]string, nodeId
 		}
 	}
 	return false
+}
+
+func agentPinnedModel(kind string, opts AgentValidateOptions) string {
+	switch kind {
+	case "image":
+		return strings.TrimSpace(opts.ImageModel)
+	case "video":
+		return strings.TrimSpace(opts.VideoModel)
+	default:
+		return ""
+	}
+}
+
+// snapPinnedParams 指定模型后，时长和分辨率对不上就收到该模型最近的合法档位，避免整张图因为换模型被打回。
+func snapPinnedParams(params map[string]any, hint *AgentModelHint) {
+	if hint == nil {
+		return
+	}
+	if raw, ok := params["duration"]; ok && len(hint.Durations) > 0 {
+		n, ok := agentInt(raw)
+		if !ok || !agentContainsInt(hint.Durations, n) {
+			params["duration"] = nearestAllowedInt(hint.Durations, n)
+		}
+	}
+	if raw, ok := params["resolution"]; ok && len(hint.Resolutions) > 0 {
+		v := strings.ToUpper(strings.TrimSpace(agentString(raw)))
+		if v == "" || !agentContainsString(hint.Resolutions, v) {
+			params["resolution"] = hint.Resolutions[0]
+		}
+	}
+}
+
+func nearestAllowedInt(list []int, n int) int {
+	best := list[0]
+	bestDist := absInt(best - n)
+	for _, v := range list[1:] {
+		if d := absInt(v - n); d < bestDist {
+			best, bestDist = v, d
+		}
+	}
+	return best
+}
+
+func absInt(n int) int {
+	if n < 0 {
+		return -n
+	}
+	return n
 }
 
 // agentCheckParams data.params 逐项校验（时长 / 分辨率必须命中模型档位，枚举必须在白名单里）。

@@ -120,6 +120,7 @@ func runAgentTool(name string, args json.RawMessage, in AgentLoopInput) (summary
 		opts := AgentValidateOptions{
 			Catalog: in.Catalog, IsMember: in.IsMember, MaxNodes: in.MaxNodes, MaxPoints: in.MaxPoints,
 			UserId: in.UserId, TeamId: in.TeamId,
+			ImageModel: in.ImageModel, VideoModel: in.VideoModel,
 		}
 		_, report := CompileAgentGraph(a.Graph, opts)
 		if strings.TrimSpace(name) == "estimate_points" {
