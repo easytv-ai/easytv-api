@@ -2,6 +2,7 @@ package providers
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -26,9 +27,12 @@ func TestParseGatewayParams(t *testing.T) {
 	if len(f.AspectRatios) != 3 {
 		t.Errorf("aspect ratios = %v", f.AspectRatios)
 	}
-	// 输入类型里有 video 也不给 video_reference：实测 Kling 带参考视频会被上游当成图片拒掉
+	// 输入类型里有 video 也不给 video_reference：role 枚举只有图片，实测 Kling 带参考视频会被上游当成图片拒掉
 	if len(f.Abilities) != 1 || f.Abilities[0] != "native_audio" {
 		t.Errorf("abilities = %v", f.Abilities)
+	}
+	if f.VideoReference || f.VideoReferenceKnown {
+		t.Errorf("Kling 这条通道没有输入素材表，不该下结论：%+v", f)
 	}
 
 	// enum 时长优先于范围，去重排序；字符串形式的数字也认
@@ -50,4 +54,107 @@ func TestParseGatewayParams(t *testing.T) {
 			t.Errorf("%q 不该算有结构化参数", raw)
 		}
 	}
+}
+
+// TestParseGatewayVideoReference 参考视频只看 input_references 的 role / type 枚举（API.md 28.3）。
+func TestParseGatewayVideoReference(t *testing.T) {
+	// wan3.0：role 里有 reference_video，正是这个模型当前缺的能力位
+	wan3 := json.RawMessage(`{"video":{"input":["text","image","audio","video"],"properties":{
+		"prompt":{"type":"string"},
+		"input_references":{"type":"array","items":{"type":"object","properties":{
+			"role":{"type":"string","enum":["first_frame","last_frame","reference_image","reference_video","reference_audio"]},
+			"type":{"type":"string","enum":["image","video","audio"]}}}}}}}`)
+	f, ok := ParseGatewayParams(wan3)
+	if !ok || !f.VideoReference || !f.VideoReferenceKnown {
+		t.Fatalf("wan3.0 应判定能收参考视频：%+v ok=%v", f, ok)
+	}
+	if !hasAbility(f.Abilities, "video_reference") {
+		t.Errorf("abilities = %v，应含 video_reference", f.Abilities)
+	}
+
+	// Kling 3.0 Omni：上游 input 写了 video，但 role / type 只有图片，必须判否
+	kling := json.RawMessage(`{"video":{"input":["text","image","video"],"properties":{
+		"input_references":{"type":"array","items":{"type":"object","properties":{
+			"role":{"type":"string","enum":["first_frame","last_frame","reference_image"]},
+			"type":{"type":"string","enum":["image"]}}}}}}}`)
+	f, _ = ParseGatewayParams(kling)
+	if f.VideoReference || !f.VideoReferenceKnown {
+		t.Fatalf("Kling 的 role 只有图片，不该判成能收参考视频：%+v", f)
+	}
+
+	// 网关没给输入素材表（如 wan2.6-r2v 的 params 是 {}）：不给结论，交给按名推断
+	if f, _ := ParseGatewayParams(json.RawMessage(`{"video":{"properties":{"duration":{"min":5,"max":5}}}}`)); f.VideoReferenceKnown {
+		t.Fatalf("没有输入素材表时不该下结论：%+v", f)
+	}
+}
+
+func TestInputRolesFromParams(t *testing.T) {
+	wan := json.RawMessage(`{"video":{"properties":{"input_references":{"type":"array","items":{"type":"object","properties":{
+		"role":{"type":"string","enum":["first_frame","last_frame","reference_image","reference_video","reference_audio"]}}}}}}}`)
+	first, ref, known := InputRolesFromParams(wan)
+	if !known || !first || !ref {
+		t.Fatalf("同时收首帧和参考视频：first=%v ref=%v known=%v", first, ref, known)
+	}
+	kling := json.RawMessage(`{"video":{"properties":{"input_references":{"type":"array","items":{"type":"object","properties":{
+		"role":{"type":"string","enum":["first_frame","last_frame","reference_image"]}}}}}}}`)
+	first, ref, known = InputRolesFromParams(kling)
+	if !known || !first || ref {
+		t.Fatalf("只收首帧：first=%v ref=%v known=%v", first, ref, known)
+	}
+	onlyVideo := json.RawMessage(`{"video":{"properties":{"input_references":{"type":"array","items":{"type":"object","properties":{
+		"role":{"type":"string","enum":["reference_video"]}}}}}}}`)
+	first, ref, known = InputRolesFromParams(onlyVideo)
+	if !known || first || !ref {
+		t.Fatalf("只收参考视频：first=%v ref=%v known=%v", first, ref, known)
+	}
+	if _, _, known := InputRolesFromParams(json.RawMessage(`{"video":{"properties":{"duration":{"min":5}}}}`)); known {
+		t.Fatal("没有素材表时不该下结论")
+	}
+}
+
+func TestSpellResolution(t *testing.T) {
+	kling := []string{"720P", "1080P"}
+	if got := spellResolution("720p", kling); got != "720P" {
+		t.Fatalf("Kling 枚举是大写，送出 %q", got)
+	}
+	if got := spellResolution("1080P", kling); got != "1080P" {
+		t.Fatalf("已经是枚举原文，送出 %q", got)
+	}
+	if got := spellResolution("2K", kling); got != "2K" {
+		t.Fatalf("枚举对不上应保持原文，送出 %q", got)
+	}
+	if got := spellResolution("720P", nil); got != "720p" {
+		t.Fatalf("没有参数表时应改成广场默认的小写，送出 %q", got)
+	}
+	seedance := []string{"480p", "720p", "1080p"}
+	if got := spellResolution("720P", seedance); got != "720p" {
+		t.Fatalf("Seedance 枚举是小写，送出 %q", got)
+	}
+	if got, ok := matchDeclared("16:9", []string{"16:9", "9:16", "1:1"}); !ok || got != "16:9" {
+		t.Fatalf("比例 = %q ok=%v", got, ok)
+	}
+}
+
+func TestFirstFrameExcludes(t *testing.T) {
+	wan := json.RawMessage(`{"video":{"properties":{"input_references":{
+		"media_constraints":{"first_frame":{"excludes":["reference_image","reference_video","reference_audio"]}},
+		"items":{"properties":{"role":{"enum":["first_frame","reference_video"]}}}}}}}`)
+	got, known := FirstFrameExcludes(wan)
+	if !known || strings.Join(got, ",") != "reference_image,reference_video,reference_audio" {
+		t.Fatalf("万相应读出首帧互斥：known=%v got=%v", known, got)
+	}
+	seedance := json.RawMessage(`{"video":{"properties":{"input_references":{"items":{"properties":{
+		"role":{"enum":["first_frame","reference_video"]}}}}}}}`)
+	if _, known := FirstFrameExcludes(seedance); known {
+		t.Fatal("没写 media_constraints 时不该当成互斥")
+	}
+}
+
+func hasAbility(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }

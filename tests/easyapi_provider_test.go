@@ -13,7 +13,7 @@ import (
 	"easytv-api/service/providers"
 )
 
-// fakeGateway 模拟 EasyAPI 网关（new-api 契约）。
+// fakeGateway 模拟 EasyAPI 网关。
 func fakeGateway(t *testing.T) (*httptest.Server, *[]string) {
 	t.Helper()
 	var seen []string
@@ -138,7 +138,7 @@ func TestEasyAPIProviderUnmappedError(t *testing.T) {
 	}
 }
 
-// ===== 新版 /v1/videos API 测试 =====
+// ===== /v1/videos API 测试 =====
 
 // fakeV2VideoGateway 模拟 /v1/videos 任务端点的网关。
 func fakeV2VideoGateway(t *testing.T) (*httptest.Server, *[]string) {
@@ -206,7 +206,7 @@ func fakeV2VideoGateway(t *testing.T) (*httptest.Server, *[]string) {
 	return srv, &seen
 }
 
-// TestV2VideoAPIFlow 测试新版视频 API 的请求组装与响应解析。
+// TestV2VideoAPIFlow /v1/videos 的请求组装与响应解析。
 func TestV2VideoAPIFlow(t *testing.T) {
 	srv, seen := fakeV2VideoGateway(t)
 	defer srv.Close()
@@ -277,12 +277,14 @@ func TestVideoRoleType(t *testing.T) {
 		{"first_frame", "image", "first_frame", true},
 		{"image", "image", "first_frame", true}, // 向后兼容归一
 		{"last_frame", "image", "last_frame", true},
-		{"reference", "image", "reference", true},
+		{"reference", "image", "reference_image", true},
+		{"reference_image", "image", "reference_image", true},
 		{"reference_video", "video", "reference_video", true},
 		{"reference_audio", "audio", "reference_audio", true},
-		{"character", "image", "reference", true}, // 画布角色参考 / 主体库
-		{"scene", "image", "reference", true},
-		{"style", "image", "reference", true},
+		{"character", "image", "reference_image", true}, // 画布角色参考 / 主体库
+		{"scene", "image", "reference_image", true},
+		{"style", "image", "reference_image", true},
+		{"subject", "image", "reference_image", true},
 		{"voice", "audio", "reference_audio", true},
 		{"unknown_role", "", "", false},
 	}

@@ -10,12 +10,14 @@ import (
 
 // Work 作品：从资产发布出来的成片，公开信息流的数据源。见 API.md 1.5。
 type Work struct {
-	Id          int  `json:"id" gorm:"comment:作品ID"`
-	UserId      int  `json:"user_id" gorm:"index;comment:作者用户ID"`
-	ProjectId   int  `json:"project_id" gorm:"default:0;comment:所属项目ID"`
-	CanvasId    int  `json:"canvas_id" gorm:"default:0;comment:发布时所在画布ID（制作过程）"`
-	ShowProcess bool `json:"show_process" gorm:"default:true;comment:播放页是否公开制作过程"`
-	// 做同款（T5）：开源作品允许他人把来源画布复制到自己的项目
+	Id        int `json:"id" gorm:"comment:作品ID"`
+	UserId    int `json:"user_id" gorm:"index;comment:作者用户ID"`
+	ProjectId int `json:"project_id" gorm:"default:0;comment:所属项目ID"`
+	CanvasId  int `json:"canvas_id" gorm:"default:0;comment:发布时所在画布ID（制作过程）"`
+	// 不能写 gorm:"default:true"（gorm v1.25.2，同 canvas_agent_step.OK）：
+	// INSERT 会省略布尔零值，取消勾选的 false 会被库默认值盖成 true。未传时由 CreateWork 在 Go 里默认 true。
+	ShowProcess bool `json:"show_process" gorm:"comment:播放页是否公开制作过程"`
+	// 做同款：开源作品允许他人把来源画布复制到自己的项目
 	SourceCanvasId int    `json:"source_canvas_id" gorm:"default:0;comment:做同款来源画布 ID（必须属于作者）"`
 	SourceSkillId  int    `json:"source_skill_id" gorm:"default:0;comment:使用的 Skill ID，0 无"`
 	OpenSource     int    `json:"open_source" gorm:"type:tinyint;index;default:0;comment:1 开源：允许他人做同款"`
@@ -49,6 +51,10 @@ type Work struct {
 	Liked bool `json:"liked" gorm:"-"`
 	// Source 开源作品的来源信息（非表字段，open_source=1 时由 AttachSource 填充）
 	Source *WorkSource `json:"source,omitempty" gorm:"-"`
+	// Follow30d 近 30 天从这部片子的播放页点下去的关注人数（我的作品列表才填）
+	Follow30d int `json:"follow_30d,omitempty" gorm:"-"`
+	// RemixWorks 从这部作品做同款后，又发布出来的成片数（我的作品列表才填）
+	RemixWorks int `json:"remix_works,omitempty" gorm:"-"`
 }
 
 // WorkSource 公开详情里的做同款来源（API.md 7.2）。
@@ -157,10 +163,11 @@ func GetLikedWorks(userId int, pageInfo *common.PageInfo) (list []*Work, total i
 	return list, total, nil
 }
 
-// WorkAuthor 作品作者摘要。
+// WorkAuthor 作品作者摘要。头像来自用户资料 setting.avatar。
 type WorkAuthor struct {
 	Id       int    `json:"id"`
 	Nickname string `json:"nickname"`
+	Avatar   string `json:"avatar,omitempty"`
 }
 
 func (Work) TableName() string { return "work" }
@@ -234,7 +241,7 @@ type WorkFilter struct {
 	Category     string
 	Featured     *int
 	ReviewStatus *int
-	// Lang 语种过滤（F6）：zh 含空值（历史作品）
+	// Lang 语种过滤：zh 含空值（历史作品）
 	Lang string
 }
 
@@ -314,7 +321,26 @@ func GetUserNicknames(ids []int) map[int]string {
 	return names
 }
 
-// attachWorkAuthors 填充作者昵称。
+// GetUserAvatars 批量取用户头像（setting.avatar）。
+func GetUserAvatars(ids []int) map[int]string {
+	avatars := map[int]string{}
+	if len(ids) == 0 {
+		return avatars
+	}
+	var users []struct {
+		Id      int
+		Setting string
+	}
+	DB.Unscoped().Model(&User{}).Select("id, setting").Where("id IN ?", ids).Scan(&users)
+	for _, u := range users {
+		if avatar := SettingAvatar(u.Setting); avatar != "" {
+			avatars[u.Id] = avatar
+		}
+	}
+	return avatars
+}
+
+// attachWorkAuthors 填充作者昵称和头像。
 func attachWorkAuthors(list []*Work) {
 	if len(list) == 0 {
 		return
@@ -323,9 +349,30 @@ func attachWorkAuthors(list []*Work) {
 	for _, w := range list {
 		ids = append(ids, w.UserId)
 	}
-	names := GetUserNicknames(ids)
+	var users []struct {
+		Id       int
+		Nickname string
+		Username string
+		Setting  string
+	}
+	DB.Unscoped().Model(&User{}).Select("id, nickname, username, setting").Where("id IN ?", ids).Scan(&users)
+	byId := make(map[int]struct {
+		Name   string
+		Avatar string
+	}, len(users))
+	for _, u := range users {
+		name := u.Nickname
+		if name == "" {
+			name = u.Username
+		}
+		byId[u.Id] = struct {
+			Name   string
+			Avatar string
+		}{Name: name, Avatar: SettingAvatar(u.Setting)}
+	}
 	for _, w := range list {
-		w.Author = &WorkAuthor{Id: w.UserId, Nickname: names[w.UserId]}
+		brief := byId[w.UserId]
+		w.Author = &WorkAuthor{Id: w.UserId, Nickname: brief.Name, Avatar: brief.Avatar}
 	}
 }
 

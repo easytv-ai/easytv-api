@@ -42,7 +42,7 @@ type Quote struct {
 	AddOnPrice  float64 `json:"add_on_price"`
 	OffLabel    string  `json:"off_label"`
 	IsMember    bool    `json:"is_member"`
-	// MemberDay 会员日折扣说明（M7 剩余项）；未命中会员日为空
+	// MemberDay 会员日折扣说明；未命中会员日为空
 	DiscountLabel string `json:"discount_label"`
 
 	plan *model.MembershipPlan
@@ -277,7 +277,7 @@ func FulfillOrder(orderId int, paymentMethod string) error {
 		return nil
 	})
 	if err == nil {
-		// 事务提交后再写事件与奖励：邀请首充返利（T12）、口令首充加赠（T15）
+		// 事务提交后再写事件与奖励：邀请首充返利、口令首充加赠
 		Track(o.UserId, model.TrackEventPaySuccess, map[string]any{
 			"order_no": o.OrderNo, "amount": o.Price, "kind": o.Kind, "plan_id": o.PlanId, "payment_method": paymentMethod,
 		})
@@ -348,7 +348,15 @@ func GiftPoints(userId, points, validDays int, reason string) error {
 // ===== 任务计费 =====
 
 // EstimateTaskPoints 按模型定价与参数估算积分；未定价返回 ErrNotFound。
+// 分辨率、参考视频倍率见 EstimateTaskPointsWithInputs。这里不看素材。
 func EstimateTaskPoints(taskType, modelName, paramsJSON string, isMember bool) (points int, price *model.ModelPrice, err error) {
+	return EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, "", isMember)
+}
+
+// EstimateTaskPointsWithInputs 同 EstimateTaskPoints，并用 inputs 判断有没有参考视频。
+// 基准单价 × 数量（按秒再 × 秒数）× 当前分辨率倍率 ×（有 reference_video 再乘一档）。
+// 万相 3.0 不乘那一档：计费秒数改成输出秒数 + 参考视频秒数。
+func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON string, isMember bool) (points int, price *model.ModelPrice, err error) {
 	price, err = model.GetModelPrice(modelName)
 	if err != nil {
 		return 0, nil, err
@@ -356,7 +364,7 @@ func EstimateTaskPoints(taskType, modelName, paramsJSON string, isMember bool) (
 	if price.Type != taskType {
 		return 0, nil, fmt.Errorf("模型 %s 不是 %s 类型", modelName, taskType)
 	}
-	// 会员价 → 促销价（T18）：有效期内取 min(标准价/会员价, 促销价)
+	// 会员价 → 促销价：有效期内取 min(标准价/会员价, 促销价)
 	unitPrice := price.EffectiveUnitPoints(isMember, common.GetTimestamp())
 	var params map[string]any
 	_ = json.Unmarshal([]byte(paramsJSON), &params)
@@ -364,8 +372,8 @@ func EstimateTaskPoints(taskType, modelName, paramsJSON string, isMember bool) (
 	if count < 1 {
 		count = 1
 	}
-	// 分段配音（API.md 25.1）：每段各调一次 TTS，按段数计费
-	if taskType == model.TaskTypeAudio {
+	// 分段配音（API.md 25.1）：按次计费的旧音频模型按段数放大；按秒计费时秒数已含分段，不再乘段数。
+	if taskType == model.TaskTypeAudio && price.Unit != model.PriceUnitSecond {
 		if segs, ok := params["segments"].([]any); ok && len(segs) > count {
 			count = len(segs)
 		}
@@ -377,15 +385,234 @@ func EstimateTaskPoints(taskType, modelName, paramsJSON string, isMember bool) (
 			count = n
 		}
 	}
+	// 图片高清：单价按产出像素计，产出 = 原图宽 × 高 × 倍数²。普通生图仍是单价 × 张数。
+	if taskType == model.TaskTypeImage {
+		if edit, _ := params["edit"].(string); edit == "upscale" {
+			return upscaleBillPoints(unitPrice, paramInt(params, "width", 0), paramInt(params, "height", 0), paramInt(params, "scale", 2), count), price, nil
+		}
+		// 表达式分档：输出尺寸档 + 输入图片数量。
+		inputImages := countInputImages(inputsJSON)
+		tier := model.NormalizePriceImageTier(paramString(params, "size"), paramInt(params, "width", 0), paramInt(params, "height", 0))
+		factor := price.ImageChargeFactor(tier, inputImages)
+		return model.ScalePoints(unitPrice*count, factor), price, nil
+	}
+	seconds := 0
 	units := count
 	if price.Unit == model.PriceUnitSecond {
-		seconds := paramInt(params, "duration", 5)
+		seconds = paramInt(params, "duration", 0)
 		if seconds < 1 {
-			seconds = 5
+			seconds = audioOrVideoSeconds(taskType, params)
 		}
 		units = seconds * count
 	}
-	return unitPrice * units, price, nil
+	hasVideo := inputsHaveReferenceVideo(inputsJSON)
+	hasImage := countInputImages(inputsJSON) > 0 || inputsHaveRole(inputsJSON, "first_frame")
+	hasAudioOut := paramBool(params, "audio") || paramBool(params, "generate_audio")
+	inputSeconds := 0
+	if hasVideo && price.NeedsReferenceSeconds() {
+		inputSeconds = referenceVideoSeconds(inputsJSON)
+	}
+	factor := price.ChargeFactorForTask(paramString(params, "resolution"), seconds, hasVideo, inputSeconds, hasImage, hasAudioOut)
+	return model.ScalePoints(unitPrice*units, factor), price, nil
+}
+
+// WithAudioDuration 音频任务缺 duration 时按文本/分段估算秒数写回 params，
+// 让按秒计费的预扣与前端估算同源（单段 TTS 的文本在 task.Prompt，不在 params）。
+func WithAudioDuration(paramsJSON, prompt string) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(paramsJSON), &m) != nil || m == nil {
+		m = map[string]any{}
+	}
+	if _, ok := m["duration"]; ok {
+		return paramsJSON
+	}
+	withText := map[string]any{}
+	for k, v := range m {
+		withText[k] = v
+	}
+	withText["text"] = prompt
+	m["duration"] = audioOrVideoSeconds(model.TaskTypeAudio, withText)
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+// audioOrVideoSeconds 缺 duration 时的秒数兜底：音频按文本/分段估算，视频默认 5。
+func audioOrVideoSeconds(taskType string, params map[string]any) int {
+	if taskType != model.TaskTypeAudio {
+		return 5
+	}
+	if segs, ok := params["segments"].([]any); ok && len(segs) > 0 {
+		total := 0.0
+		for i, s := range segs {
+			m, _ := s.(map[string]any)
+			text, _ := m["text"].(string)
+			total += float64(len([]rune(strings.TrimSpace(text)))) / 4.0
+			if i < len(segs)-1 {
+				pause := 0.35
+				if p, ok := m["pause"].(float64); ok && p > 0 {
+					pause = p
+				}
+				total += pause
+			}
+		}
+		if n := int(math.Ceil(total)); n >= 1 {
+			return n
+		}
+		return 1
+	}
+	if text, _ := params["text"].(string); strings.TrimSpace(text) != "" {
+		if n := int(math.Ceil(float64(len([]rune(strings.TrimSpace(text)))) / 4.0)); n >= 1 {
+			return n
+		}
+		return 1
+	}
+	return 5
+}
+
+func paramBool(params map[string]any, key string) bool {
+	switch v := params[key].(type) {
+	case bool:
+		return v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "true") || v == "1"
+	case float64:
+		return v != 0
+	}
+	return false
+}
+
+// countInputImages 统计输入素材里的图片张数（参考图/首帧/风格等角色都算输入图）。
+func countInputImages(inputsJSON string) int {
+	var inputs []struct {
+		Role string `json:"role"`
+	}
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil {
+		return 0
+	}
+	n := 0
+	for _, in := range inputs {
+		role := strings.ToLower(strings.TrimSpace(in.Role))
+		if role == "reference_video" || role == "reference_audio" {
+			continue
+		}
+		if role != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func inputsHaveRole(inputsJSON, role string) bool {
+	var inputs []struct {
+		Role string `json:"role"`
+	}
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil {
+		return false
+	}
+	for _, in := range inputs {
+		if strings.EqualFold(strings.TrimSpace(in.Role), role) {
+			return true
+		}
+	}
+	return false
+}
+
+// referenceVideoSeconds 参考视频的秒数合计，四舍五入到整数秒。没有时长记 0，不拿一个假秒数去加价。
+func referenceVideoSeconds(inputsJSON string) int {
+	ids := referenceVideoAssetIds(inputsJSON)
+	if len(ids) == 0 || model.DB == nil {
+		return 0
+	}
+	var rows []struct {
+		Duration float64
+	}
+	if err := model.DB.Model(&model.Asset{}).Select("duration").Where("id IN ?", ids).Find(&rows).Error; err != nil {
+		return 0
+	}
+	sum := 0.0
+	for _, row := range rows {
+		if row.Duration > 0 {
+			sum += row.Duration
+		}
+	}
+	if sum <= 0 {
+		return 0
+	}
+	seconds := int(math.Round(sum))
+	if seconds < 1 {
+		return 1
+	}
+	return seconds
+}
+
+func referenceVideoAssetIds(inputsJSON string) []int {
+	var inputs []struct {
+		AssetId int    `json:"asset_id"`
+		Role    string `json:"role"`
+	}
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil {
+		return nil
+	}
+	ids := make([]int, 0, len(inputs))
+	seen := map[int]bool{}
+	for _, in := range inputs {
+		if in.AssetId <= 0 || !strings.EqualFold(strings.TrimSpace(in.Role), "reference_video") || seen[in.AssetId] {
+			continue
+		}
+		seen[in.AssetId] = true
+		ids = append(ids, in.AssetId)
+	}
+	return ids
+}
+
+// inputsHaveReferenceVideo 素材里有没有参考视频。只有这个角色才乘参考视频倍率，首帧图不算。
+func inputsHaveReferenceVideo(inputsJSON string) bool {
+	if strings.TrimSpace(inputsJSON) == "" {
+		return false
+	}
+	var inputs []struct {
+		Role string `json:"role"`
+	}
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil {
+		return false
+	}
+	for _, in := range inputs {
+		if strings.EqualFold(strings.TrimSpace(in.Role), "reference_video") {
+			return true
+		}
+	}
+	return false
+}
+
+// upscaleBillBaseline 约一张 2K（1024×1024 再放大 2 倍）。
+// 一张这样的图按接近 1 倍单价计，更大的原图和更高的倍数按像素比例上浮。
+// 与前端 model-price.ts estimateUpscalePoints 同一整数口径。
+const upscaleBillBaseline int64 = 4_000_000
+
+// upscaleBillPoints 图片高清积分。有原图尺寸时按 ceil(单价 × 宽 × 高 × 倍数² / baseline)；
+// 再和倍数面积比（2→1、4→4、6→9 倍单价）取较高者。原图小于基准时不压到单价以下，
+// 更大的原图和更高的倍数仍按像素上浮。尺寸缺失时只用面积比。
+func upscaleBillPoints(unitPrice, width, height, scale, count int) int {
+	if unitPrice <= 0 {
+		return 0
+	}
+	if count < 1 {
+		count = 1
+	}
+	s := scale
+	if s != 4 && s != 6 {
+		s = 2
+	}
+	floor := unitPrice * (s * s / 4)
+	if width <= 0 || height <= 0 {
+		return floor * count
+	}
+	pixels := int64(width) * int64(height) * int64(s) * int64(s)
+	points := (int64(unitPrice)*pixels + upscaleBillBaseline - 1) / upscaleBillBaseline
+	if points < int64(floor) {
+		points = int64(floor)
+	}
+	return int(points) * count
 }
 
 // CheckModelDuration 提交前校验时长。各家模型允许的秒数不一样，
@@ -467,6 +694,11 @@ func WithSingleCount(paramsJSON string) string {
 	return string(b)
 }
 
+func paramString(params map[string]any, key string) string {
+	v, _ := params[key].(string)
+	return strings.TrimSpace(v)
+}
+
 func paramInt(params map[string]any, key string, def int) int {
 	switch v := params[key].(type) {
 	case float64:
@@ -482,7 +714,7 @@ func paramInt(params map[string]any, key string, def int) int {
 	return def
 }
 
-// FreezeTaskPoints 创建任务时预扣（一期：直接从批次扣减，失败退回）。
+// FreezeTaskPoints 创建任务时预扣（直接从批次扣减，失败退回）。
 // 买单账户按任务存下的 team_id 定（API.md 20）：个人空间扣自己，团队空间扣 owner 的积分池。
 func FreezeTaskPoints(task *model.GenerationTask, points int) error {
 	payer, err := PayerForTeam(task.UserId, task.TeamId)
@@ -495,7 +727,7 @@ func FreezeTaskPoints(task *model.GenerationTask, points int) error {
 	}
 	return model.DB.Transaction(func(tx *gorm.DB) error {
 		if payer != task.UserId {
-			// 团队成员花团队积分池时校验月度上限（F7）。锁住成员行串行化同一成员的预扣，
+			// 团队成员花团队积分池时校验月度上限（API.md 10.5）。锁住成员行串行化同一成员的预扣，
 			// 已用 = 已结算 + 进行中任务的预扣，否则前一个任务没跑完时后一个也能通过。
 			q, err := model.LockMemberQuota(tx, task.UserId)
 			if err != nil {
@@ -552,7 +784,7 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 		if err := succeed(tx, t); err != nil {
 			return err
 		}
-		// 团队成员月度已用额度（F7）：和任务离开进行中同时生效，额度校验才不会有空窗
+		// 团队成员月度已用额度（API.md 10.5）：和任务离开进行中同时生效，额度校验才不会有空窗
 		if t.PayerId > 0 && t.PayerId != t.UserId && t.PointsFrozen > 0 {
 			return model.AddMemberPointsUsedTx(tx, t.UserId, t.PointsFrozen)
 		}
@@ -561,6 +793,8 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 	if err != nil {
 		return err
 	}
+	// 蒙版、临时片段这类加工文件：生成已经成功，没摆在画布上就清掉
+	ReleaseTaskInputMedia(t.UserId, t.CanvasId, t.Inputs)
 	if t.Type == model.TaskTypeVideo {
 		// 首条视频：新手任务与邀请奖励的触发点（API.md 7.4）
 		TrackOnce(t.UserId, model.TrackEventFirstVideo, map[string]any{"task_no": t.TaskNo, "model": t.Model})
@@ -647,9 +881,16 @@ func FailTask(taskId int, msg string) error {
 
 // CancelTask 用户取消：置取消、退回预扣积分、免积分对话任务再退一次每日次数，全部同一事务提交。
 func CancelTask(userId, taskId int) error {
-	// 退分会把 points_frozen 清零，先记下金额，审计里才看得到退了多少
+	// 退分会把 points_frozen 清零，先记下金额，审计里才看得到退了多少。
+	// 已经交给模型的图片 / 视频 / 音频在这里直接拒绝，避免进事务后再退分。
 	frozen := 0
 	if t, err := model.GetTaskById(taskId); err == nil {
+		if t.UserId != userId {
+			return model.ErrTaskStatus
+		}
+		if model.MediaCancelBlocked(t) {
+			return model.ErrGenerationCommitted
+		}
 		frozen = t.PointsFrozen
 	}
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
@@ -715,7 +956,7 @@ func refundChatQuotaTx(tx *gorm.DB, t *model.GenerationTask) error {
 		return nil
 	}
 	// 消费日优先读创建时落的标记（params.agent.quota_day）：标记为空 = 创建时是会员 / 不限次、没消费过，不退；
-	// 老任务没有标记才按创建时间算消费日（老口径）。
+	// 老任务没有标记才按创建时间算消费日。
 	day, tagged := ChatQuotaDayOf(t)
 	if tagged && day == "" {
 		return nil
@@ -944,7 +1185,7 @@ func GrantMonthlyPoints() {
 	}
 }
 
-// WalletView 钱包总览。个人空间只展示自己的钱包（不再附团队积分池）；
+// WalletView 钱包总览。个人空间只展示自己的钱包（不附团队积分池）；
 // 团队空间展示团队积分池（owner 的余额）与 owner 的团队版会员，并附 team 块（API.md 20）。
 func WalletView(userId, teamId int) map[string]any {
 	view := map[string]any{

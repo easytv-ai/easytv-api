@@ -50,6 +50,20 @@ const (
 	AssetSourceImport = "import"
 )
 
+// LibrarySources 资产页两个桶，对齐画布产品的常见分法：
+// 生成历史放模型产出和成片导出；上传放用户自己传的和从别的空间引进的副本。
+// 裁切、抽帧、蒙版是加工文件，不进这两个桶。显式查其它 source 时返回 nil，按原值精确过滤。
+func LibrarySources(bucket string) []string {
+	switch bucket {
+	case AssetSourceGenerated:
+		return []string{AssetSourceGenerated, AssetSourceCompose}
+	case AssetSourceUpload:
+		return []string{AssetSourceUpload, AssetSourceImport}
+	default:
+		return nil
+	}
+}
+
 // AssetTypeFromMime 按 MIME 推断资产类型。
 func AssetTypeFromMime(mime string) string {
 	mime = strings.ToLower(mime)
@@ -166,6 +180,8 @@ type AssetFilter struct {
 	Type      string
 	Source    string
 	Keyword   string
+	// OmitMedia 用户资产列表默认不收加工文件（裁切 / 抽帧 / 蒙版，source=media）。显式传 source 时不忽略。
+	OmitMedia bool
 	// 用户侧空间（API.md 20）：Space=true 时 TeamId=0 只取 team_id=0（配合 UserId），TeamId>0 取该团队全部资产（忽略 UserId）
 	Space  bool
 	TeamId int
@@ -188,8 +204,12 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	if filter.Type != "" {
 		query = query.Where("type = ?", filter.Type)
 	}
-	if filter.Source != "" {
+	if sources := LibrarySources(filter.Source); sources != nil {
+		query = query.Where("source IN ?", sources)
+	} else if filter.Source != "" {
 		query = query.Where("source = ?", filter.Source)
+	} else if filter.OmitMedia {
+		query = query.Where("source <> ?", AssetSourceMedia)
 	}
 	if filter.Keyword != "" {
 		query = query.Where("name LIKE ?", "%"+filter.Keyword+"%")
@@ -211,6 +231,14 @@ func DeleteUserAsset(userId, id int) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+// DeleteUserAssets 把本人的多条资产一并软删除。空列表不碰表。
+func DeleteUserAssets(userId int, ids []int) error {
+	if userId <= 0 || len(ids) == 0 {
+		return nil
+	}
+	return DB.Where("user_id = ? AND id IN ?", userId, ids).Delete(&Asset{}).Error
 }
 
 // ===== 管理端 =====
@@ -291,14 +319,37 @@ func AdminDeleteAsset(id int) error {
 	return nil
 }
 
-// GetUserTrashAssets 用户回收站资产。
-func GetUserTrashAssets(userId int, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
-	query := DB.Unscoped().Model(&Asset{}).Where("user_id = ? AND deleted_at IS NOT NULL", userId)
+// GetUserTrashAssets 用户回收站资产。source 非空时只看该来源，资产页与列表一样只收 generated。
+func GetUserTrashAssets(userId int, source string, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
+	query := DB.Unscoped().Model(&Asset{}).Where("user_id = ? AND deleted_at IS NOT NULL AND source <> ?", userId, AssetSourceMedia)
+	if source != "" {
+		query = query.Where("source = ?", source)
+	}
 	if err = query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 	err = query.Order("deleted_at desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
 	return list, total, err
+}
+
+// PurgeUserAsset 彻底删除回收站里的一条资产。不在回收站的不会删。
+// 返回需要从存储删掉的 key；同一地址还有别的资产行用着时返回空串。
+func PurgeUserAsset(userId, id int) (string, error) {
+	var asset Asset
+	err := DB.Unscoped().Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).First(&asset).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", ErrNotFound
+		}
+		return "", err
+	}
+	if err = DB.Unscoped().Delete(&asset).Error; err != nil {
+		return "", err
+	}
+	if asset.StorageKey != "" && !assetUrlStillReferenced(asset.Url, asset.Id) {
+		return asset.StorageKey, nil
+	}
+	return "", nil
 }
 
 // RestoreAsset 用户恢复资产。

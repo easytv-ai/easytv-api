@@ -188,10 +188,41 @@ func TrashProject(c *gin.Context) {
 	if !ok {
 		return
 	}
+	graphs, err := model.CanvasGraphsByProject(id, ownerId, false)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
 	if err := model.TrashProject(ownerId, id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
+	service.ReleaseCanvasGraphs(graphs)
+	common.ApiSuccess(c, nil)
+}
+
+// PurgeProject 彻底删除回收站中的项目（DELETE /user/project/:id/purge）。只删已经在回收站里的，删后不可恢复。
+func PurgeProject(c *gin.Context) {
+	userId := c.GetInt("id")
+	id := paramInt(c, "id")
+	if id == 0 {
+		common.ApiErrorMsg(c, "无效的项目 ID")
+		return
+	}
+	ownerId, ok := projectOwnerForAdmin(c, userId, id, true)
+	if !ok {
+		return
+	}
+	graphs, err := model.CanvasGraphsByProject(id, ownerId, true)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
+	if err := model.PurgeUserProject(ownerId, id); err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
+	service.ReleaseCanvasGraphs(graphs)
 	common.ApiSuccess(c, nil)
 }
 
@@ -210,6 +241,9 @@ func RestoreProject(c *gin.Context) {
 	if err := model.RestoreProject(ownerId, id); err != nil {
 		respondModelError(c, err, "恢复失败")
 		return
+	}
+	if graphs, err := model.CanvasGraphsByProject(id, ownerId, false); err == nil {
+		service.RestoreCanvasGraphs(graphs)
 	}
 	common.ApiSuccess(c, nil)
 }

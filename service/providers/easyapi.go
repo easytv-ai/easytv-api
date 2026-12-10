@@ -1,13 +1,13 @@
-// Package providers 生成厂商接入。EasyTV 只接自家的 EasyAPI 大模型网关（new-api 体系），
+// Package providers 生成厂商接入。EasyTV 只接自家的 EasyAPI 大模型网关（OpenAI 兼容），
 // 不直连任何模型厂商；网关侧负责路由到 Kling / 即梦 / Vidu / Sora 等。
 //
-// 网关契约（OpenAI 兼容 + new-api 统一视频接口）：
+// 网关契约（OpenAI 兼容 + 统一视频接口）：
 //   - 文本：POST /v1/chat/completions
 //   - 图片：POST /v1/images/generations
 //   - 语音：POST /v1/audio/speech（返回二进制音频）
 //   - 视频：POST /v1/videos，GET /v1/videos/{job_id} 轮询；响应兼容包裹格式 {code,data:{job_id,status,download_url}}
 //     与直通格式 {id,status,progress,error}，成功但没有地址时取 GET /v1/videos/{job_id}/content，
-//     素材用 input_references[{type,url,role}] 数组：first_frame/last_frame/reference（image）、reference_video、reference_audio。
+//     素材用 input_references[{type,url,role}] 数组：first_frame/last_frame/reference_image（image）、reference_video、reference_audio。
 //
 // 网关配置（DB setting 表，管理端 /admin/gateway/config 热更新）：
 //   - EasyAPIGatewayKey       网关令牌（必填，缺省不注册 provider）
@@ -259,7 +259,7 @@ func parseParams(raw string) taskParams {
 // imageSizeFor 按模型族与清晰度推图片尺寸（任务没显式传 size 时）。
 //   - gpt-image 系只收 1024x1024 / 1536x1024 / 1024x1536（1792 是 DALL·E 3 的尺寸，edits 会回 400）；
 //   - dall-e 沿用 1792x1024 / 1024x1792；
-//   - 其他（seedream / qwen-image / gemini 等）：清晰度 2K 时给 2K 像素尺寸，否则沿用原来的映射。
+//   - 其他（seedream / qwen-image / gemini 等）：清晰度 2K 时给 2K 像素尺寸，否则按比例映射（sizeFromRatio）。
 func imageSizeFor(modelName, ratio, clarity string) string {
 	m := strings.ToLower(modelName)
 	if i := strings.LastIndex(m, "/"); i >= 0 {
@@ -319,20 +319,20 @@ func sizeFromRatio(ratio string) string {
 type InputReference struct {
 	Type string `json:"type"` // image / video / audio
 	Url  string `json:"url"`
-	Role string `json:"role"` // first_frame / last_frame / reference / reference_video / reference_audio
+	Role string `json:"role"` // first_frame / last_frame / reference_image / reference_video / reference_audio
 }
 
 // VideoRoleType 素材角色 → (input_references.type, 归一化 role)；"image" 向后兼容归一为 first_frame。
-// 不支持的返回 ("", "", false)。
+// 画布仍用 reference / character / scene / style / subject，出网关写成 reference_image
+// （与 easyapi.com 模型广场 playground 的 role 枚举一致）。不支持的返回 ("", "", false)。
 func VideoRoleType(role string) (string, string, bool) {
 	switch role {
 	case "first_frame", "image":
 		return "image", "first_frame", true
 	case "last_frame":
 		return "image", "last_frame", true
-	case "reference", "character", "scene", "style", "subject":
-		// 画布「角色 / 场景 / 风格」参考与主体库参考图：网关只认 reference
-		return "image", "reference", true
+	case "reference", "reference_image", "character", "scene", "style", "subject":
+		return "image", "reference_image", true
 	case "reference_video":
 		return "video", "reference_video", true
 	case "reference_audio", "voice":
@@ -359,7 +359,8 @@ func taskInputAsset(task *model.GenerationTask, assetId int) (*model.Asset, erro
 }
 
 // ExtractInputReferences 从任务 inputs（[{asset_id, role}]）构建参考素材列表：
-// 校验素材归属当前用户、URL 可公网访问、资产类型与角色匹配，并按角色推导 input_references.type。
+// 校验素材归属当前用户、资产类型与角色匹配，并按角色推导 input_references.type。
+// 网关拉不到的图片（本地磁盘存储）内联成 data URL，见 gatewayAssetUrl。
 func ExtractInputReferences(task *model.GenerationTask) ([]InputReference, error) {
 	var inputs []struct {
 		AssetId int    `json:"asset_id"`
@@ -367,6 +368,7 @@ func ExtractInputReferences(task *model.GenerationTask) ([]InputReference, error
 	}
 	_ = json.Unmarshal([]byte(task.Inputs), &inputs)
 	refs := make([]InputReference, 0, len(inputs))
+	replaced := map[int]int{}
 	for _, in := range inputs {
 		if in.Role == "mask" {
 			// 蒙版只对图片局部修改有意义，视频任务忽略
@@ -380,15 +382,72 @@ func ExtractInputReferences(task *model.GenerationTask) ([]InputReference, error
 		if err != nil {
 			return nil, err
 		}
-		if !strings.HasPrefix(asset.Url, "http") {
-			return nil, errors.New("视频生成的素材必须是可公网访问的地址（请配置 UPLOAD_BASE_URL）")
+		// 衔接镜有时把上一段视频本身塞进首帧 / 尾帧。网关只要图片，这里先抽末帧再交。
+		// 类型字段不准（other / 空）时按地址再认一次，避免末帧图已经入库仍报类型不符。
+		if refRole == "first_frame" || refRole == "last_frame" {
+			if service.AssetFrameKind(asset) == model.AssetTypeVideo {
+				frame, ferr := service.ExtractLastFrame(task.UserId, asset)
+				if ferr != nil {
+					return nil, ferr
+				}
+				if frame == nil || frame.Id <= 0 || service.AssetFrameKind(frame) != model.AssetTypeImage {
+					return nil, errors.New("取末帧失败")
+				}
+				replaced[in.AssetId] = frame.Id
+				asset = frame
+			}
+			if service.AssetFrameKind(asset) != model.AssetTypeImage {
+				return nil, fmt.Errorf("素材 %d 类型不符：角色 %s 需要 image 素材", asset.Id, in.Role)
+			}
+		} else if asset.Type != refType {
+			return nil, fmt.Errorf("素材 %d 类型不符：角色 %s 需要 %s 素材", asset.Id, in.Role, refType)
 		}
-		if asset.Type != refType {
-			return nil, fmt.Errorf("素材 %d 类型不符：角色 %s 需要 %s 素材", in.AssetId, in.Role, refType)
+		refUrl, err := gatewayAssetUrl(asset)
+		if err != nil {
+			return nil, err
 		}
-		refs = append(refs, InputReference{Type: refType, Url: asset.Url, Role: refRole})
+		refs = append(refs, InputReference{Type: refType, Url: refUrl, Role: refRole})
+	}
+	if len(replaced) > 0 {
+		if next, ok := replaceInputAssetIDs(task.Inputs, replaced); ok {
+			task.Inputs = next
+			_ = model.SetTaskInputs(task.Id, next)
+		}
 	}
 	return refs, nil
+}
+
+// replaceInputAssetIDs 把 inputs JSON 里被抽成图片的素材 id 换掉。换不了就保持原样。
+func replaceInputAssetIDs(inputsJSON string, replaced map[int]int) (string, bool) {
+	if len(replaced) == 0 {
+		return inputsJSON, false
+	}
+	var inputs []map[string]any
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil {
+		return inputsJSON, false
+	}
+	changed := false
+	for _, in := range inputs {
+		id := 0
+		switch v := in["asset_id"].(type) {
+		case float64:
+			id = int(v)
+		case int:
+			id = v
+		}
+		if next, ok := replaced[id]; ok && next > 0 && next != id {
+			in["asset_id"] = next
+			changed = true
+		}
+	}
+	if !changed {
+		return inputsJSON, false
+	}
+	raw, err := json.Marshal(inputs)
+	if err != nil {
+		return inputsJSON, false
+	}
+	return string(raw), true
 }
 
 // ===== 文本 =====
@@ -398,8 +457,8 @@ func (p *EasyAPIProvider) Chat(modelName, prompt string) (string, error) {
 	return p.ChatWithOptions(modelName, prompt, service.ChatParams{})
 }
 
-// chatRequestBody 组装 /v1/chat/completions 请求体。ChatParams 全零时只有 model + messages，
-// 与历史请求逐字段一致；只有配置非空时才追加可选字段（网关（OpenAI 兼容）对未知字段是静默忽略）。
+// chatRequestBody 组装 /v1/chat/completions 请求体。ChatParams 全零时只有 model + messages；
+// 配置非空才追加可选字段（OpenAI 兼容网关对未知字段静默忽略）。
 func chatRequestBody(modelName, prompt string, opts service.ChatParams) map[string]any {
 	body := map[string]any{
 		"model":    modelName,
@@ -443,7 +502,7 @@ func (p *EasyAPIProvider) ChatWithOptions(modelName, prompt string, opts service
 const chatImageMax = 4
 
 // ChatWithImages 带图片的 /v1/chat/completions：content 用 text + image_url 数组（OpenAI 视觉格式）。
-// 图片地址是公网 http(s) 时直接给 URL，否则读字节转 data URL。
+// 图片地址网关拉得到时直接给 URL，否则读字节转 data URL（见 gatewayAssetUrl）。
 func (p *EasyAPIProvider) ChatWithImages(modelName, prompt string, images []*model.Asset) (string, error) {
 	if len(images) == 0 {
 		return p.Chat(modelName, prompt)
@@ -477,20 +536,13 @@ func (p *EasyAPIProvider) ChatWithImages(modelName, prompt string, images []*mod
 }
 
 func chatImageUrl(a *model.Asset) (string, error) {
-	if strings.HasPrefix(a.Url, "https://") || strings.HasPrefix(a.Url, "http://") {
-		return a.Url, nil
-	}
-	img, err := readAssetImage(a)
-	if err != nil {
-		return "", err
-	}
-	return "data:" + http.DetectContentType(img.Data) + ";base64," + base64.StdEncoding.EncodeToString(img.Data), nil
+	return gatewayAssetUrl(a)
 }
 
 func (p *EasyAPIProvider) runText(task *model.GenerationTask) {
 	// 对话式工作流生成（API.md 32）：一个任务里跑多轮 ReAct，循环自己结束任务（成功/失败/退差）。
 	if service.IsAgentTask(task) {
-		service.RunAgentLoop(task, p) // *EasyAPIProvider 满足 service.AgentChatter（Chat，easyapi.go:397）
+		service.RunAgentLoop(task, p) // *EasyAPIProvider 满足 service.AgentChatter
 		return
 	}
 	refs, _, err := imageTaskRefs(task)
@@ -513,12 +565,61 @@ func (p *EasyAPIProvider) runText(task *model.GenerationTask) {
 
 // GenerateImage 调用 /v1/images/generations，返回图片 URL 或 base64 数据。
 func (p *EasyAPIProvider) GenerateImage(modelName, prompt, size string) (url string, b64 string, err error) {
-	return p.generateImage(modelName, prompt, size, "", nil)
+	return p.generateImage(modelName, prompt, size, "", nil, nil)
+}
+
+// schemaSkip 画布自己的业务字段，以及已经单独写进请求体的键。
+// 参数表里的标量（思考、反向提示词、改写、水印、种子等）要原样带上，和模型广场一样。
+var schemaSkip = map[string]bool{
+	"model": true, "prompt": true, "size": true, "quality": true, "n": true,
+	"image": true, "images": true, "mask": true,
+	"stream": true, "partial_images": true, "webhook_url": true, "metadata": true,
+	"response_format": true, "user": true, "safety_identifier": true,
+	"input": true, "instructions": true, "file": true, "files": true,
+	"count": true, "mode": true, "edit": true, "ratio": true, "clarity": true,
+	"width": true, "height": true, "scale": true, "duration": true, "resolution": true,
+	"aspect_ratio": true, "audio": true, "generate_audio": true, "preset": true,
+	"reverse": true, "frames": true, "optimize": true, "videoEditOperation": true,
+}
+
+// schemaScalars 把参数表里的字符串、布尔、数字交给网关。对象和数组不传。
+func schemaScalars(params taskParams) map[string]any {
+	extra := map[string]any{}
+	for key, value := range params {
+		if schemaSkip[key] || value == nil {
+			continue
+		}
+		switch v := value.(type) {
+		case string:
+			if text := strings.TrimSpace(v); text != "" {
+				extra[key] = text
+			}
+		case bool:
+			extra[key] = v
+		case float64:
+			extra[key] = v
+		}
+	}
+	return extra
+}
+
+func schemaFieldString(value any) (string, bool) {
+	switch v := value.(type) {
+	case string:
+		text := strings.TrimSpace(v)
+		return text, text != ""
+	case bool:
+		return strconv.FormatBool(v), true
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64), true
+	default:
+		return "", false
+	}
 }
 
 // generateImage 文生图；imageUrls 非空时按 url 方式带参考图（seedream / qwen-image / gemini image 等，
 // 单张给字符串、多张给数组，与火山方舟 / 通义的 image 参数一致）。
-func (p *EasyAPIProvider) generateImage(modelName, prompt, size, quality string, imageUrls []string) (string, string, error) {
+func (p *EasyAPIProvider) generateImage(modelName, prompt, size, quality string, imageUrls []string, extra map[string]any) (string, string, error) {
 	body := map[string]any{
 		"model":  modelName,
 		"prompt": prompt,
@@ -529,6 +630,12 @@ func (p *EasyAPIProvider) generateImage(modelName, prompt, size, quality string,
 	}
 	if quality != "" {
 		body["quality"] = quality
+	}
+	for k, v := range extra {
+		if text, ok := v.(string); ok && strings.TrimSpace(text) == "" {
+			continue
+		}
+		body[k] = v
 	}
 	switch len(imageUrls) {
 	case 0:
@@ -566,7 +673,7 @@ type ImageFile struct {
 
 // EditImage 调用 /v1/images/edits（OpenAI 图像模型）：multipart 上传原图 / 参考图与可选蒙版。
 // 一张图用 image 字段，多张用 image[]（与 OpenAI SDK 一致）；每个文件带真实 Content-Type，否则 OpenAI 回 unsupported mimetype。
-func (p *EasyAPIProvider) EditImage(modelName, prompt, size, quality string, images []ImageFile, mask *ImageFile) (string, string, error) {
+func (p *EasyAPIProvider) EditImage(modelName, prompt, size, quality string, images []ImageFile, mask *ImageFile, extra map[string]any) (string, string, error) {
 	if len(images) == 0 {
 		return "", "", errors.New("图片编辑缺少原图")
 	}
@@ -578,6 +685,13 @@ func (p *EasyAPIProvider) EditImage(modelName, prompt, size, quality string, ima
 	}
 	if quality != "" {
 		fields["quality"] = quality
+	}
+	for k, v := range extra {
+		text, ok := schemaFieldString(v)
+		if !ok {
+			continue
+		}
+		fields[k] = text
 	}
 	for k, v := range fields {
 		if err := w.WriteField(k, v); err != nil {
@@ -692,6 +806,86 @@ func imageTaskRefs(task *model.GenerationTask) (refs []*model.Asset, mask *model
 	return refs, mask, nil
 }
 
+// stylePresetImageURLs 任务套了风格库时，取出仍可用的参考图地址。
+// 风格不存在、已下架或不是本人的私有风格时不送参考图，提示词片段仍由创作台拼好。
+func stylePresetImageURLs(task *model.GenerationTask) []string {
+	id, ok := parseParams(task.Params).intVal("style_preset")
+	if !ok || id <= 0 {
+		return nil
+	}
+	s, err := model.GetStyleById(id)
+	if err != nil || !model.CanUseStyle(s, task.UserId) {
+		return nil
+	}
+	return s.RefURLList()
+}
+
+// appendStyleRefFiles 把风格参考图读成编辑接口的文件，总数不超过 imageRefMax。单张失败则整单失败。
+func appendStyleRefFiles(files *[]ImageFile, urls []string) error {
+	for _, raw := range urls {
+		if len(*files) >= imageRefMax {
+			return nil
+		}
+		file, err := readRemoteImageURL(raw)
+		if err != nil {
+			return err
+		}
+		*files = append(*files, file)
+	}
+	return nil
+}
+
+// appendStyleRefURLs 把风格参考图接到 generations 的图片地址后面，总数不超过 imageRefMax。
+func appendStyleRefURLs(urls []string, extra []string) []string {
+	for _, raw := range extra {
+		if len(urls) >= imageRefMax {
+			break
+		}
+		v := strings.TrimSpace(raw)
+		if v != "" {
+			urls = append(urls, v)
+		}
+	}
+	return urls
+}
+
+// readRemoteImageURL 读一张风格参考图。本地 /upload/ 走磁盘，公网地址下载。
+func readRemoteImageURL(raw string) (ImageFile, error) {
+	name := path.Base(strings.TrimSpace(raw))
+	if i := strings.IndexAny(name, "?#"); i >= 0 {
+		name = name[:i]
+	}
+	if name == "" || name == "." || name == "/" {
+		name = "style-ref.png"
+	}
+	var r io.ReadCloser
+	if key, ok := localUploadKey(raw); ok {
+		if strings.Contains(key, "..") {
+			return ImageFile{}, errors.New("无效的风格参考图地址")
+		}
+		f, err := os.Open(filepath.Join(service.UploadDir, filepath.FromSlash(key)))
+		if err != nil {
+			return ImageFile{}, fmt.Errorf("读取风格参考图失败：%v", err)
+		}
+		r = f
+	} else {
+		body, err := openResult(raw)
+		if err != nil {
+			return ImageFile{}, fmt.Errorf("读取风格参考图失败：%v", err)
+		}
+		r = body
+	}
+	defer r.Close()
+	data, err := io.ReadAll(io.LimitReader(r, imageRefMaxBytes+1))
+	if err != nil {
+		return ImageFile{}, err
+	}
+	if len(data) > imageRefMaxBytes {
+		return ImageFile{}, fmt.Errorf("风格参考图超过 %d MB", imageRefMaxBytes>>20)
+	}
+	return ImageFile{Name: name, Data: data}, nil
+}
+
 // readAssetImage 读素材字节（edits 表单上传用）：本地存储读盘，绝对地址下载。
 func readAssetImage(a *model.Asset) (ImageFile, error) {
 	name := path.Base(a.Url)
@@ -702,8 +896,7 @@ func readAssetImage(a *model.Asset) (ImageFile, error) {
 		name = fmt.Sprintf("asset-%d.png", a.Id)
 	}
 	var r io.ReadCloser
-	if strings.HasPrefix(a.Url, "/upload/") {
-		key := strings.TrimPrefix(a.Url, "/upload/")
+	if key, ok := localUploadKey(a.Url); ok {
 		if strings.Contains(key, "..") {
 			return ImageFile{}, errors.New("无效的素材地址")
 		}
@@ -762,16 +955,22 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 		_ = service.FailTask(task.Id, err.Error())
 		return
 	}
+	styleURLs := stylePresetImageURLs(task)
+	if mask != nil {
+		// 局部修改只对原图和蒙版有意义，风格参考图不插进去
+		styleURLs = nil
+	}
 	quality := imageQuality(model.InferImageInput(task.Model), params)
 	var url, b64 string
 	switch {
-	case len(refs) == 0 && mask != nil:
+	case len(refs) == 0 && len(styleURLs) == 0 && mask != nil:
 		err = errors.New("局部修改缺少原图")
-	case len(refs) == 0 || mode == model.ImageInputNone:
-		// 不支持参考图的模型：用户直接提交的参考图在创建接口已拒绝，走到这里的只有主体库并入的参考图，保留提示词里的主体描述
-		url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, nil)
+	case len(refs) == 0 && len(styleURLs) == 0 || mode == model.ImageInputNone:
+		// 不支持参考图的模型：用户直接提交的参考图在创建接口已拒绝，走到这里的只有主体库并入的参考图，保留提示词里的主体描述。
+		// 风格库的参考图同样不送，提示词里已经拼了风格片段。
+		url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, nil, schemaScalars(params))
 	case mode == model.ImageInputEdits:
-		files := make([]ImageFile, 0, len(refs))
+		files := make([]ImageFile, 0, len(refs)+len(styleURLs))
 		for _, a := range refs {
 			f, readErr := readAssetImage(a)
 			if readErr != nil {
@@ -779,6 +978,9 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 				break
 			}
 			files = append(files, f)
+		}
+		if err == nil {
+			err = appendStyleRefFiles(&files, styleURLs)
 		}
 		var maskFile *ImageFile
 		if err == nil && mask != nil {
@@ -794,22 +996,26 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 			}
 		}
 		if err == nil {
-			url, b64, err = p.EditImage(task.Model, task.Prompt, size, quality, files, maskFile)
+			url, b64, err = p.EditImage(task.Model, task.Prompt, size, quality, files, maskFile, schemaScalars(params))
 		}
 	default:
-		urls := make([]string, 0, len(refs))
+		urls := make([]string, 0, len(refs)+len(styleURLs))
 		for _, a := range refs {
-			if !strings.HasPrefix(a.Url, "http") {
-				err = errors.New("参考图必须是可公网访问的地址（请配置 UPLOAD_BASE_URL）")
+			refUrl, urlErr := gatewayAssetUrl(a)
+			if urlErr != nil {
+				err = urlErr
 				break
 			}
-			urls = append(urls, a.Url)
+			urls = append(urls, refUrl)
+		}
+		if err == nil {
+			urls = appendStyleRefURLs(urls, styleURLs)
 		}
 		if err == nil && mask != nil {
 			err = fmt.Errorf("模型 %s 不支持蒙版局部修改，请换 gpt-image 系模型", task.Model)
 		}
 		if err == nil {
-			url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, urls)
+			url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, urls, schemaScalars(params))
 		}
 	}
 	if err != nil {
@@ -882,7 +1088,7 @@ type videosAPIData struct {
 
 // parseVideosAPIResponse 解析 /v1/videos 响应。网关实际出现过、或同类网关常见的格式都兼容：
 //   - 包裹格式：{"code":200|"200"|"success", "msg":"", "data":{"job_id":"...", "download_url":"..."}}
-//   - 直通格式（OpenAI / new-api 视频对象）：{"id":"task_xxx", "status":"completed", "progress":100,
+//   - 直通格式（OpenAI 视频对象）：{"id":"task_xxx", "status":"completed", "progress":100,
 //     "error":{"message":"..."}, "metadata":{"url":"..."}}
 //
 // 字段类型不做强约束（code/id 可能是字符串或数字），避免一个类型不符就整条解析失败、任务白等 30 分钟。
@@ -998,6 +1204,55 @@ func anyNumber(v any) (float64, bool) {
 	return 0, false
 }
 
+// matchDeclared 在参数表枚举里按大小写不敏感找到原样写法。
+func matchDeclared(requested string, declared []string) (string, bool) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return "", false
+	}
+	for _, item := range declared {
+		item = strings.TrimSpace(item)
+		if item != "" && strings.EqualFold(item, requested) {
+			return item, true
+		}
+	}
+	return "", false
+}
+
+// spellResolution 出网关的分辨率。参数表有枚举就用枚举原文；没有枚举时沿用广场的默认档（小写 720p）。
+// 枚举对不上时保持调用方原文，避免把 2K 改成 2k。
+func spellResolution(requested string, declared []string) string {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return ""
+	}
+	if spelled, ok := matchDeclared(requested, declared); ok {
+		return spelled
+	}
+	if len(declared) == 0 {
+		return strings.ToLower(requested)
+	}
+	return requested
+}
+
+// gatewayVideoSpell 读该模型在网关参数表里声明的分辨率、比例枚举。读不到就当没声明。
+func gatewayVideoSpell(modelName string) (resolutions, aspects []string) {
+	modelName = strings.TrimSpace(modelName)
+	// 单测和进程刚起来时没有数据库，读不了网关开关，按「参数表没声明」处理
+	if modelName == "" || model.DB == nil || !setting.IsGatewayEnabled() {
+		return nil, nil
+	}
+	detail, err := FetchGatewayModelDetail(modelName, "")
+	if err != nil || detail == nil {
+		return nil, nil
+	}
+	fields, ok := ParseGatewayParams(detail.Params)
+	if !ok {
+		return nil, nil
+	}
+	return fields.Resolutions, fields.AspectRatios
+}
+
 // videoMetadataKeys 允许透传进 metadata 的参数。其余（count / mode / edit 等前端业务字段）不发：
 // 部分渠道会把 metadata 合并进上游请求体，多余字段可能被上游当未知参数拒绝。
 var videoMetadataKeys = []string{"negative_prompt", "camera_fixed", "watermark"}
@@ -1015,20 +1270,26 @@ func (p *EasyAPIProvider) CreateVideosAPITask(modelName, prompt string, inputRef
 		}
 		body["input_references"] = refs
 	}
-	if d := params.num("duration"); d > 0 {
+	if d := params.num("duration"); d > 0 || d == -1 {
 		body["duration"] = d
 	}
 	if size := params.str("size"); size != "" {
 		body["size"] = size
 	}
+	// 分辨率、比例按该模型参数表枚举的原样写法送出（720P 与 720p 不是同一个值）。
+	// 跟模型广场一样：对得上枚举就用枚举里的字符串；参数表没声明分辨率时才改成小写。
+	resolutions, aspects := gatewayVideoSpell(modelName)
 	if res := params.str("resolution"); res != "" {
-		body["resolution"] = strings.ToLower(res)
+		body["resolution"] = spellResolution(res, resolutions)
 	}
 	ratio := params.str("aspect_ratio")
 	if ratio == "" {
 		ratio = params.str("ratio") // 旧参数名向后兼容
 	}
 	if ratio != "" {
+		if spelled, ok := matchDeclared(ratio, aspects); ok {
+			ratio = spelled
+		}
 		body["aspect_ratio"] = ratio
 	}
 	if v, ok := params.boolVal("generate_audio"); ok {
@@ -1036,17 +1297,38 @@ func (p *EasyAPIProvider) CreateVideosAPITask(modelName, prompt string, inputRef
 	} else if v, ok := params.boolVal("audio"); ok {
 		body["generate_audio"] = v // 画布 / 向导的「生成音频」开关传的是 audio
 	}
+	if v, ok := params.boolVal("prompt_extend"); ok {
+		body["prompt_extend"] = v
+	}
 	if v, ok := params.intVal("seed"); ok {
 		body["seed"] = v
 	}
+	// 水印在参数表里是顶层布尔。已经按顶层送出的不再塞进 metadata，避免同一字段出现两份。
+	watermarkSet := false
+	if v, ok := params.boolVal("watermark"); ok {
+		body["watermark"] = v
+		watermarkSet = true
+	}
 	meta := map[string]any{}
 	for _, k := range videoMetadataKeys {
+		if k == "watermark" && watermarkSet {
+			continue
+		}
 		if v, ok := params[k]; ok {
 			meta[k] = v
 		}
 	}
 	if len(meta) > 0 {
 		body["metadata"] = meta
+	}
+	for key, value := range schemaScalars(params) {
+		if _, exists := body[key]; exists {
+			continue
+		}
+		if _, inMeta := meta[key]; inMeta {
+			continue
+		}
+		body[key] = value
 	}
 	raw, err := p.callRaw(http.MethodPost, "/v1/videos", body)
 	if err != nil && body["generate_audio"] != nil && strings.Contains(err.Error(), "generate_audio") {
@@ -1112,7 +1394,7 @@ func (p *EasyAPIProvider) QueryVideosAPITask(remoteId string) (*videoTask, error
 	}, nil
 }
 
-// openVideoContent 成功但响应里没有地址时（OpenAI / new-api 视频对象就是这样），
+// openVideoContent 成功但响应里没有地址时（OpenAI 视频对象就是这样），
 // 带鉴权取 GET /v1/videos/{id}/content。
 func (p *EasyAPIProvider) openVideoContent(remoteId string) (io.ReadCloser, error) {
 	req, err := http.NewRequest(http.MethodGet, p.baseUrl+"/v1/videos/"+remoteId+"/content", nil)

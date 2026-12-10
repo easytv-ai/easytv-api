@@ -26,14 +26,14 @@ func TestApplySkillGuideEmpty(t *testing.T) {
 func TestApplySkillGuideOrder(t *testing.T) {
 	s := &model.Skill{Guide: "先问清集数", OutputFormat: "每集一段"}
 	got := service.ApplySkillGuide(s, "写个短剧")
-	for _, want := range []string{"【执行规则】", "先问清集数", "【输出格式】", "每集一段", "【用户需求】", "写个短剧"} {
+	for _, want := range []string{"【技能指令】", "先问清集数", "【输出格式】", "每集一段", "【用户需求】", "写个短剧"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("结果里缺少 %q：\n%s", want, got)
 		}
 	}
 	// 规则必须排在用户需求前面，否则模型会先读到用户内容
-	if strings.Index(got, "【执行规则】") > strings.Index(got, "【用户需求】") {
-		t.Fatalf("执行规则应排在用户需求之前：\n%s", got)
+	if strings.Index(got, "【技能指令】") > strings.Index(got, "【用户需求】") {
+		t.Fatalf("技能指令应排在用户需求之前：\n%s", got)
 	}
 	if strings.Index(got, "【输出格式】") > strings.Index(got, "【用户需求】") {
 		t.Fatalf("输出格式应排在用户需求之前：\n%s", got)
@@ -41,7 +41,7 @@ func TestApplySkillGuideOrder(t *testing.T) {
 }
 
 func TestApplySkillGuidePartial(t *testing.T) {
-	// 只填了执行规则时不应该冒出空的【输出格式】段
+	// 只填了技能指令时不应该冒出空的【输出格式】段
 	s := &model.Skill{Guide: "先问清集数"}
 	got := service.ApplySkillGuide(s, "写个短剧")
 	if strings.Contains(got, "【输出格式】") {

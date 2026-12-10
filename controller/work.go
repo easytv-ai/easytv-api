@@ -126,7 +126,7 @@ func GetPublicWork(c *gin.Context) {
 	common.ApiSuccess(c, w)
 }
 
-// validateWorkSource 做同款来源校验（T5）：来源画布必须属于发布者；Skill 必须是官方或自己的；开源必须有来源画布。
+// validateWorkSource 做同款来源校验：来源画布必须属于发布者；Skill 必须是官方或自己的；开源必须有来源画布。
 func validateWorkSource(userId, sourceCanvasId, sourceSkillId, openSource int) string {
 	if openSource != 0 && openSource != 1 {
 		return "open_source 只能是 0 或 1"
@@ -177,7 +177,7 @@ func CloneWork(c *gin.Context) {
 	if name == "" {
 		name = src.Name
 	}
-	cv, err := model.CopyCanvasToUser(userId, src, "同款 · "+name, fmt.Sprintf("做同款：来自作品 #%d", w.Id))
+	cv, err := model.CopyCanvasToUser(userId, src, "同款 · "+name, fmt.Sprintf("做同款：来自作品 #%d", w.Id), w.Id)
 	if err != nil {
 		respondModelError(c, err, "复制失败")
 		return
@@ -228,6 +228,10 @@ func GetMyWorks(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
+	if err := model.AttachWorkGrowth(list); err != nil {
+		respondModelError(c, err, "查询失败")
+		return
+	}
 	pagedResponse(c, list, total)
 }
 
@@ -253,11 +257,11 @@ func CreateWork(c *gin.Context) {
 		Category    string `json:"category"`
 		CanvasId    int    `json:"canvas_id"`
 		ShowProcess *bool  `json:"show_process"`
-		// 做同款（T5）
+		// 做同款
 		SourceCanvasId int  `json:"source_canvas_id"`
 		SourceSkillId  int  `json:"source_skill_id"`
 		OpenSource     *int `json:"open_source"`
-		// Lang 作品语种（F6）：前端按界面语言传
+		// Lang 作品语种：前端按界面语言传
 		Lang string `json:"lang"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
@@ -346,7 +350,7 @@ func CreateWork(c *gin.Context) {
 		go service.SnapshotWorkTemplate(w.Id, w.UserId, w.SourceCanvasId)
 	}
 	service.TrackOnce(w.UserId, model.TrackEventFirstWork, map[string]any{"work_id": w.Id})
-	// 关注的作者发新作品：给粉丝发站内信（M11）
+	// 关注的作者发新作品：给粉丝发站内信
 	go NotifyFollowersNewWork(w, authorDisplayName(userId))
 	common.ApiSuccess(c, w)
 }
@@ -374,7 +378,7 @@ func UpdateMyWork(c *gin.Context) {
 		Category    *string `json:"category"`
 		Status      *int    `json:"status"`
 		ShowProcess *bool   `json:"show_process"`
-		// 做同款（T5）
+		// 做同款
 		SourceCanvasId *int `json:"source_canvas_id"`
 		SourceSkillId  *int `json:"source_skill_id"`
 		OpenSource     *int `json:"open_source"`
@@ -535,7 +539,7 @@ func GetWorkProcess(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
-	// 开源作品（T5）制作过程一律可看，没填制作画布时用来源画布；非开源保持原策略
+	// 开源作品制作过程一律可看，没填制作画布时用来源画布；非开源保持原策略
 	canvasId := w.CanvasId
 	if canvasId == 0 && w.CanClone() {
 		canvasId = w.SourceCanvasId
@@ -550,23 +554,7 @@ func GetWorkProcess(c *gin.Context) {
 		return
 	}
 	var graph struct {
-		Nodes []struct {
-			Id         string `json:"id"`
-			ParentNode string `json:"parentNode"`
-			Position   struct {
-				X float64 `json:"x"`
-				Y float64 `json:"y"`
-			} `json:"position"`
-			Data struct {
-				Kind    string `json:"kind"`
-				Label   string `json:"label"`
-				Prompt  string `json:"prompt"`
-				Content string `json:"content"`
-				Model   string `json:"model"`
-				RefUrl  string `json:"refUrl"`
-				AssetId int    `json:"assetId"`
-			} `json:"data"`
-		} `json:"nodes"`
+		Nodes []processGraphNode `json:"nodes"`
 		Edges []struct {
 			Source string `json:"source"`
 			Target string `json:"target"`
@@ -578,28 +566,8 @@ func GetWorkProcess(c *gin.Context) {
 			return
 		}
 	}
-	nodes := make([]gin.H, 0, len(graph.Nodes))
-	for _, n := range graph.Nodes {
-		if n.Data.Kind == "" || n.Data.Kind == "group" {
-			continue
-		}
-		// 只暴露资产地址（生成产物 / 上传素材），文本节点内容直接给
-		content := ""
-		if n.Data.Kind == "text" || n.Data.AssetId > 0 {
-			content = n.Data.Content
-		}
-		nodes = append(nodes, gin.H{
-			"id":      n.Id,
-			"kind":    n.Data.Kind,
-			"label":   n.Data.Label,
-			"prompt":  n.Data.Prompt,
-			"content": content,
-			"model":   n.Data.Model,
-			"ref_url": n.Data.RefUrl,
-			"x":       n.Position.X,
-			"y":       n.Position.Y,
-		})
-	}
+	// 组内坐标是相对父组的。公开页不挂 parent，必须先换成画布绝对坐标，否则各组的子节点会叠在同一处。
+	nodes := buildWorkProcessNodes(graph.Nodes)
 	edges := make([]gin.H, 0, len(graph.Edges))
 	for _, e := range graph.Edges {
 		edges = append(edges, gin.H{"source": e.Source, "target": e.Target})

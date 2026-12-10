@@ -224,7 +224,7 @@ func defaultTimelineClip(s Shot) model.TimelineClip {
 }
 
 // MergeTimeline 保存过的时间线与当前画布对齐：删掉节点已不存在的片段，还没有任何片段引用的新镜头追加在末尾（有视频就启用）。
-// 同一节点的多条片段（A/B/A）全部保留，去重交给 Normalize 按片段 id 做（复审 D04）。
+// 同一节点的多条片段（A/B/A）全部保留，去重交给 Normalize 按片段 id 做。
 func MergeTimeline(saved *model.Timeline, shots []Shot) *model.Timeline {
 	exists := map[string]Shot{}
 	for _, s := range shots {
@@ -292,4 +292,17 @@ func BuildCharacterMedia(cv *model.Canvas) []ShotMedia {
 		out[i].Candidates = list
 	}
 	return out
+}
+
+// NodeCandidates 画布节点的历史成功结果（API.md 39.2），带审片结论；没有结果的节点不在返回里。
+func NodeCandidates(cv *model.Canvas, nodeIds []string) map[string][]model.NodeCandidate {
+	candidates, _ := model.GetNodeCandidates(canvasAssetOwners(cv), cv.Id, nodeIds, shotCandidatesPerNode)
+	if reviews, err := model.GetShotReviews(cv.Id); err == nil && len(reviews) > 0 {
+		for nodeId := range candidates {
+			for i := range candidates[nodeId] {
+				candidates[nodeId][i].Review = reviews[candidates[nodeId][i].AssetId]
+			}
+		}
+	}
+	return candidates
 }

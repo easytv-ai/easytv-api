@@ -391,7 +391,7 @@ type modelPricePayload struct {
 	PointsPerUnit       *int    `json:"points_per_unit"`
 	MemberPointsPerUnit *int    `json:"member_points_per_unit"`
 	Status              *int    `json:"status"`
-	// 促销价（T18）：promo_points_per_unit 置 0 即取消促销
+	// 促销价：promo_points_per_unit 置 0 即取消促销
 	PromoPointsPerUnit *int    `json:"promo_points_per_unit"`
 	PromoLabel         *string `json:"promo_label"`
 	PromoStartsAt      *int64  `json:"promo_starts_at"`
@@ -582,7 +582,7 @@ func AdminCreateModelPrice(c *gin.Context) {
 	if v, ok := f["promo_ends_at"].(int64); ok {
 		p.PromoEndsAt = v
 	}
-	// 能力标签 / 时长档 / 分辨率 / 首帧适配 / 图片输入：新建时原来被丢掉，运营勾了标签保存后仍是空（2026-09-24 实测发现）
+	// 能力标签 / 时长档 / 分辨率 / 首帧适配 / 图片输入：新建时也要落库，漏掉的话运营勾了标签保存后仍是空
 	if v, ok := f["abilities"].(string); ok {
 		p.Abilities = v
 	}
@@ -697,6 +697,31 @@ func AdminDeleteModelPrice(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, nil)
+}
+
+// AdminClearModelPriceLabels 清空全部模型展示名（POST /admin/model-price/clear-labels）。
+// 早期从网关导入把 description 写进了 label，Web 选择器里全是长英文介绍；
+// 运营确认后一次性清空，Web 回退显示模型标识，再逐个填自定义展示名。
+func AdminClearModelPriceLabels(c *gin.Context) {
+	cleared, err := model.ClearModelPriceLabels()
+	if err != nil {
+		respondModelError(c, err, "清空展示名失败")
+		return
+	}
+	common.SysLog(fmt.Sprintf("admin %d cleared %d model price labels", c.GetInt("id"), cleared))
+	common.ApiSuccess(c, gin.H{"cleared": cleared})
+}
+
+// AdminAutoFillModelPriceLabels 只给未设置展示名的模型补上由模型标识生成的可读名称
+// （POST /admin/model-price/auto-labels）；已有展示名不动。
+func AdminAutoFillModelPriceLabels(c *gin.Context) {
+	filled, err := model.AutoFillModelPriceLabels()
+	if err != nil {
+		respondModelError(c, err, "补全展示名失败")
+		return
+	}
+	common.SysLog(fmt.Sprintf("admin %d auto-filled %d model price labels", c.GetInt("id"), filled))
+	common.ApiSuccess(c, gin.H{"filled": filled})
 }
 
 // ----- 订单 -----

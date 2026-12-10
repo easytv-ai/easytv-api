@@ -244,22 +244,27 @@ func AdminFetchGatewayModels(c *gin.Context) {
 // gatewayModelImportItem 导入用模型条目（model 必填；其余缺省取合理默认）。
 type gatewayModelImportItem struct {
 	Model               string `json:"model"`
-	Label               string `json:"label"`
 	Type                string `json:"type"`
 	Unit                string `json:"unit"`
 	PointsPerUnit       int    `json:"points_per_unit"`
 	MemberPointsPerUnit int    `json:"member_points_per_unit"`
 	// Resolutions 视频模型支持的分辨率（逗号分隔），fetch-models 从网关分辨率倍率表推出；已存在的模型只在原值为空时补上
 	Resolutions string `json:"resolutions"`
+	// PriceFactors 相对基准档的分辨率 / 参考视频倍率（JSON）。已有模型也更新这列，不改单价。
+	PriceFactors string `json:"price_factors"`
 }
 
 // AdminImportGatewayModels 把网关模型导入 model_price（POST /admin/gateway/models/import）。
-// 已存在的模型只补 label/type/unit（不动已调价格）；新模型必须带正积分，缺省或 0 的跳过并在 skipped_models 里返回，由运营手动定价。
-// 新模型默认按 GrowthNewModelPromo* 写入首发价（T18），请求 auto_promo=false 可关闭本次导入的自动首发价。
+// 已存在的模型只补 type/unit 与空展示名（不动价格、状态和已有展示名）；新模型必须带正积分，缺省或 0 的跳过并在 skipped_models 里返回，由运营手动定价。
+// 展示名（model_price.label）是运营自定义的名称，网关只有一段 description，不能拿来当名字；
+// 导入时按模型标识生成可读名（qwen-image-2.0-pro → Qwen Image 2.0 Pro），只填空值，不覆盖手改名。
+// 新模型默认按 GrowthNewModelPromo* 写入首发价，请求 auto_promo=false 可关闭本次导入的自动首发价。
 func AdminImportGatewayModels(c *gin.Context) {
 	var req struct {
 		Models    []gatewayModelImportItem `json:"models"`
 		AutoPromo *bool                    `json:"auto_promo"`
+		// Reprice 显式按网关新规则重算已有模型价格（默认 false 保留运营手填价）。
+		Reprice *bool `json:"reprice"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -276,6 +281,7 @@ func AdminImportGatewayModels(c *gin.Context) {
 	}
 
 	autoPromo := req.AutoPromo == nil || *req.AutoPromo
+	reprice := req.Reprice != nil && *req.Reprice
 	created, updated, skipped, promoted := 0, 0, 0, 0
 	skippedModels := make([]string, 0)
 	promotedModels := make([]string, 0)
@@ -294,22 +300,38 @@ func AdminImportGatewayModels(c *gin.Context) {
 		default:
 			unit = model.PriceUnitCall
 		}
-		label := firstNonEmpty(strings.TrimSpace(m.Label), name)
 		if old, ok := existing[name]; ok {
-			// 已存在：仅补齐 label/type/unit，不改价格与状态
+			// 已存在：补 type/unit 和空展示名，不改价格与状态
 			fields := map[string]any{}
-			if old.Label != label {
-				fields["label"] = label
-			}
 			if old.Type != taskType {
 				fields["type"] = taskType
 			}
 			if old.Unit != unit {
 				fields["unit"] = unit
 			}
+			// 展示名只补空：运营手填过或已自动生成过就不覆盖
+			if strings.TrimSpace(old.Label) == "" {
+				if pretty := model.PrettyModelName(name); pretty != "" {
+					fields["label"] = pretty
+				}
+			}
 			// 分辨率只补空：运营手工填过就不覆盖
 			if res := model.NormalizeResolutions(m.Resolutions); res != "" && strings.TrimSpace(old.Resolutions) == "" {
 				fields["resolutions"] = res
+			}
+			if factors := strings.TrimSpace(m.PriceFactors); factors != "" && factors != old.PriceFactors {
+				fields["price_factors"] = factors
+			}
+			// 显式重算：覆盖单价/单位/分档（运营确认后才走这里），不动会员价/促销/状态。
+			if reprice && m.PointsPerUnit > 0 {
+				fields["points_per_unit"] = m.PointsPerUnit
+				fields["unit"] = unit
+				if res := model.NormalizeResolutions(m.Resolutions); res != "" {
+					fields["resolutions"] = res
+				}
+				if factors := strings.TrimSpace(m.PriceFactors); factors != "" {
+					fields["price_factors"] = factors
+				}
 			}
 			if len(fields) > 0 {
 				_ = model.UpdateModelPriceFields(old.Id, fields)
@@ -331,11 +353,12 @@ func AdminImportGatewayModels(c *gin.Context) {
 		p := &model.ModelPrice{
 			Model:               name,
 			Type:                taskType,
-			Label:               label,
+			Label:               model.PrettyModelName(name),
 			Unit:                unit,
 			PointsPerUnit:       points,
 			MemberPointsPerUnit: member,
 			Resolutions:         model.NormalizeResolutions(m.Resolutions),
+			PriceFactors:        strings.TrimSpace(m.PriceFactors),
 		}
 		withPromo := autoPromo && service.ApplyNewModelPromo(p)
 		if err := p.Insert(); err != nil {
@@ -356,15 +379,6 @@ func AdminImportGatewayModels(c *gin.Context) {
 	})
 }
 
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 // AdminGatewayBalance GET /admin/gateway/balance?refresh=1：网关令牌剩余额度与近 30 天用量（API.md 38）。
 // 网关没接或不支持账单接口时 success=false，前端显示「—」即可。
 func AdminGatewayBalance(c *gin.Context) {
@@ -377,6 +391,7 @@ func AdminGatewayBalance(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{
 		"remain_usd":    b.RemainUSD,
 		"used_usd":      b.UsedUSD,
+		"used_known":    b.UsedKnown,
 		"unlimited":     b.Unlimited,
 		"source":        b.Source,
 		"fetched_at":    b.FetchedAt,

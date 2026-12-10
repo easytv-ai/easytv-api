@@ -38,33 +38,41 @@ func (GenerationBatch) TableName() string { return "generation_batch" }
 
 // GenerationBatchItem 批次里的一个节点任务。
 type GenerationBatchItem struct {
-	Id       int    `json:"id"`
-	BatchId  int    `json:"batch_id" gorm:"index"`
-	NodeId   string `json:"node_id" gorm:"type:varchar(64)"`
-	Layer    string `json:"layer" gorm:"type:varchar(20);default:''"`
-	Type     string `json:"type" gorm:"type:varchar(20)"`
-	Model    string `json:"model" gorm:"type:varchar(100)"`
-	Prompt   string `json:"prompt" gorm:"type:text"`
-	Params   string `json:"-" gorm:"type:text"`
-	Inputs   string `json:"-" gorm:"type:text;comment:静态输入 [{asset_id,role}]"`
-	Depends  string `json:"-" gorm:"type:text;comment:依赖 [{node_id,role}]，提交时取依赖节点的产物作为输入"`
-	Status   string `json:"status" gorm:"type:varchar(20);index;default:'waiting';comment:waiting/submitted/succeeded/failed/skipped/cancelled"`
-	Estimate int    `json:"estimate" gorm:"default:0"`
-	TaskId   int    `json:"task_id" gorm:"default:0"`
-	AssetId  int    `json:"asset_id" gorm:"default:0"`
-	Attempts int    `json:"attempts" gorm:"default:0"`
-	Error    string `json:"error" gorm:"type:varchar(500);default:''"`
-	Seq      int    `json:"seq" gorm:"default:0;comment:提交顺序"`
+	Id      int    `json:"id"`
+	BatchId int    `json:"batch_id" gorm:"index"`
+	NodeId  string `json:"node_id" gorm:"type:varchar(64)"`
+	Layer   string `json:"layer" gorm:"type:varchar(20);default:''"`
+	Type    string `json:"type" gorm:"type:varchar(20)"`
+	Model   string `json:"model" gorm:"type:varchar(100)"`
+	Prompt  string `json:"prompt" gorm:"type:text"`
+	Params  string `json:"-" gorm:"type:text"`
+	Inputs  string `json:"-" gorm:"type:text;comment:静态输入 [{asset_id,role}]"`
+	Depends string `json:"-" gorm:"type:text;comment:依赖 [{node_id,role,from,asset_id}]，提交时取依赖节点的产物作为输入；from=last_frame 时先抽末帧"`
+	// FrameAssetId 已经抽好的末帧图。画布用它把下一镜的首帧槽填上。0 表示还没抽到。
+	FrameAssetId int    `json:"frame_asset_id,omitempty" gorm:"-"`
+	Status       string `json:"status" gorm:"type:varchar(20);index;default:'waiting';comment:waiting/submitted/succeeded/failed/skipped/cancelled"`
+	Estimate     int    `json:"estimate" gorm:"default:0"`
+	TaskId       int    `json:"task_id" gorm:"default:0"`
+	AssetId      int    `json:"asset_id" gorm:"default:0"`
+	Attempts     int    `json:"attempts" gorm:"default:0"`
+	Error        string `json:"error" gorm:"type:varchar(500);default:''"`
+	Seq          int    `json:"seq" gorm:"default:0;comment:提交顺序"`
 
 	UpdatedAt int64 `json:"updated_at" gorm:"bigint"`
 }
 
 func (GenerationBatchItem) TableName() string { return "generation_batch_item" }
 
+// BatchDependFromLastFrame 上游是视频：等它成功后抽末帧，再按 Role 挂到本条输入上。
+const BatchDependFromLastFrame = "last_frame"
+
 // BatchDepend 依赖：取 node_id 在本批次（或画布里已有）的产物，以 role 作为输入。
+// From 为 last_frame 时产物先抽成图片，AssetId 记下抽到的图片，worker 重入不再抽。
 type BatchDepend struct {
-	NodeId string `json:"node_id"`
-	Role   string `json:"role"`
+	NodeId  string `json:"node_id"`
+	Role    string `json:"role"`
+	From    string `json:"from,omitempty"`
+	AssetId int    `json:"asset_id,omitempty"`
 }
 
 const (
@@ -91,6 +99,23 @@ func (i *GenerationBatchItem) ParseDepends() []BatchDepend {
 	var list []BatchDepend
 	_ = json.Unmarshal([]byte(i.Depends), &list)
 	return list
+}
+
+// SettledFrameAssetId 这条依赖已经抽好、要交给下一镜首帧的图片。还没抽到时是 0。
+func (i *GenerationBatchItem) SettledFrameAssetId() int {
+	if i == nil {
+		return 0
+	}
+	for _, d := range i.ParseDepends() {
+		if d.From != BatchDependFromLastFrame || d.AssetId <= 0 {
+			continue
+		}
+		if d.Role != "" && d.Role != "first_frame" {
+			continue
+		}
+		return d.AssetId
+	}
+	return 0
 }
 
 // CreateBatch 批次与条目一起入库。
@@ -138,9 +163,16 @@ func GetBatchItems(batchId int) ([]*GenerationBatchItem, error) {
 }
 
 // GetRunningOrPausedBatches worker 每轮处理的批次（暂停中的也要同步已提交任务的结果）。
+// 已取消但仍有「已提交」条目的批次也要领走：那些任务已经交给模型，只同步结果，不再提交新的。
 func GetRunningOrPausedBatches(limit int) ([]*GenerationBatch, error) {
 	var list []*GenerationBatch
-	err := DB.Where("status IN ? AND worker_tag = ?", []string{BatchRunning, BatchPaused}, common.WorkerTag()).Order("id asc").Limit(limit).Find(&list).Error
+	err := DB.Where(
+		"worker_tag = ? AND (status IN ? OR (status = ? AND id IN (SELECT batch_id FROM generation_batch_item WHERE status = ?)))",
+		common.WorkerTag(),
+		[]string{BatchRunning, BatchPaused},
+		BatchCancelled,
+		BatchItemSubmitted,
+	).Order("id asc").Limit(limit).Find(&list).Error
 	return list, err
 }
 

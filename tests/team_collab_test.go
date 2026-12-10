@@ -14,7 +14,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
-// TestSkillTeamShareQuery 我的技能列表带 team_id 时，SQL 要同时取自己的和团队共享的（F7，API.md 10.10）。
+// TestSkillTeamShareQuery 我的技能列表带 team_id 时，SQL 要同时取自己的和团队共享的（API.md 10.10）。
 func TestSkillTeamShareQuery(t *testing.T) {
 	mock := initMockDB(t)
 	userId := 8
@@ -308,7 +308,7 @@ func teammateCanvasExpect(mock sqlmock.Sqlmock, projectTeam int, perm string) {
 	}
 }
 
-// TestTeammateCanvasReadonly 团队空间项目的画布：查看者只读打开（F09），不带分享 token、不外露邮箱。
+// TestTeammateCanvasReadonly 团队空间项目的画布：查看者只读打开，不带分享 token、不外露邮箱。
 func TestTeammateCanvasReadonly(t *testing.T) {
 	mock := initMockDB(t)
 	r := initTestRouter()
@@ -384,6 +384,31 @@ func TestSubjectUpdateBumpsVersion(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet: %v", err)
+	}
+}
+
+// TestTeammateCanvasChatAndBatch 编辑者进团队画布时，对话和批量不再因为「不是作者」返回资源不存在。
+func TestTeammateCanvasChatAndBatch(t *testing.T) {
+	mock := initMockDB(t)
+	r := initTestRouter()
+	teammateCanvasExpect(mock, 3, "editor")
+	mock.ExpectQuery("SELECT .* FROM `canvas_chat`").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	_, chat := do(t, r, "GET", "/user/canvas/9/chat", "", authHeaders())
+	if chat["success"] != true {
+		t.Fatalf("editor chat: %v", chat)
+	}
+
+	teammateCanvasExpect(mock, 3, "editor")
+	mock.ExpectQuery("SELECT .* FROM `generation_batch`").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	_, batch := do(t, r, "GET", "/user/canvas/9/batch", "", authHeaders())
+	if batch["success"] != true {
+		t.Fatalf("editor batch: %v", batch)
+	}
+
+	teammateCanvasExpect(mock, 3, "viewer")
+	_, denied := do(t, r, "POST", "/user/canvas/9/batch", `{}`, authHeaders())
+	if denied["success"] != false {
+		t.Fatalf("viewer batch: %v", denied)
 	}
 }
 

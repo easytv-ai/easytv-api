@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"easytv-api/common"
 
@@ -77,22 +78,26 @@ type ModelPrice struct {
 	// 置 1 后服务端会在提交前把首帧裁成输出尺寸，否则网关回
 	// 400「Inpaint image must match the requested width and height」。
 	FrameMatch int `json:"frame_match" gorm:"default:0;comment:1=首帧需与输出同尺寸"`
-	// ImageInput 图片模型怎么接收参考图 / 原图（F01）：none 不支持；edits 走 /v1/images/edits 表单上传（gpt-image 系）；
+	// ImageInput 图片模型怎么接收参考图 / 原图：none 不支持；edits 走 /v1/images/edits 表单上传（gpt-image 系）；
 	// url 在 /v1/images/generations 里带 image 地址（seedream / qwen-image / gemini image 等）。空串按模型名推断，见 EffectiveImageInput。
 	ImageInput string `json:"image_input" gorm:"type:varchar(10);default:'';comment:参考图输入方式 none/edits/url，空=按模型名推断"`
 	// Abilities 模型能干的媒体后处理能力（API.md 23），逗号分隔，如 "upscale,remove_subtitle"。
 	// 媒体工具条按能力挑模型：打了标签的模型对应按钮即从「暂未接入」变可用，不用发版。
 	// 空串按模型名推断，见 EffectiveAbilities / InferAbilities。
 	Abilities string `json:"abilities" gorm:"type:varchar(255);default:'';comment:媒体能力标签，逗号分隔，空=按模型名推断"`
-	Status    int    `json:"status" gorm:"index;default:1;comment:1 生效 2 停用"`
-	CreatedAt int64  `json:"created_at" gorm:"bigint"`
-	UpdatedAt int64  `json:"updated_at" gorm:"bigint"`
+	// PriceFactors 分辨率、参考视频相对基准档的倍率（JSON）。points_per_unit 是基准档单价
+	// （导入时取 720P，没有 720P 则取最低档），别的档按这里的倍率乘。空串表示不区分。
+	PriceFactors string `json:"-" gorm:"type:text;comment:分辨率与参考视频倍率，相对基准档"`
+	Status       int    `json:"status" gorm:"index;default:1;comment:1 生效 2 停用"`
+	CreatedAt    int64  `json:"created_at" gorm:"bigint"`
+	UpdatedAt    int64  `json:"updated_at" gorm:"bigint"`
 
 	// 以下为列表接口填充的展示字段（非表字段），见 FillEffective
-	PromoActive                  bool   `json:"promo_active" gorm:"-"`
-	EffectivePointsPerUnit       int    `json:"effective_points_per_unit" gorm:"-"`
-	EffectiveMemberPointsPerUnit int    `json:"effective_member_points_per_unit" gorm:"-"`
-	CampaignPromoLabel           string `json:"campaign_promo_label,omitempty" gorm:"-"`
+	PromoActive                  bool              `json:"promo_active" gorm:"-"`
+	EffectivePointsPerUnit       int               `json:"effective_points_per_unit" gorm:"-"`
+	EffectiveMemberPointsPerUnit int               `json:"effective_member_points_per_unit" gorm:"-"`
+	CampaignPromoLabel           string            `json:"campaign_promo_label,omitempty" gorm:"-"`
+	Factors                      *PriceFactorTable `json:"price_factors,omitempty" gorm:"-"`
 }
 
 func (ModelPrice) TableName() string { return "model_price" }
@@ -275,6 +280,7 @@ func (p *ModelPrice) FillEffective(now int64) {
 	if offer, pts, ok := CampaignPromoFor(p.Model, listed, now); ok && pts > 0 && pts == p.EffectivePointsPerUnit {
 		p.CampaignPromoLabel = offer.Label
 	}
+	p.Factors = p.ParsePriceFactors()
 }
 
 // FillModelPricesEffective 批量填充展示字段。
@@ -295,7 +301,7 @@ const (
 
 	SettingKeyBillingPromo = "BillingPromo"
 
-	// 顶部倒计时促销条（T18）：与 setting.GrowthPromoBanner* 同键，BillingPromo 视图里以 banner_* 读写
+	// 顶部倒计时促销条：与 setting.GrowthPromoBanner* 同键，BillingPromo 视图里以 banner_* 读写
 	SettingKeyPromoBannerEnabled = "GrowthPromoBannerEnabled"
 	SettingKeyPromoBannerLink    = "GrowthPromoBannerLink"
 	DefaultPromoBannerLink       = "/pricing"
@@ -313,7 +319,7 @@ type BillingPromo struct {
 	TeamSeatMax   int                `json:"team_seat_max"`
 	TeamSeatRate  float64            `json:"team_seat_rate"`
 
-	// 顶部倒计时条（T18）：不存进 BillingPromo JSON，读写 GrowthPromoBanner* 两个 setting 键
+	// 顶部倒计时条：不存进 BillingPromo JSON，读写 GrowthPromoBanner* 两个 setting 键
 	BannerEnabled bool   `json:"banner_enabled"`
 	BannerLink    string `json:"banner_link"`
 }
@@ -596,8 +602,65 @@ func DeleteModelPrice(id int) error {
 	return deleteOne(DB.Where("id = ?", id), &ModelPrice{})
 }
 
+// PrettyModelName 把模型标识转成可读展示名：qwen-image-2.0-pro → Qwen Image 2.0 Pro。
+// 与 Web 端 prettyModelSlug 同口径：取最后一个 / 或 : 后的段，-/_ 变空格，每个词首字母大写。
+func PrettyModelName(modelName string) string {
+	name := strings.Trim(strings.TrimSpace(modelName), "/:")
+	if name == "" {
+		return ""
+	}
+	if i := strings.LastIndexAny(name, "/:"); i >= 0 {
+		name = name[i+1:]
+	}
+	if name == "" {
+		return ""
+	}
+	name = strings.NewReplacer("-", " ", "_", " ").Replace(name)
+	parts := strings.Fields(name)
+	for i, part := range parts {
+		runes := []rune(part)
+		if len(runes) > 0 {
+			runes[0] = unicode.ToUpper(runes[0])
+			parts[i] = string(runes)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// AutoFillModelPriceLabels 只给还没配展示名的模型补上由模型标识生成的可读名称，
+// 已有展示名（运营手填或上次自动生成）一律不动。返回补全条数。
+func AutoFillModelPriceLabels() (int64, error) {
+	var list []*ModelPrice
+	if err := DB.Where("TRIM(label) = ? OR label IS NULL", "").Find(&list).Error; err != nil {
+		return 0, err
+	}
+	var filled int64
+	for _, p := range list {
+		name := PrettyModelName(p.Model)
+		if name == "" {
+			continue
+		}
+		if err := UpdateModelPriceFields(p.Id, map[string]any{"label": name}); err != nil {
+			return filled, err
+		}
+		filled++
+	}
+	return filled, nil
+}
+
+// ClearModelPriceLabels 清空全部展示名（model_price.label）。
+// 早期从网关导入时把 description 写进了展示名，Web 端会把长英文介绍当成模型名；
+// 运营确认后一次性清空，再按自定义短名重新填写。不动价格、状态与能力配置。
+func ClearModelPriceLabels() (int64, error) {
+	res := DB.Model(&ModelPrice{}).Where("label <> ''").Updates(map[string]any{
+		"label":      "",
+		"updated_at": common.GetTimestamp(),
+	})
+	return res.RowsAffected, res.Error
+}
+
 // SeedModelsFromEnvIfEmpty 存量迁移：model_price 表为空且存在旧环境变量 EASYAPI_*_MODELS 时，
-// 按其清单导入（积分单价默认 1，运营后续经管理端调整）。env 仅作首次迁移，不再参与运行期。
+// 按其清单导入（积分单价默认 1，运营后续经管理端调整）。env 仅作首次迁移，不参与运行期。
 func SeedModelsFromEnvIfEmpty() {
 	var count int64
 	DB.Model(&ModelPrice{}).Count(&count)

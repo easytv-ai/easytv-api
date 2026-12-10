@@ -10,7 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// SetApiRouter 用户侧路由（匿名 + UserAuth），路径与 New API 契约兼容，便于前端切换。
+// SetApiRouter 用户侧路由（匿名 + UserAuth），路径沿用上游项目的契约，便于前端切换。
 // 创作域（项目/画布/资产/任务/作品）契约见 API.md。
 func SetApiRouter(router *gin.Engine) {
 	apiRouter := router.Group("/")
@@ -26,9 +26,6 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/oauth/state", middleware.CriticalRateLimit(), controller.GenerateOAuthCode)
 		apiRouter.GET("/oauth/providers", controller.GetOAuthProviders)
 		apiRouter.POST("/oauth/email/bind", middleware.UserAuth(), middleware.CriticalRateLimit(), controller.EmailBind)
-		// Telegram（预留占位）
-		apiRouter.GET("/oauth/telegram/login", middleware.CriticalRateLimit(), controller.TelegramLogin)
-		apiRouter.GET("/oauth/telegram/bind", middleware.CriticalRateLimit(), controller.TelegramBind)
 		// 微信扫码（与前端 oauth.ts 对齐）
 		apiRouter.POST("/wechat/oauth/preauth", controller.WeChatOAuthPreAuth)
 		apiRouter.GET("/wechat/oauth/callback", controller.WeChatOAuthCallback)
@@ -72,7 +69,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/prompt/sources", controller.GetPublicPromptSources)
 		apiRouter.GET("/prompt/:id", controller.GetPublicPrompt)
 		// 风格库（API.md 34）：匿名可看，套用记一次
-		apiRouter.GET("/style", controller.GetPublicStyles)
+		apiRouter.GET("/style", middleware.TryUserAuth(), controller.GetPublicStyles)
 		apiRouter.GET("/style/categories", controller.GetPublicStyleCategories)
 		apiRouter.POST("/style/:id/use", middleware.UserAuth(), controller.UseStyle)
 		apiRouter.GET("/work/:id/process", controller.GetWorkProcess)
@@ -97,12 +94,11 @@ func SetApiRouter(router *gin.Engine) {
 			userRoute.POST("/register", middleware.CriticalRateLimit(), controller.Register)
 			userRoute.POST("/login", middleware.CriticalRateLimit(), controller.Login)
 			userRoute.POST("/sms_login", middleware.CriticalRateLimit(), controller.SmsLogin)
-			userRoute.POST("/login/2fa", middleware.CriticalRateLimit(), controller.Verify2FALogin)
-			userRoute.POST("/passkey/login/begin", middleware.CriticalRateLimit(), controller.PasskeyLoginBegin)
-			userRoute.POST("/passkey/login/finish", middleware.CriticalRateLimit(), controller.PasskeyLoginFinish)
 			userRoute.POST("/console_access/exchange", middleware.CriticalRateLimit(), controller.ExchangeConsoleAccess)
 			userRoute.GET("/logout", controller.Logout)
 			userRoute.GET("/groups", controller.GetUserGroups)
+			// 画布实时。浏览器 WebSocket 带不上 EasyTV-User，鉴权在升级后的第一帧，不走 UserAuth。
+			userRoute.GET("/canvas/:id/live", controller.CanvasLive)
 
 			selfRoute := userRoute.Group("/")
 			// TeamSpace：请求头 EasyTV-Team 选择个人 / 团队空间（API.md 20），必须在 UserAuth 之后
@@ -139,8 +135,9 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.PUT("/project/:id", controller.UpdateProject)
 				selfRoute.DELETE("/project/:id", controller.TrashProject)
 				selfRoute.POST("/project/:id/restore", controller.RestoreProject)
+				selfRoute.DELETE("/project/:id/purge", controller.PurgeProject)
 				selfRoute.POST("/project/:id/move", controller.MoveProject) // 项目换空间（API.md 20）
-				// 项目评论批注（F7，API.md 10.10）
+				// 项目评论批注（API.md 10.10）
 				selfRoute.GET("/project/:id/comment", controller.GetProjectComments)
 				selfRoute.POST("/project/:id/comment", controller.CreateProjectComment)
 				selfRoute.PUT("/project/comment/:id", controller.UpdateProjectComment)
@@ -173,11 +170,13 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/asset/trash", controller.GetMyTrashAssets)
 				selfRoute.POST("/asset/upload", controller.UploadAsset)
 				selfRoute.POST("/asset/import", controller.ImportMyAssets) // 跨空间引入（API.md 36.1）
+				selfRoute.POST("/asset/delete", controller.TrashMyAssets)  // 多选进回收站
 				selfRoute.GET("/asset/:id", controller.GetMyAsset)
 				selfRoute.GET("/asset/:id/refs", controller.GetMyAssetRefs)
 				selfRoute.POST("/asset/:id/extend", middleware.UserCriticalRateLimit("task"), controller.ExtendMyAsset)
 				selfRoute.POST("/asset/:id/upscale", middleware.UserCriticalRateLimit("task"), controller.UpscaleMyTask)
 				selfRoute.POST("/asset/:id/restore", controller.RestoreMyAsset)
+				selfRoute.DELETE("/asset/:id/purge", controller.PurgeMyAsset)
 				selfRoute.DELETE("/asset/:id", controller.DeleteMyAsset)
 
 				// 生成任务
@@ -215,6 +214,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/subtitle/translate", middleware.UserCriticalRateLimit("translate"), controller.TranslateSubtitle)
 				selfRoute.POST("/canvas/:id/compose", middleware.UserCriticalRateLimit("compose"), controller.CreateCompose)
 				selfRoute.GET("/canvas/:id/shots", controller.GetMyCanvasShots)
+				selfRoute.GET("/canvas/:id/node-candidates", controller.GetMyNodeCandidates)
 				selfRoute.GET("/canvas/:id/timeline", controller.GetMyCanvasTimeline)
 				selfRoute.PUT("/canvas/:id/timeline", controller.SaveMyCanvasTimeline)
 				selfRoute.POST("/canvas/:id/timeline/lock", controller.LockMyCanvasTimeline)
@@ -264,19 +264,22 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.DELETE("/subject/:id", controller.DeleteMySubject)
 				selfRoute.POST("/subject/:id/generate", middleware.UserCriticalRateLimit("task"), controller.GenerateSubjectViews)
 				selfRoute.POST("/subject/:id/sync", controller.SyncMySubjectRefs)
-				// 工作流模板（API.md 31，L3）
+				// 工作流模板（API.md 31）
 				selfRoute.GET("/workflow", controller.GetMyWorkflows)
 				selfRoute.POST("/workflow", controller.CreateMyWorkflow)
 				selfRoute.GET("/workflow/:id", controller.GetMyWorkflow)
 				selfRoute.PUT("/workflow/:id", controller.UpdateMyWorkflow)
 				selfRoute.DELETE("/workflow/:id", controller.DeleteMyWorkflow)
-				// 我的风格（API.md 34.5，L18）
+				// 我的风格（API.md 34.5）
+				selfRoute.GET("/style/recent", controller.GetRecentStyles)
+				selfRoute.GET("/style/favorites", controller.GetFavoriteStyles)
 				selfRoute.GET("/style", controller.GetMyStyles)
 				selfRoute.POST("/style", controller.CreateMyStyle)
 				selfRoute.PUT("/style/:id", controller.UpdateMyStyle)
 				selfRoute.DELETE("/style/:id", controller.DeleteMyStyle)
 				selfRoute.POST("/style/:id/submit", controller.SubmitMyStyle)
 				selfRoute.POST("/style/:id/withdraw", controller.WithdrawMyStyle)
+				selfRoute.POST("/style/:id/favorite", controller.ToggleStyleFavorite)
 				// 片段重拍 / 续写 / 超分（API.md 10.3）
 				selfRoute.POST("/task/:id/retake", middleware.UserCriticalRateLimit("task"), controller.RetakeMyTask)
 				selfRoute.POST("/task/:id/extend", middleware.UserCriticalRateLimit("task"), controller.ExtendMyTask)
@@ -340,7 +343,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.PUT("/team/member/:uid/limit", controller.SetTeamMemberLimit)
 				selfRoute.PUT("/team/member/:uid/permission", controller.SetTeamMemberPermission)
 
-				// ===== 七牛云（UserAuth，前端直传凭证；兼容 New API）=====
+				// ===== 七牛云（UserAuth，前端直传凭证）=====
 				selfRoute.GET("/qiniu/upload-token", controller.GetQiniuUploadToken)
 				selfRoute.GET("/qiniu/key", controller.GetQiniuKey)
 			}

@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"easytv-api/common"
@@ -12,15 +13,19 @@ import (
 
 // GenerationTask 生成任务：一次模型调用的完整生命周期。见 API.md 1.4。
 type GenerationTask struct {
-	Id             int    `json:"id" gorm:"comment:任务ID"`
-	TaskNo         string `json:"task_no" gorm:"type:varchar(32);uniqueIndex;comment:对外任务单号"`
-	UserId         int    `json:"user_id" gorm:"index;comment:发起用户ID"`
-	ProjectId      int    `json:"project_id" gorm:"default:0;comment:所属项目ID"`
-	CanvasId       int    `json:"canvas_id" gorm:"index;index:idx_task_canvas_node,priority:1;default:0;comment:所属画布ID"`
-	NodeId         string `json:"node_id" gorm:"type:varchar(64);index:idx_task_canvas_node,priority:2;default:'';comment:画布节点ID"`
-	SkillId        int    `json:"skill_id" gorm:"index;default:0;comment:使用的技能 ID（T26 作者分成）"`
-	ParentTaskId   int    `json:"parent_task_id" gorm:"index;default:0;comment:续写来源任务（F4）"`
-	RetakeOf       int    `json:"retake_of" gorm:"index;default:0;comment:重拍 / 超分来源任务（F4）"`
+	Id           int    `json:"id" gorm:"comment:任务ID"`
+	TaskNo       string `json:"task_no" gorm:"type:varchar(32);uniqueIndex;comment:对外任务单号"`
+	UserId       int    `json:"user_id" gorm:"index;comment:发起用户ID"`
+	ProjectId    int    `json:"project_id" gorm:"default:0;comment:所属项目ID"`
+	CanvasId     int    `json:"canvas_id" gorm:"index;index:idx_task_canvas_node,priority:1;default:0;comment:所属画布ID"`
+	NodeId       string `json:"node_id" gorm:"type:varchar(64);index:idx_task_canvas_node,priority:2;default:'';comment:画布节点ID"`
+	SkillId      int    `json:"skill_id" gorm:"index;default:0;comment:使用的技能 ID（T26 作者分成）"`
+	ParentTaskId int    `json:"parent_task_id" gorm:"index;default:0;comment:续写来源任务（F4）"`
+	RetakeOf     int    `json:"retake_of" gorm:"index;default:0;comment:重拍 / 超分来源任务（F4）"`
+	// RerollOf 同一画布节点上被这次生成顶替的上一条成功任务（0 = 该节点第一次出结果），服务端自动填（API.md 39.1）
+	RerollOf int `json:"reroll_of" gorm:"index;default:0;comment:重抽：被顶替的上一条成功任务"`
+	// RerollReason 用户重抽时选的不满意原因，逗号分隔（API.md 39.1）
+	RerollReason   string `json:"reroll_reason" gorm:"type:varchar(120);default:'';comment:重抽原因，逗号分隔"`
 	Lang           string `json:"lang" gorm:"type:varchar(10);default:'';comment:多语言配音 / 字幕语种（F5）"`
 	Type           string `json:"type" gorm:"type:varchar(20);index;comment:类型：text/image/video/audio"`
 	Provider       string `json:"provider" gorm:"type:varchar(50);default:'';comment:厂商"`
@@ -62,6 +67,23 @@ const (
 )
 
 var ErrTaskStatus = errors.New("任务当前状态不允许该操作")
+
+// ErrGenerationCommitted 图片 / 视频 / 音频已经交给模型。上游没有取消接口，取消只会退用户的积分，模型侧仍会计费。
+var ErrGenerationCommitted = errors.New("生成已经提交，不能取消，积分不会退回")
+
+// MediaCancelBlocked 图片、视频、音频一旦进入生成（或已经拿到网关任务号）就不能取消退分。
+// 还在本地排队、尚未交给模型的 pending 任务可以取消，积分退回。文本任务不受这条限制。
+func MediaCancelBlocked(t *GenerationTask) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Type {
+	case TaskTypeImage, TaskTypeVideo, TaskTypeAudio:
+		return t.Status == TaskStatusRunning || strings.TrimSpace(t.ProviderTaskId) != ""
+	default:
+		return false
+	}
+}
 
 // IsValidTaskType 校验任务类型。
 func IsValidTaskType(t string) bool {
@@ -174,6 +196,21 @@ func GetTasks(filter TaskFilter, pageInfo *common.PageInfo) (list []*GenerationT
 	return list, total, err
 }
 
+// RerollReasons 重抽原因白名单（API.md 39.1）：审片退回原因 + 生成侧特有的两项。
+var RerollReasons = append(append([]string{}, ShotReviewReasons...), "style", "off_prompt")
+
+// LatestSucceededNodeTaskId 画布节点上同类型最近一条成功任务的 id，没有返回 0。
+func LatestSucceededNodeTaskId(canvasId int, nodeId, taskType string) int {
+	if canvasId <= 0 || nodeId == "" {
+		return 0
+	}
+	var id int
+	DB.Model(&GenerationTask{}).Select("id").
+		Where("canvas_id = ? AND node_id = ? AND type = ? AND status = ?", canvasId, nodeId, taskType, TaskStatusSucceeded).
+		Order("id desc").Limit(1).Scan(&id)
+	return id
+}
+
 // NodeCandidate 某个画布节点生成成功过的产物（镜头候选，见 API.md 12.1）。
 type NodeCandidate struct {
 	TaskId    int     `json:"task_id"`
@@ -185,6 +222,8 @@ type NodeCandidate struct {
 	Model     string  `json:"model"`
 	Prompt    string  `json:"prompt"`
 	CreatedAt int64   `json:"created_at"`
+	// Type 任务类型，节点候选接口（API.md 39.2）用
+	Type string `json:"type"`
 	// Review 审片结论（API.md 25.5），nil = 待审
 	Review *ShotReview `json:"review,omitempty" gorm:"-"`
 }
@@ -197,7 +236,7 @@ func GetNodeCandidates(userIds []int, canvasId int, nodeIds []string, perNode in
 	}
 	var rows []NodeCandidate
 	err := DB.Table("generation_task AS t").
-		Select("t.id AS task_id, t.node_id, t.result_asset_id AS asset_id, a.url, a.cover_url, a.duration, t.model, t.prompt, t.finished_at AS created_at").
+		Select("t.id AS task_id, t.node_id, t.result_asset_id AS asset_id, a.url, a.cover_url, a.duration, t.model, t.prompt, t.finished_at AS created_at, t.type").
 		Joins("JOIN asset AS a ON a.id = t.result_asset_id AND a.deleted_at IS NULL").
 		Where("t.user_id IN ? AND t.canvas_id = ? AND t.node_id IN ? AND t.status = ? AND t.result_asset_id > 0", userIds, canvasId, nodeIds, TaskStatusSucceeded).
 		Order("t.id desc").Limit(len(nodeIds) * perNode * 2).Scan(&rows).Error
@@ -278,6 +317,14 @@ func SetTaskProviderRef(id int, ref string) error {
 	return DB.Model(&GenerationTask{}).Where("id = ?", id).Update("provider_task_id", ref).Error
 }
 
+// SetTaskInputs 改写已入库任务的输入素材。首帧里夹着视频时，抽成图片后写回，前端才能把图填进首帧槽。
+func SetTaskInputs(id int, inputs string) error {
+	if id <= 0 {
+		return nil
+	}
+	return DB.Model(&GenerationTask{}).Where("id = ?", id).Update("inputs", inputs).Error
+}
+
 // GetRunningTasksWithProviderRef 仍在网关执行、且记录了网关任务 ID 的 running 任务（重启后恢复轮询用）。
 func GetRunningTasksWithProviderRef(taskType string) ([]*GenerationTask, error) {
 	var list []*GenerationTask
@@ -340,8 +387,10 @@ func CancelUserTask(userId, id int) error {
 
 // CancelUserTaskTx 同 CancelUserTask，在调用方事务里执行。
 func CancelUserTaskTx(tx *gorm.DB, userId, id int) error {
+	// 图片 / 视频 / 音频已经在跑（或已有网关任务号）的，条件更新匹配不到，下面再区分「不能取消」和「状态不对」
 	result := tx.Model(&GenerationTask{}).
 		Where("id = ? AND user_id = ? AND status IN ?", id, userId, []string{TaskStatusPending, TaskStatusRunning}).
+		Where("NOT (type IN ? AND (status = ? OR provider_task_id <> ''))", []string{TaskTypeImage, TaskTypeVideo, TaskTypeAudio}, TaskStatusRunning).
 		Updates(map[string]any{
 			"status":      TaskStatusCancelled,
 			"finished_at": common.GetTimestamp(),
@@ -350,6 +399,11 @@ func CancelUserTaskTx(tx *gorm.DB, userId, id int) error {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
+		var cur GenerationTask
+		err := tx.Where("id = ? AND user_id = ?", id, userId).First(&cur).Error
+		if err == nil && MediaCancelBlocked(&cur) {
+			return ErrGenerationCommitted
+		}
 		return ErrTaskStatus
 	}
 	return nil
@@ -379,14 +433,14 @@ func GetStaleTasks(pendingBefore, runningBefore int64, limit int) (list []*Gener
 }
 
 // GetUnrefundedTasks 已失败 / 已取消但预扣积分还没退回的任务（退款补偿用）。
-// 置终态与退款现在同一事务提交，这里兜的是历史数据与进程在两步之间崩溃的情况。
+// 置终态与退款在同一事务提交，这里兜的是历史数据与进程在两步之间崩溃的情况。
 func GetUnrefundedTasks(limit int) (list []*GenerationTask, err error) {
 	err = DB.Where("status IN ? AND points_frozen > 0", []string{TaskStatusFailed, TaskStatusCancelled}).
 		Order("id asc").Limit(limit).Find(&list).Error
 	return list, err
 }
 
-// SumMemberReservedPoints 团队成员进行中任务已预扣、但还没结算进 points_used 的团队积分（F15 月度额度校验用）。
+// SumMemberReservedPoints 团队成员进行中任务已预扣、但还没结算进 points_used 的团队积分（月度额度校验用）。
 func SumMemberReservedPoints(tx *gorm.DB, userId int) int {
 	var n int64
 	tx.Model(&GenerationTask{}).Select("COALESCE(SUM(points_frozen), 0)").

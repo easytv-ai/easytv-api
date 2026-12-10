@@ -14,7 +14,7 @@ import (
 )
 
 // 网关余额（API.md 38）：seedance 曾因网关账户欠费（402「余额 $-0.81」）成批失败，没人知道。
-// 网关是 one-api 一系，sk 令牌可查 OpenAI 兼容的账单接口；这里缓存 5 分钟给定价页展示，
+// 网关的 sk 令牌可查 OpenAI 兼容的账单接口；这里缓存 5 分钟给定价页展示，
 // 后台每 6 小时巡检一次，低于阈值给管理员发 system 通知，24 小时内不重复。
 
 type GatewayBalance struct {
@@ -24,7 +24,9 @@ type GatewayBalance struct {
 	UsedUSD float64 `json:"used_usd"`
 	// Unlimited sk 令牌不限额：账单接口只回占位值，看不到账户余额（要配系统访问令牌走账户接口）
 	Unlimited bool `json:"unlimited"`
-	// Source account = 网关账户（/api/user/self）；token = sk 令牌账单接口
+	// UsedKnown 累计用量是否可信（账户接口缺 used 字段时为 false，前端显示 —）
+	UsedKnown bool `json:"used_known"`
+	// Source account = 网关账户（/user/quota）；token = sk 令牌账单接口
 	Source    string `json:"source"`
 	FetchedAt int64  `json:"fetched_at"`
 }

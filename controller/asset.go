@@ -1,7 +1,10 @@
 package controller
 
 import (
+	"errors"
+	"fmt"
 	"mime"
+	"net/http"
 	"path"
 	"strings"
 
@@ -25,6 +28,7 @@ func GetMyAssets(c *gin.Context) {
 		Type:      strings.TrimSpace(c.Query("type")),
 		Source:    strings.TrimSpace(c.Query("source")),
 		Keyword:   strings.TrimSpace(c.Query("keyword")),
+		OmitMedia: strings.TrimSpace(c.Query("source")) == "",
 	}
 	if filter.Type != "" && !model.IsValidAssetType(filter.Type) {
 		common.ApiErrorMsg(c, "无效的资产类型")
@@ -38,6 +42,31 @@ func GetMyAssets(c *gin.Context) {
 	pagedResponse(c, list, total)
 }
 
+// uploadFormOverhead multipart 表单在文件之外的开销余量（分隔符、各 part 的头、project_id 等文本字段）。
+const uploadFormOverhead = 1 << 20
+
+// limitUploadBody 把请求体限制在「单文件上限 + 表单开销」以内，必须在解析表单之前调用。
+// Content-Length 已经超限的直接拒绝（返回 false），一个字节都不读；
+// 没带长度或谎报长度的，读到上限时由 MaxBytesReader 截断，见 isBodyTooLarge。
+func limitUploadBody(c *gin.Context) bool {
+	limit := service.UploadMaxBytes + uploadFormOverhead
+	if c.Request.ContentLength > limit {
+		return false
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+	return true
+}
+
+// isBodyTooLarge 解析表单失败是不是因为撞上了 limitUploadBody 的上限。
+func isBodyTooLarge(err error) bool {
+	var tooLarge *http.MaxBytesError
+	return errors.As(err, &tooLarge)
+}
+
+func uploadTooLargeMsg() string {
+	return fmt.Sprintf("文件超过大小限制（单个文件最大 %d MB）", service.UploadMaxBytes>>20)
+}
+
 // UploadAsset 上传资产（POST /user/asset/upload，multipart 字段 file，可选 project_id）。
 func UploadAsset(c *gin.Context) {
 	userId := c.GetInt("id")
@@ -45,8 +74,18 @@ func UploadAsset(c *gin.Context) {
 		common.ApiErrorMsg(c, "存储未初始化")
 		return
 	}
+	// 先限制请求体再解析表单：FormFile 会把整个 body 读完（超过 32MB 的部分落到临时盘），
+	// 不设上限的话登录用户可以用超大 body 写满临时盘。
+	if !limitUploadBody(c) {
+		common.ApiErrorMsg(c, uploadTooLargeMsg())
+		return
+	}
 	header, err := c.FormFile("file")
 	if err != nil {
+		if isBodyTooLarge(err) {
+			common.ApiErrorMsg(c, uploadTooLargeMsg())
+			return
+		}
 		common.ApiErrorMsg(c, "请选择要上传的文件")
 		return
 	}
@@ -55,7 +94,7 @@ func UploadAsset(c *gin.Context) {
 		return
 	}
 	if header.Size > service.UploadMaxBytes {
-		common.ApiErrorMsg(c, "文件超过大小限制")
+		common.ApiErrorMsg(c, uploadTooLargeMsg())
 		return
 	}
 	// 资产空间（API.md 20）：传了项目就跟项目走（自己的项目，或自己所在团队的团队项目），否则用请求空间
@@ -102,6 +141,11 @@ func UploadAsset(c *gin.Context) {
 		return
 	}
 
+	source := model.AssetSourceUpload
+	// 裁切、抽帧、蒙版等加工文件：不进资产列表，用完或节点删掉后由服务端清掉
+	if strings.TrimSpace(c.PostForm("source")) == model.AssetSourceMedia {
+		source = model.AssetSourceMedia
+	}
 	asset := &model.Asset{
 		UserId:     userId,
 		TeamId:     teamId,
@@ -112,7 +156,7 @@ func UploadAsset(c *gin.Context) {
 		StorageKey: key,
 		Mime:       mimeType,
 		Size:       header.Size,
-		Source:     model.AssetSourceUpload,
+		Source:     source,
 	}
 	if err := asset.Insert(); err != nil {
 		_ = service.DefaultStorage.Remove(key)
@@ -154,14 +198,97 @@ func DeleteMyAsset(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
-// GetMyTrashAssets 资产回收站（GET /user/asset/trash）。
+const assetTrashBatchLimit = 100
+
+// normalizeAssetIds 去掉非法和重复的 id，保持原顺序。
+func normalizeAssetIds(ids []int) []int {
+	seen := make(map[int]struct{}, len(ids))
+	out := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// TrashMyAssets 多选进回收站（POST /user/asset/delete { ids, force }）。
+// 没被引用的直接软删；正在使用的整批放进 in_use，不删。确认后带 force 再删那几条。
+func TrashMyAssets(c *gin.Context) {
+	var req struct {
+		Ids   []int `json:"ids"`
+		Force bool  `json:"force"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorMsg(c, "无效的参数")
+		return
+	}
+	ids := normalizeAssetIds(req.Ids)
+	if len(ids) == 0 {
+		common.ApiErrorMsg(c, "请选择要删除的素材")
+		return
+	}
+	if len(ids) > assetTrashBatchLimit {
+		common.ApiErrorMsg(c, "一次最多删除 100 条素材")
+		return
+	}
+	userId := c.GetInt("id")
+	owned := model.GetUserAssetsByIds(userId, ids)
+	missing := []int{}
+	free := []int{}
+	inUse := []gin.H{}
+	for _, id := range ids {
+		asset, ok := owned[id]
+		if !ok {
+			missing = append(missing, id)
+			continue
+		}
+		if !req.Force {
+			if refs := service.FindAssetRefs(userId, id); len(refs) > 0 {
+				inUse = append(inUse, gin.H{"id": asset.Id, "name": asset.Name, "refs": refs})
+				continue
+			}
+		}
+		free = append(free, asset.Id)
+	}
+	if err := model.DeleteUserAssets(userId, free); err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
+	common.ApiSuccess(c, gin.H{"trashed": free, "in_use": inUse, "missing": missing})
+}
+
+// GetMyTrashAssets 资产回收站（GET /user/asset/trash?source=）。
 func GetMyTrashAssets(c *gin.Context) {
-	list, total, err := model.GetUserTrashAssets(c.GetInt("id"), parsePageInfo(c))
+	list, total, err := model.GetUserTrashAssets(c.GetInt("id"), strings.TrimSpace(c.Query("source")), parsePageInfo(c))
 	if err != nil {
 		respondModelError(c, err, "查询失败")
 		return
 	}
 	pagedResponse(c, list, total)
+}
+
+// PurgeMyAsset 彻底删除回收站中的资产（DELETE /user/asset/:id/purge）。只删已经在回收站里的，文件一并清掉。
+func PurgeMyAsset(c *gin.Context) {
+	id := paramInt(c, "id")
+	if id == 0 {
+		common.ApiErrorMsg(c, "无效的资产 ID")
+		return
+	}
+	key, err := model.PurgeUserAsset(c.GetInt("id"), id)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
+	if key != "" && service.DefaultStorage != nil {
+		_ = service.DefaultStorage.Remove(key)
+	}
+	common.ApiSuccess(c, nil)
 }
 
 // RestoreMyAsset 恢复资产（POST /user/asset/:id/restore）。

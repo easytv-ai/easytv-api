@@ -46,7 +46,7 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 		task.Params = WithSingleCount(task.Params)
 	}
 	isMember := IsMemberForPricing(task.UserId, task.TeamId)
-	points, price, err := EstimateTaskPoints(task.Type, task.Model, task.Params, isMember)
+	points, price, err := EstimateTaskPointsWithInputs(task.Type, task.Model, task.Params, task.Inputs, isMember)
 	if err != nil {
 		if errors.Is(err, model.ErrNotFound) {
 			return nil, fmt.Errorf("模型 %s 未定价，请联系运营", task.Model)
@@ -56,6 +56,14 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 	// 模型声明了支持的时长 / 分辨率就先挡下来，别让网关回 400 再退款
 	if err := CheckModelParams(price, task.Params); err != nil {
 		return nil, err
+	}
+	// 首帧 / 尾帧若仍是上一段视频，先抽成图片再入库。网关只收图片，类型不符会整单失败。
+	if task.Type == model.TaskTypeVideo {
+		next, err := coerceVideoFrameInputs(task.UserId, task.TeamId, task.Inputs)
+		if err != nil {
+			return nil, err
+		}
+		task.Inputs = next
 	}
 	// sora 系要求首帧图与输出尺寸完全一致，提交前裁一张同尺寸的副本
 	task.Inputs = FitTaskFirstFrame(task.UserId, price, task.Inputs, task.Params)

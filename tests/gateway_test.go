@@ -11,11 +11,11 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
-// TestSuggestPoints 建议积分换算：成本(元) × 毛利系数(3) × 积分/元(20)，向上取整最少 1，未定价 0。
+// TestSuggestPoints 建议积分换算：成本(人民币) / 0.04 向上取整，未定价 0。无毛利系数、无附加积分。
 func TestSuggestPoints(t *testing.T) {
-	initMockDB(t) // 默认毛利系数 3 / 积分汇率 20 从 setting 读取（DB 缺省）
-	if got := providers.SuggestPoints(0.1); got != 6 {
-		t.Fatalf("suggest(0.1) = %d, want 6 (0.1×3×20)", got)
+	initMockDB(t)
+	if got := providers.SuggestPoints(0.1); got != 3 {
+		t.Fatalf("suggest(0.1) = %d, want 3 (ceil(0.1/0.04))", got)
 	}
 	if got := providers.SuggestPoints(0.001); got != 1 {
 		t.Fatalf("suggest(0.001) = %d, want 1 (round up)", got)
@@ -26,8 +26,8 @@ func TestSuggestPoints(t *testing.T) {
 	if got := providers.SuggestPoints(-1); got != 0 {
 		t.Fatalf("suggest(-1) = %d, want 0", got)
 	}
-	if got := providers.SuggestPoints(0.05); got != 3 {
-		t.Fatalf("suggest(0.05) = %d, want 3", got)
+	if got := providers.SuggestPoints(0.05); got != 2 {
+		t.Fatalf("suggest(0.05) = %d, want 2 (ceil(1.25))", got)
 	}
 }
 
@@ -96,28 +96,28 @@ func TestFetchGatewayModels(t *testing.T) {
 	for _, m := range models {
 		byModel[m.Model] = m
 	}
-	// 按秒：$0.05/秒 × 720p 倍率 1 → ¥0.365/秒 → ceil(21.9)=22
-	if m := byModel["kling-v1"]; m.QuotaType != 2 || m.Type != model.TaskTypeVideo || m.Unit != model.PriceUnitSecond || !near(m.PriceYuan, 0.365) || m.SuggestPoints != 22 {
+	// 按秒：$0.05/秒 × 720p 倍率 1 → ¥0.365/秒 → ceil(0.365/0.04)=10
+	if m := byModel["kling-v1"]; m.QuotaType != 2 || m.Type != model.TaskTypeVideo || m.Unit != model.PriceUnitSecond || !near(m.PriceYuan, 0.365) || m.SuggestPoints != 10 || m.PriceFactors != `{"resolution":{"1080P":1.5,"720P":1}}` {
 		t.Fatalf("kling-v1: %+v", m)
 	}
 	// 按量文本：0.075 倍率 = $0.15/百万 token，输出 ×4，按 500 入 + 1000 出估算 → $0.000675 → ¥0.0049 → 1
 	if m := byModel["gpt-4o-mini"]; m.QuotaType != 0 || m.Type != model.TaskTypeText || m.Unit != model.PriceUnitCall || !near(m.PriceYuan, 0.0049) || m.SuggestPoints != 1 {
 		t.Fatalf("gpt-4o-mini: %+v", m)
 	}
-	// 按次图片：$0.003/张 → ¥0.0219 → ceil(1.314)=2
-	if m := byModel["flux-schnell"]; m.QuotaType != 1 || m.Type != model.TaskTypeImage || m.Unit != model.PriceUnitImage || !near(m.PriceYuan, 0.0219) || m.SuggestPoints != 2 {
+	// 按次图片：$0.003/张 → ¥0.0219 → ceil(0.5475)=1
+	if m := byModel["flux-schnell"]; m.QuotaType != 1 || m.Type != model.TaskTypeImage || m.Unit != model.PriceUnitImage || !near(m.PriceYuan, 0.0219) || m.SuggestPoints != 1 {
 		t.Fatalf("flux-schnell: %+v", m)
 	}
-	// 按量图片：2.5 倍率 = $5/百万 输入、输出 ×8，按 100 入 + 200 出 → $0.0085 → ¥0.0621 → 4
-	if m := byModel["gpt-image-1"]; m.Type != model.TaskTypeImage || m.Unit != model.PriceUnitImage || !near(m.PriceYuan, 0.0621) || m.SuggestPoints != 4 {
+	// 按量图片：2.5 倍率 = $5/百万 输入、输出 ×8，按 100 入 + 200 出 → $0.0085 → ¥0.0621 → 2
+	if m := byModel["gpt-image-1"]; m.Type != model.TaskTypeImage || m.Unit != model.PriceUnitImage || !near(m.PriceYuan, 0.0621) || m.SuggestPoints != 2 {
 		t.Fatalf("gpt-image-1: %+v", m)
 	}
-	// 按量视频：3.3923 倍率 = $6.78/百万 token，12750 token/秒 → $0.0865/秒 → ¥0.6315 → 38
-	if m := byModel["seedance-2.0"]; m.Type != model.TaskTypeVideo || m.Unit != model.PriceUnitSecond || !near(m.PriceYuan, 0.6315) || m.SuggestPoints != 38 {
+	// 按量视频：3.3923 倍率 = $6.78/百万 token，12750 token/秒 → $0.0865/秒 → ¥0.6315 → 16
+	if m := byModel["seedance-2.0"]; m.Type != model.TaskTypeVideo || m.Unit != model.PriceUnitSecond || !near(m.PriceYuan, 0.6315) || m.SuggestPoints != 16 {
 		t.Fatalf("seedance-2.0: %+v", m)
 	}
 	// /pricing 的 model_discount 平台折扣不计入账单：与 kling-v1 同价，Discount 为 1
-	if m := byModel["kling-2.5"]; m.Discount != 1 || !near(m.PriceYuan, 0.365) || m.SuggestPoints != 22 {
+	if m := byModel["kling-2.5"]; m.Discount != 1 || !near(m.PriceYuan, 0.365) || m.SuggestPoints != 10 {
 		t.Fatalf("kling-2.5: %+v", m)
 	}
 	for _, m := range models {
@@ -147,8 +147,8 @@ func TestFetchGatewayModelsPartnerDiscount(t *testing.T) {
 		if m.Model != "kling-v1" {
 			continue
 		}
-		// $0.05/秒 × 0.81 = $0.0405 → ¥0.29565 → ceil(17.74)=18
-		if m.Discount != 0.81 || !near(m.PriceYuan, 0.2957) || m.SuggestPoints != 18 {
+		// $0.05/秒 × 0.81 = $0.0405 → ¥0.29565 → ceil(7.391)=8
+		if m.Discount != 0.81 || !near(m.PriceYuan, 0.2957) || m.SuggestPoints != 8 {
 			t.Fatalf("kling-v1 with partner discount: %+v", m)
 		}
 		return
@@ -211,14 +211,14 @@ func TestFetchGatewayModelsVideoRatiosMap(t *testing.T) {
 	if len(models) != 2 {
 		t.Fatalf("want 2 models, got %d", len(models))
 	}
-	// seedance-2.5：取 720 档 2.248107 → $0.03444/秒 → ¥0.2514 → 16
+	// seedance-2.5：取 720 档 2.248107 → $0.03444/秒 → ¥0.2514 → 7
 	m := models[0]
-	if m.Type != model.TaskTypeVideo || !near(m.PriceYuan, 0.2514) || m.SuggestPoints != 16 {
+	if m.Type != model.TaskTypeVideo || !near(m.PriceYuan, 0.2514) || m.SuggestPoints != 7 {
 		t.Fatalf("seedance-2.5: %+v", m)
 	}
-	// wan2.7-t2v：无 720 档，取最小 1080 档 1.666667 → $0.1477/秒 → ¥1.0783 → 65；无 category 时按模型名推断为视频
+	// wan2.7-t2v：无 720 档，取最小 1080 档 1.666667 → $0.1477/秒 → ¥1.0783 → 27；无 category 时按模型名推断为视频
 	m = models[1]
-	if m.Type != model.TaskTypeVideo || !near(m.PriceYuan, 1.0783) || m.SuggestPoints != 65 {
+	if m.Type != model.TaskTypeVideo || !near(m.PriceYuan, 1.0783) || m.SuggestPoints != 27 {
 		t.Fatalf("wan2.7-t2v: %+v", m)
 	}
 	// 分辨率倍率表的键就是可选档位：统一成 720P / 2K 写法并按清晰度排序，供导入直接写进 model_price
@@ -227,6 +227,12 @@ func TestFetchGatewayModelsVideoRatiosMap(t *testing.T) {
 	}
 	if models[1].Resolutions != "1080P,2K" {
 		t.Fatalf("wan2.7-t2v resolutions = %q", models[1].Resolutions)
+	}
+	if models[0].PriceFactors != `{"resolution":{"480P":0.444819,"720P":1}}` {
+		t.Fatalf("seedance-2.5 factors = %s", models[0].PriceFactors)
+	}
+	if models[1].PriceFactors != `{"resolution":{"1080P":1,"2K":1.5}}` {
+		t.Fatalf("wan2.7-t2v factors = %s", models[1].PriceFactors)
 	}
 }
 

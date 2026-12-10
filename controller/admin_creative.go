@@ -41,6 +41,7 @@ func adminUserView(u *model.User) gin.H {
 		"campaign":        u.Campaign,
 		"bonus_code":      u.BonusCode,
 		"remark":          u.Remark,
+		"avatar":          model.SettingAvatar(u.Setting),
 		"created_at":      u.CreatedAt,
 		"last_login_at":   u.LastLoginAt,
 	}
@@ -158,18 +159,28 @@ func AdminSetProjectStatus(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	var err error
 	switch req.Status {
 	case 1:
-		err = model.AdminRestoreProject(id)
+		if err := model.AdminRestoreProject(id); err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		if graphs, err := model.CanvasGraphsByProject(id, 0, false); err == nil {
+			service.RestoreCanvasGraphs(graphs)
+		}
 	case 2:
-		err = model.AdminTrashProject(id)
+		graphs, err := model.CanvasGraphsByProject(id, 0, false)
+		if err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		if err := model.AdminTrashProject(id); err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		service.ReleaseCanvasGraphs(graphs)
 	default:
 		common.ApiErrorMsg(c, "无效的状态")
-		return
-	}
-	if err != nil {
-		respondModelError(c, err, "更新失败")
 		return
 	}
 	common.ApiSuccess(c, nil)
@@ -182,10 +193,16 @@ func AdminDeleteProject(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的项目 ID")
 		return
 	}
+	graphs, err := model.CanvasGraphsByProject(id, 0, true)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
 	if err := model.AdminDeleteProject(id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
+	service.ReleaseCanvasGraphs(graphs)
 	common.SysLog(fmt.Sprintf("admin %d hard-deleted project %d", c.GetInt("id"), id))
 	common.ApiSuccess(c, nil)
 }
@@ -237,18 +254,28 @@ func AdminSetCanvasStatus(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	var err error
 	switch req.Status {
 	case 1:
-		err = model.AdminRestoreCanvas(id)
+		if err := model.AdminRestoreCanvas(id); err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		if graph, err := model.CanvasGraphById(id, false); err == nil {
+			service.RestoreCanvasGraphs([]model.CanvasGraph{*graph})
+		}
 	case 2:
-		err = model.AdminTrashCanvas(id)
+		graph, err := model.CanvasGraphById(id, false)
+		if err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		if err := model.AdminTrashCanvas(id); err != nil {
+			respondModelError(c, err, "更新失败")
+			return
+		}
+		service.ReleaseCanvasGraphs([]model.CanvasGraph{*graph})
 	default:
 		common.ApiErrorMsg(c, "无效的状态")
-		return
-	}
-	if err != nil {
-		respondModelError(c, err, "更新失败")
 		return
 	}
 	common.ApiSuccess(c, nil)
@@ -261,10 +288,16 @@ func AdminDeleteCanvas(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的画布 ID")
 		return
 	}
+	graph, err := model.CanvasGraphById(id, true)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
 	if err := model.AdminDeleteCanvas(id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
+	service.ReleaseCanvasGraphs([]model.CanvasGraph{*graph})
 	common.ApiSuccess(c, nil)
 }
 
@@ -302,6 +335,7 @@ func AdminGetAssets(c *gin.Context) {
 			"type":       a.Type,
 			"name":       a.Name,
 			"url":        a.Url,
+			"cover_url":  a.CoverUrl,
 			"mime":       a.Mime,
 			"size":       a.Size,
 			"source":     a.Source,
@@ -400,7 +434,7 @@ func AdminGetWorks(c *gin.Context) {
 	filter := model.WorkFilter{
 		UserId:  queryInt(c, "user_id", 0),
 		Keyword: strings.TrimSpace(c.Query("keyword")),
-		Lang:    service.NormalizeLang(c.Query("lang")), // 语种过滤（F6 出海）
+		Lang:    service.NormalizeLang(c.Query("lang")), // 语种过滤（出海）
 	}
 	if raw := strings.TrimSpace(c.Query("status")); raw != "" {
 		status := queryInt(c, "status", 0)
@@ -712,14 +746,14 @@ func (p *skillPayload) fields() (map[string]any, string) {
 	if p.Guide != nil {
 		guide := strings.TrimSpace(*p.Guide)
 		if len([]rune(guide)) > service.SkillGuideMaxChars {
-			return nil, "执行规则不能超过 4000 字符"
+			return nil, fmt.Sprintf("技能指令不能超过 %d 字符", service.SkillGuideMaxChars)
 		}
 		fields["guide"] = guide
 	}
 	if p.OutputFormat != nil {
 		format := strings.TrimSpace(*p.OutputFormat)
 		if len([]rune(format)) > service.SkillGuideMaxChars {
-			return nil, "输出格式不能超过 4000 字符"
+			return nil, fmt.Sprintf("输出格式不能超过 %d 字符", service.SkillGuideMaxChars)
 		}
 		fields["output_format"] = format
 	}
@@ -733,7 +767,11 @@ func (p *skillPayload) fields() (map[string]any, string) {
 		fields["output"] = trimLimit(*p.Output, 500)
 	}
 	if p.Prompt != nil {
-		fields["prompt"] = strings.TrimSpace(*p.Prompt)
+		prompt := strings.TrimSpace(*p.Prompt)
+		if len([]rune(prompt)) > service.SkillPromptMaxChars {
+			return nil, fmt.Sprintf("提示词模板不能超过 %d 字符", service.SkillPromptMaxChars)
+		}
+		fields["prompt"] = prompt
 	}
 	if p.SortOrder != nil {
 		fields["sort_order"] = *p.SortOrder
@@ -761,6 +799,10 @@ func AdminCreateSkill(c *gin.Context) {
 	fields, msg := req.fields()
 	if msg != "" {
 		common.ApiErrorMsg(c, msg)
+		return
+	}
+	if strings.TrimSpace(strField(fields, "guide")) == "" && strings.TrimSpace(strField(fields, "prompt")) == "" {
+		common.ApiErrorMsg(c, "请填写技能指令")
 		return
 	}
 	s := &model.Skill{}

@@ -10,6 +10,7 @@ import (
 	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/service"
+	"easytv-api/service/providers"
 	"easytv-api/setting"
 
 	"github.com/gin-gonic/gin"
@@ -43,6 +44,8 @@ func taskView(t *model.GenerationTask) map[string]any {
 		"skill_id":        t.SkillId,
 		"parent_task_id":  t.ParentTaskId,
 		"retake_of":       t.RetakeOf,
+		"reroll_of":       t.RerollOf,
+		"reroll_reason":   t.RerollReason,
 		"lang":            t.Lang,
 		"type":            t.Type,
 		"provider":        t.Provider,
@@ -74,18 +77,26 @@ func GetGenerationModels(c *gin.Context) {
 		priceByModel[p.Model] = p
 	}
 	health := service.CachedModelHealth()
+	keep := service.CachedModelKeep()
+	names := make([]string, 0, len(models))
+	for _, m := range models {
+		names = append(names, m.Model)
+	}
+	icons := providers.ModelFactsOf(names)
 	items := make([]gin.H, 0, len(models))
 	for _, m := range models {
+		facts := icons[m.Model]
 		item := gin.H{
 			"provider":               m.Provider,
 			"model":                  m.Model,
 			"type":                   m.Type,
 			"label":                  m.Label,
+			"icon":                   facts.Icon,
 			"unit":                   "",
 			"points_per_unit":        0,
 			"member_points_per_unit": 0,
 			"priced":                 false,
-			// 促销价（T18）
+			// 促销价
 			"promo_points_per_unit":            0,
 			"promo_label":                      "",
 			"promo_starts_at":                  0,
@@ -105,7 +116,7 @@ func GetGenerationModels(c *gin.Context) {
 		if m.Type == model.TaskTypeImage {
 			item["image_input"] = model.InferImageInput(m.Model)
 		}
-		item["abilities"] = model.InferAbilities(m.Model)
+		abilities := model.InferAbilities(m.Model)
 		// 最近 7 天健康（API.md 37）：样本够且失败率过高时 recent_warn=true，创作台给一句提醒
 		item["recent_total"], item["recent_fail_rate"], item["recent_warn"] = 0, 0.0, false
 		if h := health[m.Model]; h != nil {
@@ -114,6 +125,11 @@ func GetGenerationModels(c *gin.Context) {
 				item["recent_fail_rate"] = *h.FailRate
 			}
 			item["recent_warn"] = h.Warn
+		}
+		// 近 30 天留用率（API.md 39.4）：成功结果里没被同节点新结果顶替的占比；样本不够时 recent_keep_total=0
+		item["recent_keep_total"], item["recent_keep_rate"], item["recent_pulls_per_keep"] = 0, 0.0, 0.0
+		if k := keep[m.Model]; k != nil {
+			item["recent_keep_total"], item["recent_keep_rate"], item["recent_pulls_per_keep"] = k.Total, k.KeepRate, k.PullsPerKeep
 		}
 		if p := priceByModel[m.Model]; p != nil {
 			item["unit"] = p.Unit
@@ -134,11 +150,20 @@ func GetGenerationModels(c *gin.Context) {
 			if r := p.AllowedResolutions(); len(r) > 0 {
 				item["resolutions"] = r
 			}
+			if p.Factors != nil {
+				item["price_factors"] = p.Factors
+			}
 			if m.Type == model.TaskTypeImage {
 				item["image_input"] = p.EffectiveImageInput()
 			}
-			item["abilities"] = p.EffectiveAbilities()
+			abilities = p.EffectiveAbilities()
 		}
+		// 参考视频以网关这条通道的 role 枚举为准（API.md 28.3）：网关说有就补上，说没有就摘掉。
+		// 按名推断只在该模型没给输入素材表时才用，免得把 wan3.0 这类新模型漏掉、或把 Kling 这类误放进来。
+		if facts.VideoReferenceKnown {
+			abilities = providers.WithVideoReference(abilities, facts.VideoReference)
+		}
+		item["abilities"] = abilities
 		items = append(items, item)
 	}
 	common.ApiSuccess(c, items)
@@ -157,18 +182,20 @@ func CreateTask(c *gin.Context) {
 		NodeId    string          `json:"node_id"`
 		ProjectId int             `json:"project_id"`
 		SkillId   int             `json:"skill_id"`
-		// 主体库引用（F2）与多语言（F5）
+		// 主体库引用与多语言
 		SubjectIds []int `json:"subject_ids"`
 		// SubjectVersions 锁定的主体版本 { "主体 id": 版本号 }（API.md 14.2），缺省用最新
 		SubjectVersions map[string]int `json:"subject_versions"`
 		Lang            string         `json:"lang"`
 		Voice           string         `json:"voice"`
+		// RerollReason 节点已有结果、用户重抽时选的不满意原因（API.md 39.1），只做记录
+		RerollReason []string `json:"reroll_reason"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	// 技能：必须是官方 / 已上架，或自己的技能（T26 分成按此记账）
+	// 技能：必须是官方 / 已上架，或自己的技能（分成按此记账）
 	var skill *model.Skill
 	if req.SkillId > 0 {
 		s, err := model.GetSkillById(req.SkillId)
@@ -203,7 +230,7 @@ func CreateTask(c *gin.Context) {
 		}
 		// 对话式工作流（agent）任务只能由画布对话接口创建（POST /user/canvas/:id/agent → service.NewAgentTask）。
 		// params 是客户端原样透传的，而 IsFreeChatTask 只看 params.agent.free：放行的话，任何登录用户
-		// 自带 free=true 就能建出免积分任务（跳过估价与预扣，ChatFreeEnabled=false 时也免单，复核发现 high）。
+		// 自带 free=true 就能建出免积分任务（跳过估价与预扣，ChatFreeEnabled=false 时也免单）。
 		// free 只能由服务端写入；同一道闸门也挂在批量编排入口（service.CreateBatch），规则见 CheckNoClientAgentParams。
 		if err := service.CheckNoClientAgentParams(string(req.Params)); err != nil {
 			common.ApiErrorMsg(c, err.Error())
@@ -281,7 +308,7 @@ func CreateTask(c *gin.Context) {
 
 	prompt := strings.TrimSpace(req.Prompt)
 	inputsJSON := string(inputsBytes)
-	// 主体库引用（F2）：参考图并入 inputs，描述追加到提示词
+	// 主体库引用：参考图并入 inputs，描述追加到提示词
 	if len(req.SubjectIds) > 0 {
 		if len(req.SubjectIds) > 4 {
 			req.SubjectIds = req.SubjectIds[:4]
@@ -296,7 +323,7 @@ func CreateTask(c *gin.Context) {
 		prompt, inputsJSON, used = service.ApplySubjectsToTask(userId, teamId, req.SubjectIds, prompt, inputsJSON, versions)
 		model.IncreaseSubjectUses(used)
 	}
-	// 多语言配音（F5）：先把台词翻成目标语种再 TTS
+	// 多语言配音：先把台词翻成目标语种再 TTS
 	lang := service.NormalizeLang(req.Lang)
 	if req.Type == model.TaskTypeAudio && lang != "" && lang != "zh" {
 		if translated, err := service.TranslateText(prompt, lang); err == nil && translated != "" {
@@ -305,6 +332,10 @@ func CreateTask(c *gin.Context) {
 	}
 	if req.Voice != "" {
 		params = service.WithVoiceParam(params, trimLimit(req.Voice, 40))
+	}
+	// 音频按秒计费：缺 duration 时按台词/分段估算秒数，预扣与前端估算同源。
+	if req.Type == model.TaskTypeAudio {
+		params = service.WithAudioDuration(params, prompt)
 	}
 	// 技能执行契约：主体描述等用户内容都拼完之后再包一层，让规则稳定排在最前面
 	if req.Type == model.TaskTypeText {
@@ -325,6 +356,7 @@ func CreateTask(c *gin.Context) {
 		Inputs:    inputsJSON,
 		Lang:      lang,
 	}
+	service.MarkReroll(task, req.RerollReason)
 	launchTask(c, task, provider)
 }
 
@@ -396,9 +428,9 @@ func RetryMyTask(c *gin.Context) {
 		common.ApiErrorMsg(c, fmt.Sprintf("模型 %s 暂未接入", src.Model))
 		return
 	}
-	// 通用重试不能照抄源任务的 free 标记（复核发现 medium）：源任务带 params.agent 时，
-	// free 必须按当前开关重新评估后再入库，口径与画布专用重试 NewAgentRetryTask（service/agent_loop.go）一致——
-	// 否则运营关掉 ChatFreeEnabled 后，重试以前创建的免积分对话任务仍然免单（只扣一次每日次数），开关回滚不彻底；
+	// 通用重试不能照抄源任务的 free 标记：源任务带 params.agent 时，free 按当前开关重新评估后再入库，
+	// 口径与画布专用重试 NewAgentRetryTask（service/agent_loop.go）一致。否则运营关掉 ChatFreeEnabled 后，
+	// 重试免费期创建的对话任务仍然免单（只扣一次每日次数），开关回滚不彻底。
 	// 重估而不是拒绝，是为了不打断用户在任务列表里的重试。免积分标记只能由服务端写：CreateTask 已挡住客户端自带的 params.agent。
 	task := &model.GenerationTask{
 		UserId:    userId,

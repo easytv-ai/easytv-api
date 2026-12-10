@@ -32,7 +32,10 @@ func initMockDB(t *testing.T) sqlmock.Sqlmock {
 	if err != nil {
 		t.Fatalf("gorm open failed: %v", err)
 	}
-	model.DB = db
+	model.SwapDBForTest(db)
+	// 审计日志由后台协程异步落库：让它在用例期间不碰 mock，
+	// 否则会和用例登记期望的动作抢同一个 mock，偶发吃掉期望或被竞态检测拦下。
+	t.Cleanup(model.ReplaceAuditLogWriter(func([]*model.AuditLog) error { return nil }))
 	return mock
 }
 
@@ -103,9 +106,8 @@ func TestAnonymousEndpoints(t *testing.T) {
 		t.Fatalf("unknown oauth: code=%d resp=%v", code, resp)
 	}
 
-	// 7. 2FA / passkey / console exchange 占位接口存在（返回 200 与错误提示）
+	// 7. console exchange 接口存在（空 ticket 返回 200 与错误提示）
 	for _, path := range []string{
-		"/user/login/2fa", "/user/passkey/login/begin", "/user/passkey/login/finish",
 		"/user/console_access/exchange",
 	} {
 		code, resp = do(t, r, "POST", path, `{}`, nil)

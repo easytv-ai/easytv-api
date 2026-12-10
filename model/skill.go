@@ -9,13 +9,14 @@ import (
 	"gorm.io/gorm"
 )
 
-// Skill 技能模板：Agent 页 / 画布对话面板展示的创作模板，由运营后台维护。
+// Skill 给 Agent 的技能手册：名称、何时使用、Markdown 指令、示例视频。
+// 官方由运营后台维护，用户也可以建私有技能。
 type Skill struct {
 	Id          int    `json:"id" gorm:"comment:技能ID"`
 	UserId      int    `json:"user_id" gorm:"index;default:0;comment:0 官方；>0 用户私有 Skill"`
 	Title       string `json:"title" gorm:"type:varchar(100);comment:名称"`
 	Slug        string `json:"slug" gorm:"type:varchar(100);default:'';index;comment:路径标识"`
-	Description string `json:"description" gorm:"type:varchar(500);default:'';comment:一句话描述"`
+	Description string `json:"description" gorm:"type:varchar(500);default:'';comment:技能简介：何时使用、输入和产出"`
 	AuthorName  string `json:"author_name" gorm:"type:varchar(100);default:'';comment:作者展示名"`
 	Category    string `json:"category" gorm:"type:varchar(50);default:'';index;comment:分类（专业影视/商业广告/…）"`
 	CoverUrl    string `json:"cover_url" gorm:"type:varchar(1000);default:'';comment:封面"`
@@ -23,21 +24,20 @@ type Skill struct {
 	Scene       string `json:"scene" gorm:"type:varchar(200);default:'';comment:适用场景"`
 	Howto       string `json:"howto" gorm:"type:varchar(500);default:'';comment:输入说明"`
 	Output      string `json:"output" gorm:"type:varchar(500);default:'';comment:产出说明"`
-	Prompt      string `json:"prompt" gorm:"type:text;comment:提示词模板"`
-	// 执行契约：Skill 不只是一段提示词，还能规定 Agent 按什么步骤做、产出长什么样。
-	// 只有文本任务会注入，图片 / 视频的提示词直接进模型，混进执行规则只会污染画面。
-	Guide        string `json:"guide" gorm:"type:text;comment:执行规则，文本任务作为前置指令注入"`
-	OutputFormat string `json:"output_format" gorm:"type:text;comment:输出格式说明，随执行规则一起注入"`
+	Prompt      string `json:"prompt" gorm:"type:text;comment:旧提示词模板，可空；{{prompt}} 为用户需求占位"`
+	// Guide 技能正文。只有文本任务会注入，图片 / 视频的提示词直接进模型。
+	Guide        string `json:"guide" gorm:"type:mediumtext;comment:技能指令 Markdown，文本任务作为前置指令注入"`
+	OutputFormat string `json:"output_format" gorm:"type:mediumtext;comment:旧的输出格式，随技能指令一起注入"`
 	Uses         int    `json:"uses" gorm:"default:0;comment:使用次数"`
 	Stars        int    `json:"stars" gorm:"default:0;comment:收藏数"`
 	SortOrder    int    `json:"sort_order" gorm:"default:0;index;comment:排序，越大越前"`
 	Status       int    `json:"status" gorm:"index;default:1;comment:1=已上架 2=已下架"`
 	Graph        string `json:"-" gorm:"type:longtext;comment:画布模板 JSON（从画布存为 Skill 时写入，已去掉任务与资产 ID）"`
 	GraphNodes   int    `json:"graph_nodes" gorm:"default:0;comment:画布模板节点数，0 表示只有提示词"`
-	// 团队共享（F7，API.md 10.10）：shared=1 时 team_id 为作者当时所在团队
+	// 团队共享（API.md 10.10）：shared=1 时 team_id 为作者当时所在团队
 	TeamId int `json:"team_id" gorm:"index;default:0;comment:共享给哪个团队"`
 	Shared int `json:"shared" gorm:"default:0;comment:1=共享给团队"`
-	// 上架审核与分成（T26）；官方技能 review_status 恒为 2
+	// 上架审核与分成；官方技能 review_status 恒为 2
 	ReviewStatus int            `json:"review_status" gorm:"index;default:0;comment:0 私有 1 待审 2 已上架 3 驳回"`
 	ReviewRemark string         `json:"review_remark" gorm:"type:varchar(255);default:''"`
 	SubmittedAt  int64          `json:"submitted_at" gorm:"bigint;default:0"`
@@ -151,7 +151,7 @@ type SkillFilter struct {
 	Status        *int
 	// UserId 非 nil 时按所有者过滤：0 只取官方；-1 取所有用户私有（user_id > 0）；正数只取该用户的私有 Skill
 	UserId *int
-	// TeamId > 0 且 UserId 为正数时，额外取该团队里其他成员共享的技能（F7，API.md 10.10）
+	// TeamId > 0 且 UserId 为正数时，额外取该团队里其他成员共享的技能（API.md 10.10）
 	TeamId int
 }
 

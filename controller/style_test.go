@@ -79,7 +79,7 @@ func TestStylePayloadFields(t *testing.T) {
 			Negative:  strp(" 过曝 "),
 			Tags:      &tags,
 			Kinds:     &kinds,
-			Category:  strp("电影感"),
+			Category:  strp("摄影写真"),
 			SortOrder: intp(5),
 			Status:    intp(2),
 		}
@@ -89,13 +89,48 @@ func TestStylePayloadFields(t *testing.T) {
 		}
 		want := map[string]any{
 			"name": "电影胶片", "prompt": "35mm 胶片颗粒", "negative": "过曝",
-			"tags": "胶片,颗粒", "kinds": "video,image", "category": "电影感",
+			"tags": "胶片,颗粒", "kinds": "video,image", "category": "摄影写真",
 			"sort_order": 5, "status": 2,
 		}
 		for k, v := range want {
 			if f[k] != v {
 				t.Errorf("%s = %v, want %v", k, f[k], v)
 			}
+		}
+	})
+	t.Run("invalid category", func(t *testing.T) {
+		p := stylePayload{Category: strp("电影感")}
+		if _, msg := p.fields(); msg != "无效的分类" {
+			t.Fatalf("msg = %q", msg)
+		}
+	})
+	t.Run("models and refs", func(t *testing.T) {
+		models := []string{" qwen-image ", "qwen-image", "seedream"}
+		refs := []string{" https://cdn.example.com/a.png ", "", "/upload/2026/a.png"}
+		p := stylePayload{Models: &models, RefUrls: &refs}
+		f, msg := p.fields()
+		if msg != "" {
+			t.Fatalf("msg = %q", msg)
+		}
+		if f["models"] != "qwen-image,seedream" {
+			t.Fatalf("models = %v", f["models"])
+		}
+		if f["ref_urls"] != `["https://cdn.example.com/a.png","/upload/2026/a.png"]` {
+			t.Fatalf("ref_urls = %v", f["ref_urls"])
+		}
+		row := styleFromFields(f)
+		if row.Models != "qwen-image,seedream" || len(row.RefURLList()) != 2 {
+			t.Fatalf("row models=%q refs=%v", row.Models, row.RefURLList())
+		}
+	})
+	t.Run("too many refs", func(t *testing.T) {
+		refs := make([]string, 21)
+		for i := range refs {
+			refs[i] = "https://cdn.example.com/a.png"
+		}
+		p := stylePayload{RefUrls: &refs}
+		if _, msg := p.fields(); msg != "参考图最多 20 张" {
+			t.Fatalf("msg = %q", msg)
 		}
 	})
 	t.Run("kinds cleared", func(t *testing.T) {
@@ -230,8 +265,8 @@ func TestPublicStyleListSQL(t *testing.T) {
 		t.Fatalf("gorm open failed: %v", err)
 	}
 	old := model.DB
-	model.DB = db
-	t.Cleanup(func() { model.DB = old })
+	model.SwapDBForTest(db)
+	t.Cleanup(func() { model.SwapDBForTest(old) })
 
 	visible := "\\(\\(user_id = 0 AND status = \\?\\) OR status = \\?\\)"
 	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `style` WHERE "+visible+" AND `style`.`deleted_at` IS NULL").

@@ -116,7 +116,7 @@
 | cost_points | int | 扣减积分（provider 回填） |
 | created_at / started_at / finished_at | int64 | |
 
-**生成只走 EasyAPI 网关**（`service/providers/easyapi.go`），不直连任何模型厂商：文本 `POST /v1/chat/completions`、图片 `POST /v1/images/generations`、语音 `POST /v1/audio/speech`、视频 `POST /v1/videos` + `GET /v1/videos/{job_id}` 轮询（素材用 `input_references[{type,url,role}]` 数组，支持 `first_frame`/`last_frame`/`reference` 图、`reference_video`、`reference_audio`，任务完成后从响应 `download_url` 下载成片；网关任务 ID 记入 `generation_task.provider_task_id`，进程重启后自动恢复轮询）。可用模型清单 = **`model_price` 表（status=1）单一数据源**，通过 `GET /generation/models` 下发给前端；管理端 `GET /admin/gateway/fetch-models` 从网关拉取模型与定价（含建议积分：网关美元成本 × 汇率 × 毛利系数 × 积分/元，按量模型按假设用量折成次 / 张 / 秒，见 docs/ops/easyapi-gateway.md），`POST /admin/gateway/models/import` 导入 `model_price` 并定价。`POST /user/task` 的 `model` 不在清单里时返回 `模型暂未接入`，不落库。`params` 透传约定：`ratio` / `aspect_ratio`（比例，视频走顶层字段，`ratio` 为旧参数名兼容）、`resolution`（480P/720P/1080P）、`duration`（秒）、`size`（直接指定尺寸）、`generate_audio`（是否生成音频）、`seed`（随机种子）、`voice`（语音音色）、`negative_prompt`（进 metadata）。`inputs` 素材角色：`first_frame`（首帧图）、`last_frame`（尾帧图）、`reference`（外观参考图，不作首帧）、`reference_video`（参考视频）、`reference_audio`（参考音频）。**文本任务（type=text）也可带图片**：`inputs` 里 `image` / `reference` 等图片角色的素材（最多 4 张）按 OpenAI 视觉格式随消息发给模型（`content` = `text` + `image_url` 数组；公网地址直接给 URL，本地存储转 data URL），用于画布「反推提示词」与智能编辑「智能识别」，需选能看图的文本模型（如 gpt-4o-mini）；不带图片时与原来一样只发文字。网关地址/令牌经 setting（`EasyAPIGatewayBaseUrl`/`EasyAPIGatewayKey`/`EasyAPIGatewayEnabled`）在 `/admin/gateway/config` 热更新；定价接口不在同域名时另填 `EasyAPIGatewayPricingBaseUrl`（`pricing_base_url`），`fetch-models` 会从网关分辨率倍率表推出视频模型的 `resolutions` 一并导入（已有值不覆盖）。
+**生成只走 EasyAPI 网关**（`service/providers/easyapi.go`），不直连任何模型厂商：文本 `POST /v1/chat/completions`、图片 `POST /v1/images/generations`、语音 `POST /v1/audio/speech`、视频 `POST /v1/videos` + `GET /v1/videos/{job_id}` 轮询（素材用 `input_references[{type,url,role}]` 数组，支持 `first_frame`/`last_frame`/`reference_image` 图、`reference_video`、`reference_audio`（画布 inputs 的 `reference` / `character` / `scene` / `style` / `subject` 出网关时写成 `reference_image`，与模型广场 playground 一致），任务完成后从响应 `download_url` 下载成片；网关任务 ID 记入 `generation_task.provider_task_id`，进程重启后自动恢复轮询）。可用模型清单 = **`model_price` 表（status=1）单一数据源**，通过 `GET /generation/models` 下发给前端；管理端 `GET /admin/gateway/fetch-models` 从网关拉取模型与定价（含建议积分：2026-12-02 起按 `ceil(人民币成本 / 0.04)`，无毛利系数、无附加积分；网关 `billing_expr` 为 v1 美元时先 ×汇率折人民币、v2 已是人民币；有表达式的模型用真实表达式求值折成参数分档，图片按输入图/输出尺寸档、视频按分辨率/参考视频/参考图/音频、音频统一积分/秒、文本折固定积分/次；无法求值的表达式返回 `warning` 且 `suggest_points=0` 需手填），`POST /admin/gateway/models/import` 导入 `model_price` 并定价（请求可带 `reprice=true` 显式按新规则重算已有模型单价/单位/分档，默认不覆盖手填价）。`POST /user/task` 的 `model` 不在清单里时返回 `模型暂未接入`，不落库。`params` 透传约定：`ratio` / `aspect_ratio`（比例，视频走顶层字段，`ratio` 为旧参数名兼容）、`resolution`（出网关时按该模型参数表枚举的原样写法，例如 `720P` 或 `720p`；参数表没声明时才用小写）、`duration`（秒）、`size`（直接指定尺寸）、`generate_audio`（是否生成音频）、`seed`（随机种子）、`voice`（语音音色）、`negative_prompt`（进 metadata）。`inputs` 素材角色：`first_frame`（首帧图）、`last_frame`（尾帧图）、`reference`（外观参考图，不作首帧）、`reference_video`（参考视频）、`reference_audio`（参考音频）。**文本任务（type=text）也可带图片**：`inputs` 里 `image` / `reference` 等图片角色的素材（最多 4 张）按 OpenAI 视觉格式随消息发给模型（`content` = `text` + `image_url` 数组；公网地址直接给 URL，本地存储转 data URL），用于画布「反推提示词」与智能编辑「智能识别」，需选能看图的文本模型（如 gpt-4o-mini）；不带图片时与原来一样只发文字。网关地址/令牌经 setting（`EasyAPIGatewayBaseUrl`/`EasyAPIGatewayKey`/`EasyAPIGatewayEnabled`）在 `/admin/gateway/config` 热更新；定价接口不在同域名时另填 `EasyAPIGatewayPricingBaseUrl`（`pricing_base_url`），`fetch-models` 会从网关分辨率倍率表推出视频模型的 `resolutions` 一并导入（已有值不覆盖）。
 
 ### 1.5 work 作品（发布后的成片）
 
@@ -270,6 +270,7 @@
 | PUT | `/user/project/:id` | 改名/描述/封面 | `{ name?, description?, cover_url? }` |
 | DELETE | `/user/project/:id` | 进回收站（级联其画布） | |
 | POST | `/user/project/:id/restore` | 恢复 | |
+| DELETE | `/user/project/:id/purge` | 彻底删除回收站中的项目（含画布），不可恢复 | |
 | GET | `/user/canvas` | 画布列表 | `project_id?, page, page_size` |
 | GET | `/user/canvas/trash` | 画布回收站 | 分页，附 `deleted_at` |
 | POST | `/user/canvas/:id/restore` | 恢复画布（所属项目在回收站则一并恢复） | |
@@ -285,18 +286,19 @@
 | PUT | `/user/canvas/:id/chat/:sid` | 覆盖保存标题和消息 | 请求体同新建 |
 | DELETE | `/user/canvas/:id/chat/:sid` | 删除一段对话 | |
 | DELETE | `/user/canvas/:id/chat` | 清空这张画布的对话历史 | `{ deleted }` |
-| GET | `/user/asset` | 资产列表 | `type?, project_id?, source?, keyword?, page, page_size` |
-| POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`；返回 asset |
+| GET | `/user/asset` | 资产列表 | `type?, project_id?, source?, keyword?, page, page_size`。`source=generated` 含成片导出，`source=upload` 含跨空间引进的副本。不传 `source` 时不含加工文件（`source=media`：裁切 / 抽帧 / 蒙版） |
+| POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`，可选 `source=media`（加工文件，默认 `upload`）；返回 asset。请求体在解析表单前按 `UPLOAD_MAX_MB` + 1 MB 表单余量限制，超限（按 `Content-Length` 或实际读取量）返回 `文件超过大小限制（单个文件最大 N MB）`，不落盘 |
 | DELETE | `/user/asset/:id` | 进回收站（文件保留 30 天） | |
-| GET | `/user/asset/trash` | 资产回收站 | 分页 |
+| GET | `/user/asset/trash` | 资产回收站 | 分页，可选 `source`（与列表相同；资产页只看 `generated`） |
 | POST | `/user/asset/:id/restore` | 恢复资产 | |
+| DELETE | `/user/asset/:id/purge` | 彻底删除回收站中的资产，文件一并清掉，不可恢复 | |
 | POST | `/user/self/mobile` | 绑定 / 换绑手机号 | `{ mobile, code }`，验证码走 `GET /sms/verification`；短信注册账号的 username 同步改为新号 |
 | GET | `/generation/models` | 可用模型（匿名） | 返回 `[{ provider, model, type, label }]` |
 | GET | `/generation/models/detail` | 模型详情（匿名，见 28） | `model?`（兼容 `model_name`）；返回积分定价 + 网关展示元数据 |
 | POST | `/user/task` | 创建生成任务 | `{ type, model, prompt, params, inputs, canvas_id?, node_id?, project_id? }` |
 | GET | `/user/task` | 任务列表 | `canvas_id?, status?, page, page_size` ，另支持 `keyword`（提示词 / 模型 / 单号）、`active=1`（只看进行中） |
 | GET | `/user/task/:id` | 任务详情（前端轮询） | |
-| POST | `/user/task/:id/cancel` | 取消（仅 pending/running） | |
+| POST | `/user/task/:id/cancel` | 取消（仅 pending/running）。图片 / 视频 / 音频一旦进入生成（`running`，或已有网关任务号）不能取消、不退积分；还在本地排队的 `pending` 可以取消并退回。文本任务两种状态都可以取消 | |
 | GET | `/user/work` | 我的作品 | `status?, keyword?, page, page_size`（keyword 按标题模糊搜，与公开 `GET /work` 相同） |
 | POST | `/user/work` | 从资产发布作品 | `{ title, description, asset_id, project_id?, canvas_id?, cover_url?, category?, show_process? }` → status 1 |
 | PUT | `/user/work/:id` | 修改 / 上下架 | `{ title?, description?, cover_url?, category?, status? (1/2), show_process? }` |
@@ -380,6 +382,55 @@
 
 管理端列表的项目/画布/资产附带 `owner_name`（作者昵称）与 `status`（1 正常 / 2 回收站），画布另附 `node_count`；`?status=1|2` 可按回收站过滤。
 
+### 2.4 提现管理（`/admin/withdraw`）
+
+用户侧 `POST /user/withdraw`（余额提现，`owner_type=1`）与 `POST /user/creator/withdraw`（技能收益提现，`owner_type=3`，见 8.3）建单时已冻结对应金额；管理端只负责审核与登记打款结果，**平台不代付**，打款在线下 / 第三方完成后回填。
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/admin/withdraw` | AdminAuth | 提现单列表，`status?`（见下，缺省全部）、`page?`（默认 1）、`page_size?`（默认 10，上限 100）；按 `id` 倒序。响应 `{ items, total }` |
+| POST | `/admin/withdraw/:id/audit` | RootAuth | `{ action: "approve" \| "reject", remark? }`。`remark` ≤ 255 字。`approve`：待审核 → 打款中；`reject`：待审核 → 已驳回，并退回冻结额。记录 `audit_admin_id` / `audit_time` / `audit_remark` |
+| POST | `/admin/withdraw/:id/paid` | RootAuth | `{ transaction_no }` 打款中 → 已打款，写 `complete_time` 与第三方流水号。`transaction_no` 去首尾空白后必填、≤ 64 字符 |
+| POST | `/admin/withdraw/:id/failed` | RootAuth | `{ failure_msg }` 打款中 → 打款失败，写 `complete_time`，并退回冻结额。`failure_msg` 去首尾空白后必填、≤ 255 字 |
+
+列表项（`withdraw` 表原样返回）：`id`、`withdraw_no`、`owner_type`（1 平台用户 / 2 伙伴 / 3 技能分成）、`owner_id`（1、3 为 `user.id`，2 为 `partner.id`）、`amount` / `fee` / `actual_amount`（元）、`way`（`alipay` / `wechat` / `bank`）、`account_info`（收款账户 JSON 字符串，未脱敏）、`status`、`audit_admin_id`、`audit_time`、`audit_remark`、`created_at`、`complete_time`、`transaction_no`、`failure_msg`。时间均为 Unix 秒，未发生为 0。
+
+状态流转（`status`）：
+
+```
+0 待审核 ──approve──▶ 2 打款中 ──paid────▶ 1 已打款（终态）
+   │                      └────failed──▶ -1 打款失败（终态，已退回）
+   └──reject──▶ -9 已驳回（终态，已退回）
+```
+
+状态更新带前置状态条件（`WHERE id = ? AND status = ?`），重复提交或并发操作只有一次生效，其余按「状态不允许」报错，不会重复退回。终态不可再流转；打款失败后需用户重新申请。
+
+退回规则（驳回 / 打款失败）：
+- `owner_type=1`：按 `amount` 退回申请人 `quota`，写 `promoter_bill(biz_type 4 提现退回, source_no=withdraw_no)`。
+- `owner_type=2`：退回到 `partner.user_id` 的 `quota`，流水同上。
+- `owner_type=3`：退回技能收益积分（`promoter_bill biz_type 11`），不动 `quota`。
+
+状态更新与退回不在同一个事务里。退回没有成功时接口返回 `success: false`，`message` 说明「状态已更新但余额没有退回成功」并带提现单号，同时写一条带单号的错误日志供人工补退；此时不要重复操作（状态已是终态，重复提交只会报状态不允许）。
+
+成功响应统一 `{ success: true, message: "", data: null }`（列表除外）。错误均为 HTTP 200 + `{ success: false, message }`：
+
+| 场景 | message |
+|---|---|
+| 非超级管理员调用三个写接口 | `权限不足` |
+| `:id` 不是正整数 | `无效的提现单 ID` |
+| 请求体不是合法 JSON | `无效的参数` |
+| `action` 不是 `approve` / `reject` | `无效的操作` |
+| 审核时提现单不存在或不是待审核 | `只有待审核的提现单可以审核` |
+| `remark` 超长 | `审核备注不能超过 255 字` |
+| 标记已打款时不存在或不是打款中 | `只有打款中的提现单可以标记已打款` |
+| `transaction_no` 为空 / 超长 | `请填写打款流水号` / `打款流水号不能超过 64 个字符` |
+| 标记失败时不存在或不是打款中 | `只有打款中的提现单可以标记失败` |
+| `failure_msg` 为空 / 超长 | `请填写失败原因` / `失败原因不能超过 255 字` |
+| 列表 `status` 不是整数 | `无效的状态筛选` |
+| 列表查询出错 | `查询失败` |
+| 状态已更新但退回失败 | `提现单已驳回 / 已标记打款失败，但余额没有退回成功，请不要重复操作并联系技术人工补退（提现单 …）` |
+| 其它数据库错误 | `操作失败，请稍后重试`（原文只进日志） |
+
 ## 3. 前端页面 ↔ 接口
 
 | 页面 | 接口 |
@@ -424,7 +475,7 @@
 | `EASYAPI_TEXT_MODELS` / `EASYAPI_IMAGE_MODELS` / `EASYAPI_VIDEO_MODELS` / `EASYAPI_AUDIO_MODELS` | **已废弃**：模型清单统一由 `model_price` 表管理（`/admin/gateway/fetch-models` 从网关拉取 + `/admin/gateway/models/import` 导入）；env 值仅在 `model_price` 为空时补种一次 |
 | `UPLOAD_BASE_URL` | 素材对外地址前缀，**已迁移为 setting `UploadBaseUrl`**；图生视频素材需公网可访问（OSS `OSS_BASE_URL` / 七牛 `QiniuDomain` 已配则满足） |
 | 七牛（可选） | setting `QiniuAccessKey`/`QiniuSecretKey`/`QiniuBucketName`/`QiniuProjectCode`/`QiniuDomain`，AK/SK 非空即启用：服务端存储切七牛 + 前端直传凭证 `GET /user/qiniu/upload-token`、`GET /user/qiniu/key` |
-| 定价换算 setting | `EasyAIPricingUsdRate`（汇率 7.3）/ `EasyAIPricingPartnerDiscount`（合作折扣，缺省 1）/ `EasyAIPricingMarkupRate`（毛利 3）/ `EasyAIPricingPointsRate`（积分/元 20），管理端 `/admin/gateway/config` 可改；按量模型假设用量 `EasyAIPricingTextInputTokens` 等见 docs/ops |
+| 定价换算 setting | `EasyAIPricingUsdRate`（汇率 7.3）/ `EasyAIPricingPartnerDiscount`（合作折扣，缺省 1）；`EasyAIPricingMarkupRate` / `EasyAIPricingPointsRate` **已废弃**（2026-12-02 起固定 1 积分 = ¥0.04，不再读取，保留键仅供回滚）；按量模型假设用量 `EasyAIPricingTextInputTokens` 等见 docs/ops |
 
 ## 5. 测试数据
 
@@ -499,7 +550,7 @@
 | member_points_per_unit | int | 会员价，0 表示同标准价 |
 | status | int | 1 生效 / 2 停用 |
 
-估算规则：视频 `duration × count × 单价`；图片 `count × 单价`；文本、语音 `count × 单价`（count 缺省 1）。**创建任务时 count 只能是 1**（网关一次只落一个产物，见 11.1），批量由客户端拆成多条任务。**没有定价的模型不允许创建任务**（返回「模型未定价」）。
+估算规则：视频 `duration × count × 单价 × 分辨率倍率`，素材里有 `reference_video` 再乘参考视频倍率；`video_input_bill_seconds` 为真时（万相 3.0）不乘这一档，改为计费秒数 = 输出秒数 + 参考视频秒数，单价仍按输出分辨率；图片 `count × 单价`；图片高清（`params.edit=upscale`）按原图 `width × height × scale²` 相对 400 万像素向上取整再乘单价，并不低于倍数面积比（2→1、4→4、6→9 倍单价），缺原图尺寸时只用面积比；文本、语音 `count × 单价`（count 缺省 1）。`points_per_unit` 是基准档单价（导入时的 720P，没有 720P 则最低档）。`price_factors` 是相对这一档的倍率：`resolution` 按分辨率，`video_input` / `video_input_ratio` 在有参考视频时再乘；空对象表示不区分，没写的档按 1。倍率来自网关报价，启动时写回已有定价行，不改运营填过的单价。`GET /generation/models` 与模型详情附带 `price_factors`。**创建任务时 count 只能是 1**（网关一次只落一个产物，见 11.1），批量由客户端拆成多条任务。**没有定价的模型不允许创建任务**（返回「模型未定价」）。
 
 #### order 订单
 
@@ -620,7 +671,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | GET / POST / PUT / DELETE | `/admin/plan`、`/admin/plan/:id` | 会员计划 CRUD（下架用 PUT status） |
 | GET / POST / PUT / DELETE | `/admin/points-pack`、`/admin/points-pack/:id` | 积分包 CRUD |
 | GET / PUT | `/admin/billing/promo` | 促销与团队配置（写 setting `BillingPromo`） |
-| GET / POST / PUT / DELETE | `/admin/model-price`、`/admin/model-price/:id` | 模型定价；GET 支持 `page?`, `page_size?`(默认10上限100)，`sort_by?`(model/type/unit/points_per_unit)，`order?`(asc/desc) |
+| GET / POST / PUT / DELETE | `/admin/model-price`、`/admin/model-price/:id` | 模型定价；GET 支持 `page?`, `page_size?`(默认10上限100)，`sort_by?`(model/type/unit/points_per_unit)，`order?`(asc/desc)；`POST /admin/model-price/clear-labels`（root）清空全部自定义展示名；`POST /admin/model-price/auto-labels`（root）只给空展示名补上由模型标识生成的可读名 |
 | GET | `/admin/order` | `kind?, status?, user_id?, keyword?(order_no/用户)`，附带 `user_name` |
 | POST | `/admin/order/:id/close` | 关闭待支付订单 |
 | POST | `/admin/order/:id/mark-paid` | 线下收款 / 联调：手动标记已支付并履约 |
@@ -779,7 +830,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | PUT | `/admin/user/:id/identity` | AdminAuth | `{ identity }` 运营身份：`easytv_official` / `enterprise` / `easytv_teacher` / `easytv_teaching_assistant`；空 / `__none__` 去掉；普通管理员不能改管理员账号；已实现 |
 | PUT | `/admin/user/:id/bind` | RootAuth | `{ mobile?, wechat_unbind? }` 换绑手机 / 解绑微信，不走短信；至少保留一种登录方式；已实现 |
 | GET / POST / PUT | `/admin/model-price`、`/admin/model-price/:id` | 已有 | 请求 / 响应新增 `promo_points_per_unit, promo_label(≤20 字), promo_starts_at, promo_ends_at`（促销价置 0 取消）；响应附带 `promo_active, effective_points_per_unit, effective_member_points_per_unit`；列表 `sort_by` 新增 `promo_points_per_unit, promo_ends_at`；新增 GET 单条；已实现 |
-| POST | `/admin/gateway/models/import` | 已有 | 新模型入库时按 `GrowthNewModelPromoRate/Days/Label` 自动写首发价（促销价 = ceil(标准价 × 比例)，从导入时起 N 天；比例 0 或 1 关闭），请求可带 `auto_promo=false` 关闭本次；响应新增 `promoted, promoted_models`；已实现 |
+| POST | `/admin/gateway/models/import` | 已有 | 新模型入库时按 `GrowthNewModelPromoRate/Days/Label` 自动写首发价（促销价 = ceil(标准价 × 比例)，从导入时起 N 天；比例 0 或 1 关闭），请求可带 `auto_promo=false` 关闭本次；响应新增 `promoted, promoted_models`；已实现。导入时按模型标识生成可读展示名（`qwen-image-2.0-pro` → `Qwen Image 2.0 Pro`）：新行写入，已有行只在 `label` 为空时补，已有展示名不覆盖。请求可带 `reprice=true`：对已有模型覆盖 `points_per_unit/unit/resolutions/price_factors`（按网关新规则重算），默认 false 保留手填价 |
 | GET / PUT | `/admin/billing/promo` | 已有 | `BillingPromo` 新增 `banner_enabled, banner_link`，实现选「读写 `GrowthPromoBanner*` 键」：PUT 时这两项写到 setting 键而不进 BillingPromo JSON，增长面板改 `GrowthPromoBannerEnabled/Link` 效果相同；已实现 |
 
 ### 7.6 前端页面 ↔ 接口
@@ -1212,14 +1263,14 @@ timeline = { aspect: 16:9|9:16|1:1, resolution: 720p|1080p, subtitles, voice, la
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/user/canvas/:id/batch` | `{ budget_points?, items: [{ node_id, layer, type, model, prompt, params, inputs: [{asset_id, role}], depends: [{node_id, role}] }] }`。同一画布同时只能有一个进行中 / 暂停的批次；最多 80 个节点；节点必须在画布里；依赖指向本批次节点，或画布里已有产物的节点；不能成环；count 只能是 1。返回批次（含估算总积分 `estimate_points`） |
+| POST | `/user/canvas/:id/batch` | `{ budget_points?, items: [{ node_id, layer, type, model, prompt, params, inputs: [{asset_id, role}], depends: [{node_id, role, from?}] }] }`。同一画布同时只能有一个进行中 / 暂停的批次；最多 80 个节点；节点必须在画布里；依赖指向本批次节点，或画布里已有产物的节点；不能成环；count 只能是 1。`from=last_frame` 表示上游是视频：等它成功后抽末帧，按 `role`（缺省 `first_frame`）作为输入，抽到的图片资产 id 记回依赖，重跑不再抽。模型参数表明确不收 `first_frame` 时该条失败；只收首帧、不收 `reference_video` 时去掉参考视频并把 `params.mode` 改成 `fl2v`。返回批次（含估算总积分 `estimate_points`） |
 | GET | `/user/canvas/:id/batch` | 画布最近一个批次（含 `items`），没有时 `data=null` |
-| POST | `/user/batch/:id/pause` / `resume` / `cancel` / `retry-failed` | 暂停只停止提交（已提交的继续跑并同步结果）；取消会取消还在跑的任务并退分；只重跑失败把 failed / skipped 条目放回 waiting，批次回到 running |
+| POST | `/user/batch/:id/pause` / `resume` / `cancel` / `retry-failed` | 暂停只停止提交（已提交的继续跑并同步结果）；取消只停掉还没提交的条目。已经交给模型的图片 / 视频 / 音频继续跑、不退分，worker 仍同步它们的结果；只重跑失败把 failed / skipped 条目放回 waiting，批次回到 running |
 
 worker 每轮：
 1. 已提交条目按任务状态同步（成功记 `asset_id`，失败 / 取消记 `error`）；
 2. 依赖失败 / 跳过 / 取消的等待条目级联标 `skipped`（error「上游节点 X 没有生成成功」）；
-3. 依赖都成功的等待条目按 `seq` 提交：输入 = 静态 `inputs` + 依赖节点产物（按依赖的 `role`，不在批次里的依赖取画布节点当前 `assetId`）。并发满留到下一轮；`spent + 本条估算 > budget` 时暂停（`pause_reason`）；积分不足暂停；其他错误该条标失败；
+3. `from=last_frame` 且上游视频已成功的，先抽末帧再记回依赖；抽帧失败或模型不收首帧则该条标失败。然后依赖都成功的等待条目按 `seq` 提交：输入 = 静态 `inputs` + 依赖节点产物（按依赖的 `role`；末帧用抽到的图片，不在批次里的依赖取画布节点当前 `assetId`）。并发满留到下一轮；`spent + 本条估算 > budget` 时暂停（`pause_reason`）；积分不足暂停；其他错误该条标失败；
 4. 没有等待 / 已提交条目时批次标 `done`，发站内信，写事件 `batch_done`（创建时写 `batch_start`）。
 
 任务提交逻辑从控制器抽成 `service.StartTask`，与 `POST /user/task` 共用（并发、存储、估价、能力校验、首帧适配、预扣、提交网关）。
@@ -1232,6 +1283,7 @@ worker 每轮：
 
 - `GET /user/asset/:id/refs` → `{ refs: [{ type: canvas|subject|work|timeline, id, name, node_ids? }] }`，最多 20 处。画布按节点数据里任意 `assetId / asset_id / *AssetId` 键精确匹配（含 refItems、导演台场景），主体看封面与参考图，作品看成片资产，时间线看换上的候选。不维护引用表，按用户范围 LIKE 粗筛后解析 JSON 确认。
 - `DELETE /user/asset/:id`：仍有引用时返回 `success=false`，message「该素材正在被 N 张画布、M 个主体… 使用，删除后这些地方会失效」，`data={ reason: 'in_use', refs }`；确认后带 `?force=1` 再删。前端资产页据此二次确认并列出引用。
+- `POST /user/asset/delete`：多选进回收站，`{ ids, force? }`，一次最多 100 条，只删上传者本人的。`force` 缺省时，没被引用的放进 `trashed` 并软删，正在使用的留在 `in_use`（`{ id, name, refs }`，不删），不是本人的放进 `missing`。确认后对 `in_use` 的 id 再请求一次并带 `force: true`。
 
 ### 14.2 主体版本
 
@@ -1664,7 +1716,7 @@ AI 动作按「能力位」接模型（运营配了模型即上线，没配就�
 | 表 | 字段 | 说明 |
 |---|---|---|
 | `media_job` | `id, user_id, team_id, engine, action, source_asset_id, task_id, node_id, canvas_id, project_id, params text, outputs text, status, progress, output_asset_id, output_url, error, created_at, started_at, finished_at` | 媒体工具作业。`engine`：`local` 本地 ffmpeg / `model` 走生成任务；`status`：`0` 排队 / `1` 处理中 / `2` 成功 / `-1` 失败；`outputs` 为 `[{asset_id,url,type,name,label,task_id?,time?,width?,height?,text?,cues?,warning?,warning_code?,warning_params?}]`（`width/height` 为图片 / 视频产物像素尺寸，2026-09-24 起下发；`text` / `cues[{start,end,text}]` 为语音转字幕的 SRT 与逐句时间轴，`warning` 为给人看的中文保留说明，`warning_code` / `warning_params` 给前端拼 i18n，见 35） |
-| `model_price` 新增 | `abilities varchar(255) default ''` | 能力标签，逗号分隔：`upscale / remove_subtitle / vocal_separation / bgm_separation / matting / subject_remove / subject_modify / subject_replace / motion_capture / native_audio`（`native_audio`=视频模型能按提示词里的台词原生出声，口播预设只列这类模型；按名推断 sora / veo-3 / seedance-2 / wan2.6+ / Kling 2.6+、3.0、O1、Omni；`video_reference`=视频模型能接收 `reference_video` 素材，全能参考 / 爆款复刻只列这类模型，按名推断 seedance-2 / wan r2v 系列；Kling 全系（含 O1、Omni）经本网关带参考视频必败，不在其列，sora / hailuo / veo 与 wan t2v 同理，见 29）。空串按模型名推断（`*upscale*` / `*超分*` / `*subtitle*` / `*demucs*` / `*vocal*` / `*matting*` / `*mocap*` 等）；管理端非法值被丢弃而不是报错 |
+| `model_price` 新增 | `abilities varchar(255) default ''` | 能力标签，逗号分隔：`upscale / remove_subtitle / vocal_separation / bgm_separation / matting / subject_remove / subject_modify / subject_replace / motion_capture / native_audio`（`native_audio`=视频模型能按提示词里的台词原生出声，口播预设只列这类模型；按名推断 sora / veo-3 / seedance-2 / wan2.6+ / Kling 2.6+、3.0、O1、Omni；`video_reference`=视频模型能接收 `reference_video` 素材，全能参考 / 爆款复刻 / 视频延长只列这类模型；以网关 `input_references.items.properties.role` 的枚举为准（列了 `reference_video` 才算），网关没给这张表时才按名推断 seedance-2 / wan r2v 系列；Kling 全系（含 O1、Omni）的 role 只有图片，经本网关带参考视频必败，sora / hailuo / veo 与 wan t2v 同理，见 29）。空串按模型名推断（`*upscale*` / `*超分*` / `*subtitle*` / `*demucs*` / `*vocal*` / `*matting*` / `*mocap*` 等）；管理端非法值被丢弃而不是报错 |
 
 资产新增来源 `source=media`（本地处理产物）。
 
@@ -1698,7 +1750,7 @@ AI 动作按「能力位」接模型（运营配了模型即上线，没配就�
 
 **模型动作创建时同步提交生成任务**：任务计费失败（积分不足 / 未定价 / 并发满）时创建接口直接报错且不落作业；
 任务提交成功但网关同步报错时，任务已标失败退分，作业状态同样是 `-1`。
-取消模型动作走既有 `POST /user/task/:id/cancel`（作业里带 `task_id`）；本地动作秒级完成，不设取消。
+取消模型动作走既有 `POST /user/task/:id/cancel`（作业里带 `task_id`）。图片 / 视频 / 音频已经进入生成时该接口拒绝取消、不退积分；本地动作秒级完成，不设取消。
 
 ### 23.3 动作清单
 
@@ -1822,7 +1874,7 @@ POST /user/media/jobs
 → ③ 任务成功后 worker 把新片段按段长裁切并缩放到源尺寸，与 `[0,start)`、`[end,总长)` 拼成整条，原声按 `keep_audio` 处理，产物入资产库。
 
 - 响应同 23.2，`engine=pipeline`；状态：任务排队 / 生成中映射为 `0 / 1`，任务失败 → `-1`（积分已按生成任务退回），拼接失败 → `-1`（`error` 写明，生成的片段仍进资产库不丢）。
-- `outputs[0]` = 整条成片 `{type:"video", label:"重拍成片"}`，`outputs[1]` = 重拍的片段 `{type:"video", label:"重拍片段"}`；`task_id` 为生成任务（取消走 `POST /user/task/:id/cancel`，取消后作业标失败）。
+- `outputs[0]` = 整条成片 `{type:"video", label:"重拍成片"}`，`outputs[1]` = 重拍的片段 `{type:"video", label:"重拍片段"}`；`task_id` 为生成任务。视频一旦进入生成就不能取消、不退积分。
 - 生成任务参数：同模型沿用源任务参数，换模型只保留画幅；**音频开关（`audio` / `generate_audio`）一律不带**（hailuo 等模型会 400）。任务失败且带了末帧时，worker 自动去掉 `last_frame` 重提一次（不少模型不收末帧），只重试一次。
 - 计费：只有生成任务那一段按模型定价扣分；拼接免费。队列：与本地动作共用 `MediaJobMaxPerUser` / `MediaJobMaxQueue`。
 - `GET /user/media/actions` 里 `retake_segment` 的 `available` = 有 ffmpeg 且至少一个已定价视频模型；`models` 列出可选视频模型。
@@ -2027,6 +2079,8 @@ POST /user/media/jobs
 
 `GET /generation/models` 只给选择器要的字段；模型详情页与参数表单要的说明文案、供应商、参数属性表、端点定义来自网关的 `GET /pricing/detail`，由本服务转发后与本地积分定价合成一份 EasyTV 口径的响应。
 
+选择器图标也在列表上：每行带 `icon`（Lobe 图标名，模型自己的优先，没有就用供应商的；都没有为空串）。网关的 `/pricing` 列表没有图标，服务端按模型从详情取一次并缓存 30 分钟，打开模型菜单不必再逐个打 `/generation/models/detail`。
+
 ### 28.1 接口
 
 | 方法 | 路径 | 说明 |
@@ -2072,8 +2126,12 @@ POST /user/media/jobs
 |---|---|---|
 | POST | `/admin/model-price/:id/sync-gateway` | root。`force=1` 覆盖已有值（缺省只填空字段）。返回 `{ price, result: { id, model, changes[], notes[]?, skipped?, error? } }` |
 | POST | `/admin/model-price/sync-gateway` | root。全部定价行逐个同步，返回 `{ results[], updated, skipped, failed }` |
+| POST | `/admin/model-price/clear-labels` | root。清空全部 `model_price.label`（早期网关导入把 description 写进展示名），返回 `{ cleared }`；价格、状态、能力位不动。Web 端随后回退显示模型标识，运营再逐个填自定义展示名 |
+| POST | `/admin/model-price/auto-labels` | root。只给 `label` 为空的模型补上由模型标识生成的可读名（`qwen-image-2.0-pro` → `Qwen Image 2.0 Pro`），已有展示名不动，返回 `{ filled }`；可在「清空展示名」后一键恢复可读名 |
 
-翻译规则（`providers.ParseGatewayParams`）：`duration` 的 `enum` → `durations`，没有 enum 用 `min~max` 展开整数档（超过 16 档视为连续值不展开）；`resolution.enum` → `resolutions`；有 `generate_audio` / `audio` 属性 → 加 `native_audio`；输入类型里的 `video` **不**同步成 `video_reference`（2026-09-18 实测 Kling 3.0 Omni 声明了 video 输入，但网关只走上游图片参考字段，带参考视频报 `Image format is invalid`）；`aspect_ratio.enum` 目前没有对应列，只在 `notes` 里回显，不算改动。能力位只增不减。网关没给结构化参数、或网关详情 404（该模型对本令牌不可见，如 gpt-image / gemini / sora 系）的模型返回 `skipped`，不报错；其它网关错误才计入 `failed`。
+翻译规则（`providers.ParseGatewayParams`）：`duration` 的 `enum` → `durations`，没有 enum 用 `min~max` 展开整数档（超过 16 档视为连续值不展开）；`resolution.enum` → `resolutions`；有 `generate_audio` / `audio` 属性 → 加 `native_audio`；`input_references.items.properties.role`（或 `.type`）的枚举里有 `reference_video`（或 `video`）才同步成 `video_reference`，没有就摘掉——上游 `input` 里写 `video` 不算数，2026-09-18 实测 Kling 3.0 Omni 声明了 video 输入但 role 只有 `first_frame / last_frame / reference_image`，带参考视频报 `Image format is invalid`；`aspect_ratio.enum` 目前没有对应列，只在 `notes` 里回显，不算改动。除 `video_reference` 外能力位只增不减。网关没给结构化参数、或网关详情 404（该模型对本令牌不可见，如 gpt-image / gemini / sora 系）的模型返回 `skipped`，不报错；其它网关错误才计入 `failed`。
+
+`GET /generation/models` 的 `abilities` 也按同一份 role 枚举定 `video_reference`（图标与这份结论共用一次详情请求，缓存 30 分钟）；网关没给 `input_references` 表时才回退按名推断，不会把 wan3.0-video 这类新模型漏在参考视频清单外。
 
 ## 29. 爆款复刻（2026-09-17）
 
@@ -2659,16 +2717,94 @@ LibTV 的 L18 是「传 5–20 张图训练专属风格模板」；我们没有�
 
 ## 38. 网关余额巡检（2026-09-28）
 
-seedance 曾因网关账户欠费（402「预估扣费 $0.61，当前余额 $-0.81」）成批失败，没有任何地方能看到余额。网关是 one-api 一系，两条路：
+seedance 曾因网关账户欠费（402「预估扣费 $0.61，当前余额 $-0.81」）成批失败，没有任何地方能看到余额。网关提供 OpenAI 兼容的账单接口，两条路：
 
-- **账户余额**（会欠费的那个数）：`GET {控制台地址}/api/user/self`，头 `Authorization: Bearer <系统访问令牌>` + `EasyAPI-User: <网关用户 id>`；`data.quota` 剩余、`data.used_quota` 累计用量（quota 单位，500000 = $1，可为负）。令牌与用户 id 在管理端「系统设置 · 网关」填（setting `EasyAPIGatewayAccessToken` / `EasyAPIGatewayUserId`，令牌脱敏不回显）；控制台地址用 `EasyAPIGatewayPricingBaseUrl`（缺省网关地址）。
+- **账户余额**（会欠费的那个数）：`GET {网关地址}/user/quota`（2026-12-02 起的最新账户额度接口，替代旧 `/api/user/self`），头 `Authorization: Bearer <系统访问令牌>` + `EasyAPI-User: <网关用户 id>`；`data.quota` 剩余、`data.used_quota` 累计用量（quota 单位，500000 = $1，可为负）；仅回 `balance_yuan` 时按汇率折美元。令牌与用户 id 在管理端「系统设置 · 网关」填（setting `EasyAPIGatewayAccessToken` / `EasyAPIGatewayUserId`，令牌脱敏不回显）；地址用 `EasyAPIGatewayPricingBaseUrl`（缺省网关地址）。
 - **sk 令牌额度**（没配访问令牌时的退路）：`GET /v1/dashboard/billing/subscription`（`hard_limit_usd` = 剩余 + 已用的总额度）与 `/billing/usage`（`total_usage` 美分）；剩余 = 总额度 − 已用。**sk 令牌不限额时 `hard_limit_usd` 固定回 100000000**（实测本站就是），只能报 `unlimited=true`，看不到账户余额——所以线上要配访问令牌。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/admin/gateway/balance?refresh=1` | 管理端。返回 `{ remain_usd, used_usd, unlimited, source: account \| token, fetched_at, threshold_usd, low }`；服务端缓存 5 分钟，`refresh=1` 强制刷新，改网关配置也会清缓存；网关未启用或接口失败时 `success=false`，前端不显示卡片 |
+| GET | `/admin/gateway/balance?refresh=1` | 管理端。返回 `{ remain_usd, used_usd, used_known, unlimited, source: account \| token, fetched_at, threshold_usd, low }`；`used_known=false` 时累计用量不可信（前端显示 —）；服务端缓存 5 分钟，`refresh=1` 强制刷新，改网关配置也会清缓存；网关未启用或接口失败时 `success=false`，前端不显示卡片 |
 | PUT | `/admin/gateway/config` | 新增 `access_token`、`user_id` 两个可选字段；`GET` 视图多 `gateway.has_access_token`、`gateway.user_id` |
 
 后台任务 `RunGatewayBalanceAlert`（与模型健康提醒同一循环：每 6 小时，启动 5 分钟后先跑一次；`WORKER_TAG` 联调实例不跑）：`unlimited` 时不巡检；余额低于 setting `GatewayBalanceAlertUSD`（默认 20，≤0 关闭）时给所有启用的管理员发 `system` 站内通知（欠费时标题为「网关已欠费 $x，生成任务正在失败」），24 小时内不重复（setting `GatewayBalanceAlertNotifiedAt`）；余额回到阈值以上即清记录，再低会马上提醒。
 
 前端约定：管理端定价页顶部一张卡：「网关余额 $x · 累计用量 $y」，`low=true` 标红；`unlimited=true` 时提示「令牌不限额，看不到账户余额，到系统设置 · 网关填访问令牌」。
+
+## 39. 少抽卡：重抽血缘、历史结果找回、留用率（2026-11-10）
+
+同行反馈：模型单价不是核心，「几次才能出一条能用的」才是。这一节把抽卡变成可度量、可定向、可回退的事：记下每次重抽顶替了谁、嫌它哪里不好；旧结果随时能找回；按模型给出留用率。失败任务全额退分，不算抽卡——这里只看**成功后又生成**。
+
+### 39.1 重抽血缘与原因
+
+- `generation_task` 新增两列（AutoMigrate）：`reroll_of int`（同一画布节点、同类型被这次顶替的上一条成功任务，0 = 该节点第一次出结果）、`reroll_reason varchar(120)`（逗号分隔）。任务视图同名输出。
+- `reroll_of` 由服务端自动填，前端不传：`POST /user/task` 与 `POST /user/task/:id/retake` 提交时查该节点最近一条成功的同类型任务。续写（`parent_task_id > 0`）、文本任务、没挂画布节点的任务不记。
+- 两个接口的请求体新增可选 `reroll_reason: string[]`，只在 `reroll_of > 0` 时落库，白名单外的值丢弃：
+  `identity`（人物 / 主体不对）、`performance`（动作表演）、`lipsync`（口型）、`composition`（构图镜头）、`continuity`（连戏）、`duration`（时长节奏）、`technical`（畸变 / 画质）、`style`（风格不对）、`off_prompt`（没按描述来）。前七个与审片退回原因（25.5）同码。
+- 原因只做记录与统计，服务端不改提示词；怎么对症调整由创作台在提交前引导（见前端约定）。
+
+### 39.2 节点历史结果
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/user/canvas/:id/node-candidates?node_ids=a,b` | 画布可读即可（队友只读也行）。`node_ids` 逗号分隔，1–50 个。返回 `{ candidates: { "<node_id>": [{ task_id, node_id, asset_id, url, cover_url, duration, model, prompt, type, created_at, review? }] } }`，新的在前，每个节点最多 8 条；产物资产已删的不返回；没有结果的节点不在对象里 |
+
+结构与镜头视图的 `candidates`（12.1）相同，多一个 `type`。前端把节点切回某条历史结果只改节点的 `assetId / content`，不产生任务、不扣分。
+
+### 39.3 创作指标 `rerolls`
+
+`GET /admin/stats/creation` 新增 `rerolls`，口径：窗口内创建、已成功、挂在画布节点上的图片 / 视频 / 音频任务（不含续写）。
+
+- `nodes` 出过结果的节点数；`succeeded` 成功任务数；`avg_per_node` 每节点平均成功条数。
+- `first_pass_nodes / first_pass_rate`：只出了一条成功结果的节点（一次留用）与占比（百分比 0–100）。
+- `spent_points` 这些任务的积分；`wasted_points` 其中被顶替掉的结果花的积分（每节点总积分 − 最后一条的积分）；`wasted_rate`。
+- `by_type`：分类型的 `nodes / first_pass_nodes / first_pass_rate / avg_per_node`。
+- `by_model`：`{ model, type, total, rerolled, keep_rate, pulls_per_keep }`。`rerolled` = 该模型的成功结果里，后来同节点又出了新成功结果的条数；`keep_rate` = 留用率；`pulls_per_keep` = `total / (total − rerolled)`，一条都没留用时为 null。按 `total` 倒序。
+- `reasons`：`reroll_reason` 各原因次数（倒序）；`reason_tasks` 带原因的重抽任务数（最多扫 5000 条）。
+- 局限：最后一条结果一律算「留用」，用户放弃的节点也算在内；一次出多张（前端拆成兄弟节点）不算重抽。
+
+### 39.4 模型列表上的留用率
+
+`GET /generation/models` 每行新增 `recent_keep_total`（近 30 天成功的节点任务数）、`recent_keep_rate`（留用率百分比）、`recent_pulls_per_keep`（平均几条换一条留用）。样本 < 10 或一条都没留用时三个字段都是 0，前端不展示。服务端缓存 30 分钟。
+
+### 39.5 前端约定
+
+- 节点已有结果时再点生成 = 重抽：先让用户点「哪里不满意」（可跳过、可设不再询问），原因随任务提交；每个原因给一条对症建议（换参考 / 主体、改提示词、片段重拍、智能编辑、换时长等），用户可以改走局部修复而不是整条重抽。
+- 节点上能看历史结果并切回。
+- 模型下拉展示留用率；`recent_keep_total = 0` 不展示。
+- 图生视频 / 首尾帧模式缺首帧时提交前拦下；时长 / 分辨率被改档时提示。
+
+## 40. 部署就绪状态与首登向导（2026-11-14）
+
+自部署后创作台要有模型可用，得先在管理端填网关、拉模型、导入定价。这一节给管理端一个只读汇总，用来判断「配好了没有」并驱动仪表板顶部的开始使用向导。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/admin/setup/status` | 管理端（AdminAuth，普通管理员可读）。只读；只回布尔与计数，**不回网关地址、令牌或任何密钥** |
+
+响应 `data`：
+
+```json
+{
+  "ready": false,
+  "gateway": { "configured": true, "enabled": true },
+  "models": { "priced_count": 0, "total_count": 0, "by_type": { "text": 0, "image": 0, "video": 0, "audio": 0 } },
+  "storage": { "kind": "local", "has_public_base_url": false },
+  "media": { "ffmpeg": true, "ffprobe": true }
+}
+```
+
+- `gateway.configured`：网关地址与令牌都有值（setting 优先，回退 env）。`gateway.enabled`：`EasyAPIGatewayEnabled` 未显式关闭且有令牌。
+- `models.priced_count`：`model_price` 里 `status=1` 的行数，与 `GET /generation/models` 下发的清单同口径；`total_count` 含停用行；`by_type` 四个键恒在，只数生效行。
+- `ready = gateway.configured && gateway.enabled && models.priced_count > 0`。
+- `storage.kind`：`local`（本地磁盘）/ `oss` / `qiniu`，取当前生效的存储实现。`has_public_base_url`：对象存储恒为 true；本地磁盘时表示是否配了 `UploadBaseUrl`。本地磁盘且为 false 时素材是 `/upload/` 相对地址，图片会转 data URL 发给网关不受影响，参考视频 / 音频需要网关能访问的公网地址。
+- `media.ffmpeg / ffprobe`：服务器上能否找到可执行文件（setting `FFmpegPath` / `FFprobePath` > env > PATH）。
+
+前端约定（管理端仪表板）：
+
+- `ready=false` 时在仪表板顶部显示「开始使用」向导卡片，可收起（收起状态只存浏览器本地），`ready=true` 后不再显示。
+- 三步都用现有接口，不新增写接口：① `PUT /admin/gateway/config`（`base_url` / `api_key` / `enabled`）保存后调 `GET /admin/gateway/fetch-models`，拉取成功即视为连通；② 展示 `fetch-models` 的总数与分类型数量；③ 勾选后 `POST /admin/gateway/models/import`，积分用 `fetch-models` 给的 `suggest_points`，没有建议积分的模型不可勾选（到定价页手动定价）。
+- 三步的写操作都是 RootAuth；普通管理员只看状态与「请联系超级管理员」。
+- 同一张卡片显示环境自检一行：存储类型（本地磁盘且 `has_public_base_url=false` 时给出上面的提示）、ffmpeg 是否可用。只读，不做配置。
+
+创作台约定：`GET /generation/models` 某类型清单为空时，画布检查器对普通用户显示「暂无可用模型，请联系运营开通」；对管理员（`role >= 10`，后台代登会话除外）显示「还没有开通模型」与指向管理端的「去后台配置」链接，地址取创作台运行时配置 `NUXT_PUBLIC_MANAGE_URL`，未配置时只显示文案。

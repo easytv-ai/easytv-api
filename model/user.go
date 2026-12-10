@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -16,7 +17,7 @@ const UserNameMaxLength = 50 // username 即账号邮箱，需容纳邮箱长度
 
 // User if you add sensitive fields, don't forget to clean them in setupLogin function.
 // Otherwise, the sensitive information will be saved on local storage in plain text!
-// 字段与 New API 对齐（含第三方登录 ID 列、推广/分销/Stripe 字段），见 New API model/user.go。
+// 字段沿用上游项目的用户表结构（含第三方登录 ID 列、推广/分销/Stripe 字段），来源见仓库根目录 NOTICE。
 type User struct {
 	Id int `json:"id" gorm:"comment:用户ID"`
 	// Username 即账号邮箱（邮箱格式，小写归一化存储）；微信/OAuth 待绑定用户及 root 为历史生成名
@@ -63,6 +64,43 @@ type User struct {
 }
 
 func (User) TableName() string { return "user" }
+
+// SettingAvatar 从用户 setting JSON 里取出头像地址。创作台把头像写在 setting.avatar。
+func SettingAvatar(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var parsed struct {
+		Avatar string `json:"avatar"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(parsed.Avatar)
+}
+
+// FillSettingAvatar 仅在 setting.avatar 为空时写入头像，已有头像不覆盖。
+// 返回更新后的 setting JSON，以及是否发生了写入。
+func FillSettingAvatar(raw, avatar string) (string, bool) {
+	avatar = strings.TrimSpace(avatar)
+	if avatar == "" || SettingAvatar(raw) != "" {
+		return raw, false
+	}
+	obj := map[string]any{}
+	raw = strings.TrimSpace(raw)
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &obj); err != nil || obj == nil {
+			return raw, false
+		}
+	}
+	obj["avatar"] = avatar
+	buf, err := json.Marshal(obj)
+	if err != nil {
+		return raw, false
+	}
+	return string(buf), true
+}
 
 // ErrEmailAlreadyTaken 邮箱已被占用。
 var ErrEmailAlreadyTaken = errors.New("email already taken")

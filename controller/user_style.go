@@ -10,7 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// ===== 我的风格（API.md 34.5，L18 提示词版自定义风格）=====
+// ===== 我的风格（API.md 34.5，提示词版自定义风格）=====
 //
 // 状态机（用户视角）：
 //   1 私有可用 --submit--> 3 待审核 --review(approve)--> 4 已收录
@@ -55,7 +55,60 @@ func GetMyStyles(c *gin.Context) {
 	for _, item := range list {
 		items = append(items, item.OwnerView())
 	}
-	pagedResponse(c, items, total)
+	views := withStyleAuthors(list, items)
+	markStyleFavorited(c, list, views)
+	pagedResponse(c, views, total)
+}
+
+// GetRecentStyles 最近套用（GET /user/style/recent?kind=），最多 50 条，按使用时间倒序。
+func GetRecentStyles(c *gin.Context) {
+	kind := strings.TrimSpace(c.Query("kind"))
+	if kind != "" && !model.IsValidStyleKind(kind) {
+		common.ApiErrorMsg(c, "无效的适用类型")
+		return
+	}
+	list, err := model.ListRecentStyles(c.GetInt("id"), kind, 50)
+	if err != nil {
+		respondModelError(c, err, "查询失败")
+		return
+	}
+	views := styleViews(list, false)
+	markStyleFavorited(c, list, views)
+	common.ApiSuccess(c, views)
+}
+
+// GetFavoriteStyles 我的收藏（GET /user/style/favorites?kind=），按收藏时间倒序。
+func GetFavoriteStyles(c *gin.Context) {
+	kind := strings.TrimSpace(c.Query("kind"))
+	if kind != "" && !model.IsValidStyleKind(kind) {
+		common.ApiErrorMsg(c, "无效的适用类型")
+		return
+	}
+	list, err := model.ListFavoriteStyles(c.GetInt("id"), kind, 100)
+	if err != nil {
+		respondModelError(c, err, "查询失败")
+		return
+	}
+	views := styleViews(list, false)
+	for i := range views {
+		views[i]["favorited"] = true
+	}
+	common.ApiSuccess(c, views)
+}
+
+// ToggleStyleFavorite 收藏或取消（POST /user/style/:id/favorite）。
+func ToggleStyleFavorite(c *gin.Context) {
+	id := paramInt(c, "id")
+	if id == 0 {
+		common.ApiErrorMsg(c, "无效的风格 ID")
+		return
+	}
+	favorited, err := model.ToggleStyleFavorite(c.GetInt("id"), id)
+	if err != nil {
+		respondModelError(c, err, "操作失败")
+		return
+	}
+	common.ApiSuccess(c, gin.H{"favorited": favorited})
 }
 
 // CreateMyStyle 新建私有风格（POST /user/style），status=1，每人上限 100 条。

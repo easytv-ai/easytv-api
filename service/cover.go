@@ -116,6 +116,9 @@ func EnsureAssetMediaInfo(asset *model.Asset) {
 	defer cancel()
 	dur, w, h, _ := ProbeMediaInfo(ctx, src)
 	if dur <= 0 {
+		dur = mediaDurationFallback(src)
+	}
+	if dur <= 0 {
 		return
 	}
 	dur = math.Round(dur*100) / 100
@@ -126,11 +129,30 @@ func EnsureAssetMediaInfo(asset *model.Asset) {
 
 // snapshotViaOSS 用 OSS 截帧参数请求视频地址；不是 OSS（返回的不是图片）或出错时返回 nil。
 func snapshotViaOSS(videoUrl string) []byte {
+	return snapshotViaOSSProcess(videoUrl, coverSnapshotParam)
+}
+
+// lastFrameSnapshotQuery 贴着片尾精确截帧（前 1ms）。
+// 不带 m_fast：fast 会落到该时间点之前最近的关键帧。生成的短视频常常整段只有片头一个关键帧，截出来就是首帧。
+// 不能往前留 200ms：镜头还在动时，下一镜首帧会和上一镜片尾差几帧。
+// 时长未知时返回空串。t 超过片长时 OSS 给的是最后一个关键帧，不是最后一帧画面，不能拿超大 t 充数。
+func lastFrameSnapshotQuery(durationSec float64) string {
+	if durationSec <= 0.3 {
+		return ""
+	}
+	ms := int(durationSec*1000) - 1
+	if ms < 0 {
+		ms = 0
+	}
+	return fmt.Sprintf("x-oss-process=video/snapshot,t_%d,f_jpg,w_0,h_0", ms)
+}
+
+func snapshotViaOSSProcess(videoUrl, process string) []byte {
 	sep := "?"
 	if strings.Contains(videoUrl, "?") {
 		sep = "&"
 	}
-	req, err := http.NewRequest(http.MethodGet, videoUrl+sep+coverSnapshotParam, nil)
+	req, err := http.NewRequest(http.MethodGet, videoUrl+sep+process, nil)
 	if err != nil {
 		return nil
 	}

@@ -11,13 +11,15 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
+	"easytv-api/service"
+	"easytv-api/setting"
 )
 
 // ===== 从网关模型详情同步能力字段（API.md 28.3）=====
 //
 // 网关 /pricing/detail 的 params.<分类>.properties 对部分模型（2026-09 只有 Kling 系列）给出了结构化参数：
 // duration 的 enum 或 min/max、resolution 的 enum、输入类型里有没有 video、有没有 generate_audio。
-// 这些正好对应 model_price 上运营一直手填的 durations / resolutions / abilities。
+// 这些正好对应 model_price 上运营手填的 durations / resolutions / abilities。
 // 这里把它们翻译过来；网关没给的字段保持原样，运营手填的值默认不覆盖（force 才覆盖）。
 
 // 时长按 min~max 范围给出时最多展开多少档；再多说明是连续值，前端按输入框处理更合适，且 durations 列只有 60 字符
@@ -27,18 +29,29 @@ const gatewaySyncMaxDurationTiers = 16
 type GatewaySyncFields struct {
 	Durations   []int
 	Resolutions []string
-	// Abilities 能推断出的能力位：有 generate_audio → native_audio（输入类型里的 video 不可信，见 ParseGatewayParams）
+	// Abilities 能推断出的能力位：有 generate_audio → native_audio、能收参考视频 → video_reference
 	Abilities []string
 	// AspectRatios 目前 model_price 没有对应列，只在 changes 里回显给运营看
 	AspectRatios []string
+	// VideoReference 网关这条通道能不能收 reference_video，取自 input_references 的 role 枚举
+	VideoReference bool
+	// VideoReferenceKnown 网关给了输入素材表、能对参考视频下结论；false 时调用方回退到按名推断
+	VideoReferenceKnown bool
+}
+
+type gatewayMediaRule struct {
+	Excludes []string `json:"excludes"`
 }
 
 type gatewayParamProperty struct {
-	Type    string            `json:"type"`
-	Enum    []json.RawMessage `json:"enum"`
-	Min     json.RawMessage   `json:"min"`
-	Max     json.RawMessage   `json:"max"`
-	Default json.RawMessage   `json:"default"`
+	Type             string                          `json:"type"`
+	Enum             []json.RawMessage               `json:"enum"`
+	Min              json.RawMessage                 `json:"min"`
+	Max              json.RawMessage                 `json:"max"`
+	Default          json.RawMessage                 `json:"default"`
+	Items            *gatewayParamProperty           `json:"items"`
+	Properties       map[string]gatewayParamProperty `json:"properties"`
+	MediaConstraints map[string]gatewayMediaRule     `json:"media_constraints"`
 }
 
 type gatewayParamCategory struct {
@@ -80,9 +93,17 @@ func ParseGatewayParams(params json.RawMessage) (fields GatewaySyncFields, ok bo
 	sort.Strings(names)
 	for _, name := range names {
 		cat := cats[name]
-		// 注意：cat.Input 里带 "video" 不能当成「能吃参考视频」。2026-09-18 实测 Kling 3.0 Omni 声明了 video 输入，
-		// 但网关只把素材送进上游的图片参考字段，带参考视频必败（Image format is invalid）。video_reference 只靠
-		// 模型名推断或运营手动勾，不从网关参数表同步。
+		// 输入素材表里的 role 枚举是网关这条通道的真实口径：列了 reference_video 才收参考视频。
+		// 上游 input 里写 "video" 不算数——Kling 3.0 Omni 声明了 video 输入，但 role 只有
+		// first_frame / last_frame / reference_image，带参考视频必败（Image format is invalid），见 API.md 28.3。
+		if ref, known := videoReferenceSupport(cat); known {
+			fields.VideoReference = ref
+			fields.VideoReferenceKnown = true
+			if ref {
+				fields.Abilities = appendUnique(fields.Abilities, model.AbilityVideoReference)
+				ok = true
+			}
+		}
 		for key, prop := range cat.Properties {
 			switch strings.ToLower(key) {
 			case "duration":
@@ -130,6 +151,161 @@ func enumStrings(prop gatewayParamProperty) []string {
 		out = append(out, v)
 	}
 	return out
+}
+
+func init() {
+	// 多镜衔接要知道模型收不收首帧。写在这里是因为 service 不能 import providers。
+	service.SetVideoRoleReader(func(modelName string) (firstFrame, referenceVideo, known bool) {
+		modelName = strings.TrimSpace(modelName)
+		if modelName == "" || model.DB == nil || !setting.IsGatewayEnabled() {
+			return false, false, false
+		}
+		detail, err := FetchGatewayModelDetail(modelName, "")
+		if err != nil || detail == nil {
+			return false, false, false
+		}
+		return InputRolesFromParams(detail.Params)
+	})
+	// 万相这类模型首帧和参考视频互斥。衔接时只知道「收不收」不够，还得知道能不能一起交。
+	service.SetFirstFrameExcludesReader(func(modelName string) ([]string, bool) {
+		modelName = strings.TrimSpace(modelName)
+		if modelName == "" || model.DB == nil || !setting.IsGatewayEnabled() {
+			return nil, false
+		}
+		detail, err := FetchGatewayModelDetail(modelName, "")
+		if err != nil || detail == nil {
+			return nil, false
+		}
+		return FirstFrameExcludes(detail.Params)
+	})
+}
+
+// FirstFrameExcludes 首帧不能同时提交的角色。known=false 表示参数表没写互斥，调用方不要删素材。
+func FirstFrameExcludes(params json.RawMessage) (excludes []string, known bool) {
+	if len(params) == 0 || !json.Valid(params) {
+		return nil, false
+	}
+	var cats map[string]gatewayParamCategory
+	if json.Unmarshal(params, &cats) != nil || len(cats) == 0 {
+		return nil, false
+	}
+	chosen, ok := pickVideoParamCategory(cats)
+	if !ok {
+		return nil, false
+	}
+	prop, hasRefs := chosen.Properties["input_references"]
+	if !hasRefs {
+		return nil, false
+	}
+	rule, ok := prop.MediaConstraints["first_frame"]
+	if !ok {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(rule.Excludes))
+	for _, role := range rule.Excludes {
+		role = strings.ToLower(strings.TrimSpace(role))
+		if role == "" || role == "first_frame" || seen[role] {
+			continue
+		}
+		seen[role] = true
+		out = append(out, role)
+	}
+	return out, true
+}
+
+// InputRolesFromParams 从网关 params 读这个视频模型收不收首帧和参考视频。
+// known=false 表示没有素材表，调用方不要猜。优先看 video / text_to_video / image_to_video。
+func InputRolesFromParams(params json.RawMessage) (firstFrame, referenceVideo, known bool) {
+	if len(params) == 0 || !json.Valid(params) {
+		return false, false, false
+	}
+	var cats map[string]gatewayParamCategory
+	if json.Unmarshal(params, &cats) != nil || len(cats) == 0 {
+		return false, false, false
+	}
+	chosen, ok := pickVideoParamCategory(cats)
+	if !ok {
+		return false, false, false
+	}
+	prop, hasRefs := chosen.Properties["input_references"]
+	if !hasRefs || prop.Items == nil {
+		// 只给了时长这类参数、没有素材表：不能据此判断收不收首帧
+		return false, false, false
+	}
+	roles := enumStrings(prop.Items.Properties["role"])
+	types := enumStrings(prop.Items.Properties["type"])
+	if len(roles) == 0 && len(types) == 0 {
+		return false, false, false
+	}
+	if len(roles) > 0 {
+		for _, v := range roles {
+			switch strings.ToLower(v) {
+			case "first_frame":
+				firstFrame = true
+			case "reference_video":
+				referenceVideo = true
+			}
+		}
+		return firstFrame, referenceVideo, true
+	}
+	for _, v := range types {
+		switch strings.ToLower(v) {
+		case "image":
+			firstFrame = true
+		case "video":
+			referenceVideo = true
+		}
+	}
+	return firstFrame, referenceVideo, true
+}
+
+func pickVideoParamCategory(cats map[string]gatewayParamCategory) (gatewayParamCategory, bool) {
+	for _, name := range []string{"video", "videos", "video_generation", "text_to_video", "image_to_video"} {
+		cat, ok := cats[name]
+		if ok && len(cat.Properties) > 0 {
+			return cat, true
+		}
+	}
+	names := make([]string, 0, len(cats))
+	for name := range cats {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		cat := cats[name]
+		if _, ok := cat.Properties["input_references"]; ok {
+			return cat, true
+		}
+	}
+	return gatewayParamCategory{}, false
+}
+
+// videoReferenceSupport 从输入素材表判断这条通道能不能收参考视频。
+// role 枚举（或 type 枚举）里出现 reference_video / video 才算；网关没给输入素材表时 known=false，
+// 调用方回退到按模型名推断。
+func videoReferenceSupport(cat gatewayParamCategory) (ref bool, known bool) {
+	prop, ok := cat.Properties["input_references"]
+	if !ok || prop.Items == nil {
+		return false, false
+	}
+	roles := enumStrings(prop.Items.Properties["role"])
+	types := enumStrings(prop.Items.Properties["type"])
+	if len(roles) == 0 && len(types) == 0 {
+		return false, false
+	}
+	for _, v := range roles {
+		if strings.EqualFold(v, "reference_video") {
+			return true, true
+		}
+	}
+	// 有的模型把视频素材写在 type 里；Kling 的 type 只写 image，正好排除
+	for _, v := range types {
+		if strings.EqualFold(v, "video") {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // durationsFromProperty enum 优先；否则 min~max 整数展开（最多 gatewaySyncMaxDurationTiers 档，再多不展开）。

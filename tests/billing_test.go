@@ -120,7 +120,7 @@ func TestEstimateTaskPoints(t *testing.T) {
 	}
 }
 
-// TestEstimateTaskPointsPromo 促销价（T18）：有效期内取 min(标准价/会员价, 促销价)，过期或高于原价时忽略。
+// TestEstimateTaskPointsPromo 促销价：有效期内取 min(标准价/会员价, 促销价)，过期或高于原价时忽略。
 func TestEstimateTaskPointsPromo(t *testing.T) {
 	mock := initMockDB(t)
 	now := time.Now().Unix()
@@ -157,6 +157,117 @@ func TestEstimateTaskPointsPromo(t *testing.T) {
 	if err != nil || points != 10 {
 		t.Fatalf("not-started promo should be ignored: points=%d err=%v", points, err)
 	}
+}
+
+// TestEstimateTaskPointsResolution 分辨率和参考视频按倍率表计价；没表时仍是单价 × 秒数。
+func TestEstimateTaskPointsResolution(t *testing.T) {
+	mock := initMockDB(t)
+	factors := `{"resolution":{"720P":1,"1080P":1.5},"video_input":{"1080P":1.2}}`
+	row := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status", "price_factors"}).
+			AddRow(1, "kling-v1", "video", "可灵", "second", 10, 8, 1, factors)
+	}
+	expect := func(params, inputs string, member bool, want int) {
+		t.Helper()
+		mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(row())
+		points, _, err := service.EstimateTaskPointsWithInputs("video", "kling-v1", params, inputs, member)
+		if err != nil || points != want {
+			t.Fatalf("params=%s inputs=%s points=%d want=%d err=%v", params, inputs, points, want, err)
+		}
+	}
+	expect(`{"duration":4,"resolution":"720P"}`, "", false, 40)
+	expect(`{"duration":4,"resolution":"1080p"}`, "", false, 60)
+	expect(`{"duration":4,"resolution":"1080P"}`, `[{"asset_id":7,"role":"reference_video"}]`, false, 72)
+	expect(`{"duration":4,"resolution":"1080P"}`, `[{"asset_id":1,"role":"first_frame"}]`, true, 48)
+	expect(`{"duration":4}`, "", false, 40)
+}
+
+// TestEstimateWanReferenceSeconds 万相 3.0：3 秒成片 + 5 秒参考视频，480P 按 8 秒计。
+func TestEstimateWanReferenceSeconds(t *testing.T) {
+	mock := initMockDB(t)
+	factors := `{"resolution":{"1080P":2,"480P":0.5,"720P":1},"video_input_bill_seconds":true}`
+	mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status", "price_factors"}).
+			AddRow(1, "wan3.0-video", "video", "万相", "second", 16, 16, 1, factors),
+	)
+	mock.ExpectQuery("SELECT .* FROM `asset` WHERE id IN").WillReturnRows(
+		sqlmock.NewRows([]string{"duration"}).AddRow(5.0),
+	)
+	points, _, err := service.EstimateTaskPointsWithInputs("video", "wan3.0-video", `{"duration":3,"resolution":"480P"}`, `[{"asset_id":661,"role":"reference_video"}]`, false)
+	if err != nil || points != 64 {
+		t.Fatalf("points=%d err=%v", points, err)
+	}
+}
+
+// TestEstimateTaskPointsUpscale 图片高清按原图像素 × 倍数² 计费；普通生图不吃 scale。
+func TestEstimateTaskPointsUpscale(t *testing.T) {
+	mock := initMockDB(t)
+	row := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status"}).
+			AddRow(1, "image-edit", "image", "高清", "image", 8, 6, 1)
+	}
+	expect := func(params string, member bool, want int) {
+		t.Helper()
+		mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(row())
+		points, _, err := service.EstimateTaskPoints("image", "image-edit", params, member)
+		if err != nil || points != want {
+			t.Fatalf("params=%s member=%v points=%d want=%d err=%v", params, member, points, want, err)
+		}
+	}
+	expect(`{"edit":"upscale","scale":2,"width":1024,"height":1024}`, false, 9)
+	expect(`{"edit":"upscale","scale":4,"width":1024,"height":1024}`, false, 34)
+	expect(`{"edit":"upscale","scale":6,"width":1024,"height":1024}`, false, 76)
+	expect(`{"edit":"upscale","scale":2,"width":2048,"height":2048}`, false, 34)
+	expect(`{"edit":"upscale","scale":2,"width":1024,"height":1024}`, true, 7)
+	expect(`{"edit":"upscale","scale":4}`, false, 32)
+	expect(`{"edit":"upscale","scale":6}`, false, 72)
+	expect(`{"edit":"upscale","scale":3,"width":1024,"height":1024}`, false, 9)
+	expect(`{"edit":"upscale","scale":2,"width":100,"height":100}`, false, 8)
+	expect(`{"edit":"upscale","scale":4,"width":100,"height":100}`, false, 32)
+	expect(`{"edit":"upscale","scale":6,"width":100,"height":100}`, false, 72)
+	expect(`{"scale":4,"width":1024,"height":1024}`, false, 8)
+}
+
+// TestEstimateTaskPointsImageTiers 图片表达式分档：2K 输出 ×2 + 输入图 ×0.08（加法）。
+func TestEstimateTaskPointsImageTiers(t *testing.T) {
+	mock := initMockDB(t)
+	factors := `{"image_input_ratio":0.08,"image_output_tier":{"1K":1,"2K":2}}`
+	row := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status", "price_factors"}).
+			AddRow(1, "qwen-image", "image", "千问图", "image", 7, 0, 1, factors)
+	}
+	expect := func(params, inputs string, want int) {
+		t.Helper()
+		mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(row())
+		points, _, err := service.EstimateTaskPointsWithInputs("image", "qwen-image", params, inputs, false)
+		if err != nil || points != want {
+			t.Fatalf("params=%s inputs=%s points=%d want=%d err=%v", params, inputs, points, want, err)
+		}
+	}
+	expect(`{"count":1,"size":"1024x1024"}`, `[]`, 7)
+	expect(`{"count":1,"size":"2048x2048"}`, `[]`, 14)
+	expect(`{"count":1,"size":"2048x2048"}`, `[{"asset_id":1,"role":"reference_image"}]`, 15)
+	expect(`{"count":1}`, `[{"asset_id":1,"role":"reference_image"},{"asset_id":2,"role":"style"}]`, 9)
+}
+
+// TestEstimateTaskPointsAudioSeconds 音频统一按秒：显式 duration 与分段文本估算。
+func TestEstimateTaskPointsAudioSeconds(t *testing.T) {
+	mock := initMockDB(t)
+	row := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status"}).
+			AddRow(1, "tts", "audio", "配音", "second", 1, 0, 1)
+	}
+	expect := func(params string, want int) {
+		t.Helper()
+		mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(row())
+		points, _, err := service.EstimateTaskPoints("audio", "tts", params, false)
+		if err != nil || points != want {
+			t.Fatalf("params=%s points=%d want=%d err=%v", params, points, want, err)
+		}
+	}
+	expect(`{"duration":10}`, 10)
+	expect(`{"segments":[{"text":"abcdefgh"},{"text":"abcd"}]}`, 4)
+	expect(`{}`, 5)
 }
 
 // TestBillingRoutesRequireAuth 付费域用户/管理路由未登录拒绝，公开路由可访问。

@@ -228,6 +228,10 @@ func SaveCanvas(c *gin.Context) {
 	} else {
 		model.TouchProject(cv.ProjectId)
 	}
+	service.CanvasLive().Saved(id, userId, newVersion)
+	if graph, ok := fields["graph"].(string); ok {
+		service.ReleaseDroppedMedia(cv.UserId, cv.Graph, graph)
+	}
 	common.ApiSuccess(c, gin.H{
 		"id":         id,
 		"version":    newVersion,
@@ -243,10 +247,16 @@ func TrashCanvas(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的画布 ID")
 		return
 	}
+	graph, err := model.CanvasGraphById(id, false)
+	if err != nil {
+		respondModelError(c, err, "删除失败")
+		return
+	}
 	if err := model.TrashCanvas(userId, id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
+	service.ReleaseCanvasGraphs([]model.CanvasGraph{*graph})
 	common.ApiSuccess(c, nil)
 }
 
@@ -276,6 +286,9 @@ func RestoreMyCanvas(c *gin.Context) {
 	if err := model.RestoreCanvas(c.GetInt("id"), id); err != nil {
 		respondModelError(c, err, "恢复失败")
 		return
+	}
+	if graph, err := model.CanvasGraphById(id, false); err == nil {
+		service.RestoreCanvasGraphs([]model.CanvasGraph{*graph})
 	}
 	common.ApiSuccess(c, nil)
 }
@@ -361,6 +374,7 @@ func RestoreMyCanvasVersion(c *gin.Context) {
 	view := cv.View(true)
 	view["version"] = newVersion
 	view["updated_at"] = updatedAt
+	service.CanvasLive().Saved(id, userId, newVersion)
 	common.ApiSuccess(c, view)
 }
 

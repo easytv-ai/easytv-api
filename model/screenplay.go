@@ -12,7 +12,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// Screenplay 成片工作室的策划案（T23）：一句话 / 剧本 → 结构化 plan → 建画布。
+// Screenplay 成片工作室的策划案：一句话 / 剧本 → 结构化 plan → 建画布。
 type Screenplay struct {
 	Id            int    `json:"id"`
 	UserId        int    `json:"user_id" gorm:"index"`
@@ -86,9 +86,12 @@ type PlanLine struct {
 
 const (
 	PlanMaxDialogue = 12
-	PlanLineMaxLen  = 200
-	PlanStateMaxLen = 100
-	PlanNarrator    = "narrator"
+	// 单镜时长。0 表示没填，按整片均摊；填了但不在区间内就收到上下限，不再改成均摊秒数。
+	PlanShotMinSeconds = 3
+	PlanShotMaxSeconds = 10
+	PlanLineMaxLen     = 200
+	PlanStateMaxLen    = 100
+	PlanNarrator       = "narrator"
 )
 
 type PlanScene struct {
@@ -111,7 +114,7 @@ type PlanShot struct {
 	Motion     string   `json:"motion"`
 	Line       string   `json:"line"`
 	Seconds    int      `json:"seconds"`
-	// Lines 多语言台词（F5）：语种 → 译文，缺失回退 Line
+	// Lines 多语言台词：语种 → 译文，缺失回退 Line
 	Lines map[string]string `json:"lines,omitempty"`
 	// Dialogue 对白条目（API.md 25.1）：非空时 Line 由它拼出（各条正文用空格连接），配音按条分段、字幕按条出
 	Dialogue []PlanLine `json:"dialogue,omitempty"`
@@ -142,10 +145,10 @@ func (p *Plan) SpeakerName(speaker string) string {
 
 var ErrPlanInvalid = errors.New("策划案格式不正确")
 
-// ErrPlanLimit 超出上限（镜头 / 人物 / 场景）。原稿保持不动，不再静默截断（复审 D03）。
+// ErrPlanLimit 超出上限（镜头 / 人物 / 场景）。原稿保持不动，不静默截断。
 var ErrPlanLimit = errors.New("策划案超出上限")
 
-// ErrPlanRef 镜头引用了不存在的人物 / 场景（复审 D03）。
+// ErrPlanRef 镜头引用了不存在的人物 / 场景。
 var ErrPlanRef = errors.New("策划案引用不存在")
 
 // Normalize 裁剪文本长度、补默认值、校验上限与引用；返回错误表示不可用，出错时不修改 p 的镜头 / 人物 / 场景数量。
@@ -227,8 +230,13 @@ func (p *Plan) Normalize(targetSeconds int) error {
 		if s.Prompt == "" {
 			return ErrPlanInvalid
 		}
-		if s.Seconds < 3 || s.Seconds > 10 {
+		switch {
+		case s.Seconds <= 0:
 			s.Seconds = perShot
+		case s.Seconds < PlanShotMinSeconds:
+			s.Seconds = PlanShotMinSeconds
+		case s.Seconds > PlanShotMaxSeconds:
+			s.Seconds = PlanShotMaxSeconds
 		}
 		// 引用校验：场景可以留空（未指定），非空必须存在；人物去掉空串后必须都存在
 		if s.Scene != "" && !sceneKeys[s.Scene] {
@@ -388,9 +396,11 @@ func GetProjectScreenplays(userId, projectId int) ([]*Screenplay, error) {
 	return list, err
 }
 
-// NextEpisodeNo 项目下一集的集号。
+// NextEpisodeNo 项目下一集的集号。失败的生成不占号，否则目录里只有第 1 集时下一集也会跳到第 5 集。
 func NextEpisodeNo(userId, projectId int) int {
 	var maxNo int
-	DB.Model(&Screenplay{}).Where("user_id = ? AND project_id = ?", userId, projectId).Select("COALESCE(MAX(episode_no),0)").Scan(&maxNo)
+	DB.Model(&Screenplay{}).
+		Where("user_id = ? AND project_id = ? AND status <> ?", userId, projectId, ScreenplayStatusFailed).
+		Select("COALESCE(MAX(episode_no),0)").Scan(&maxNo)
 	return maxNo + 1
 }

@@ -18,8 +18,8 @@
 
 EasyTV turns a one-line idea into a finished short drama: script, storyboard,
 image and video generation, voice, subtitles and final compose, all on a
-node-based canvas. Think of it as the **New API of short-drama creation** — a
-self-hostable platform that plugs into any New API-compatible model gateway.
+node-based canvas. It is a self-hostable platform that plugs into any
+OpenAI-compatible model gateway.
 
 This repository is the Go backend. The creator studio lives in
 [`easytv-web`](https://github.com/easytv-ai/easytv-web) and the admin console in
@@ -33,7 +33,7 @@ This repository is the Go backend. The creator studio lives in
 - **AI agent** — screenplay planning, storyboard review, one-sentence-to-film
   pipeline with layered generation and automatic compose.
 - **Any model, one gateway** — text, image, video and audio models are called
-  through a New API-compatible gateway; pricing is managed per model in the
+  through an OpenAI-compatible gateway; pricing is managed per model in the
   admin console.
 - **Media tools** — trim, split, extract frames, separate audio and compose
   with subtitles / BGM / watermark, powered by `ffmpeg`.
@@ -54,7 +54,7 @@ easytv-web (Nuxt)  ─┐                      ┌─ MySQL 8  (GORM AutoMigrate
 easytv-manage (Nuxt)┘        │             ├─ Object storage (local / OSS / Qiniu)
                              │             └─ ffmpeg / ffprobe
                              ▼
-              New API-compatible model gateway (text · image · video · audio)
+              OpenAI-compatible model gateway (text · image · video · audio)
 ```
 
 Clients authenticate with a bearer token plus an `EasyTV-User` header; CORS
@@ -82,15 +82,16 @@ Redis 7 and the API on port 8383. Uploads and logs persist in named volumes.
 The first start runs the database migration and creates the `admin` user with
 `ROOT_PASSWORD`.
 
-Add the studio and the admin console (also pre-built images) with the `full`
-profile:
+Add the studio, the admin console and the partner console (also pre-built
+images) with the `full` profile:
 
 ```bash
-docker compose --profile full up -d     # studio on :3005, admin console on :3006
+docker compose --profile full up -d     # studio :3005, admin console :3006, partner console :3010
 ```
 
-Set `PUBLIC_API_URL` / `PUBLIC_STUDIO_URL` in `.env` when the browser reaches
-the containers through another hostname. To build the API image locally
+Set `PUBLIC_API_URL` / `PUBLIC_STUDIO_URL` / `PUBLIC_PARTNER_URL` in `.env`
+when the browser reaches the containers through another hostname (use
+addresses the browser can reach, not compose service names). To build the API image locally
 instead of pulling it, uncomment `build: .` in `docker-compose.yml`.
 
 Images are published for `linux/amd64` and `linux/arm64`; tags follow releases
@@ -107,13 +108,36 @@ cp .env.example .env            # set SQL_DSN, ROOT_PASSWORD, CRYPTO_SECRET
 go run . --port 8383
 ```
 
-### Next steps
+### From zero to your first video
 
-1. Point the studio at the API: `NUXT_PUBLIC_API_BASE_URL=http://localhost:8383`
-   in `easytv-web`.
-2. Sign in to `easytv-manage` as `admin`, open **System → Gateway**, enter your
-   gateway URL and key, fetch the model list and import pricing.
-3. Optional: seed demo content with `go run ./cmd/seed --env-file .env`.
+With the `full` profile running:
+
+1. **Set up models in the console.** Open the admin console at
+   `http://localhost:3006` and sign in as `admin` with the `ROOT_PASSWORD` from
+   `.env`. The **Get started** card at the top of the dashboard walks you through
+   three steps: enter your model gateway URL and key, fetch the model list, then
+   pick models and import pricing. Any OpenAI-compatible gateway works.
+2. **Sign in to the studio.** Open `http://localhost:3005`. The Chinese UI signs
+   in with a phone number and SMS code; the English UI (language switch, top
+   right) uses email. Without an SMS / SMTP provider configured, codes are not
+   sent — they are printed to the API log:
+
+   ```bash
+   docker compose logs --tail=20 api | grep 联调模式
+   ```
+
+3. **Generate.** Create a canvas, add a video node, write a prompt, pick a model
+   and hit generate.
+
+Two things to know about the default local-disk storage:
+
+- Reference **images** are inlined into the gateway request, so no public URL is
+  needed (10 MB per image).
+- Reference **videos / audio** are not inlined. To use them, enable object
+  storage (OSS / Qiniu) or set `UPLOAD_BASE_URL` to an address of this server the
+  gateway can reach (e.g. `https://your-domain/upload`).
+
+Optional: seed demo content with `go run ./cmd/seed --env-file .env`.
 
 ## Configuration
 
@@ -261,7 +285,6 @@ conventions, [SECURITY.md](SECURITY.md) for reporting vulnerabilities,
 | [easytv-web](https://github.com/easytv-ai/easytv-web) | Creator studio: canvas, director stage, one-sentence-to-film |
 | [easytv-manage](https://github.com/easytv-ai/easytv-manage) | Admin console: users, works, moderation, billing, settings |
 | [easytv-website](https://github.com/easytv-ai/easytv-website) | Project website |
-| [New API](https://github.com/QuantumNous/new-api) | Model gateway this backend talks to; its architecture inspired ours |
 
 ## License
 
@@ -279,7 +302,6 @@ the subject. [简体中文译本](COMMERCIAL-LICENSE.zh-CN.md) is provided for
 convenience; the English text governs.
 
 Parts of the user, payment and object-storage modules follow the structure of
-[New API](https://github.com/QuantumNous/new-api) (itself derived from
-[One API](https://github.com/songquanpeng/one-api)), both AGPL-3.0. Keep this
-attribution when redistributing. A commercial license does **not** relicense
-those New API / One API derived parts.
+upstream open-source projects. They are listed, with their licenses, in
+[NOTICE](NOTICE). Keep that file when redistributing. A commercial license
+does **not** relicense those parts.

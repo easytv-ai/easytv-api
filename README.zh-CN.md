@@ -16,7 +16,7 @@
 
 </div>
 
-EasyTV 把一句话变成一部成片短剧：剧本、分镜、图像与视频生成、配音、字幕、合成，全部在节点画布上完成。可以把它理解为**短剧创作领域的 New API**：一套可自托管的平台，接任何兼容 New API 协议的模型网关。
+EasyTV 把一句话变成一部成片短剧：剧本、分镜、图像与视频生成、配音、字幕、合成，全部在节点画布上完成。这是一套可自托管的平台，接任何 OpenAI 兼容的模型网关。
 
 本仓库是 Go 后端。创作台在 [`easytv-web`](https://github.com/easytv-ai/easytv-web)，运营后台在 [`easytv-manage`](https://github.com/easytv-ai/easytv-manage)。
 
@@ -24,7 +24,7 @@ EasyTV 把一句话变成一部成片短剧：剧本、分镜、图像与视频�
 
 - **创作域** —— 项目、带版本历史与只读分享的画布、资产、生成任务、发布作品、技能（提示词模板）与提示词库。
 - **AI 智能体** —— 剧本策划、分镜审片、一句话成片（分层生成 + 自动合成）。
-- **任意模型，一个网关** —— 文本、图像、视频、音频模型统一经兼容 New API 的网关调用；每个模型的积分单价在后台维护。
+- **任意模型，一个网关** —— 文本、图像、视频、音频模型统一经 OpenAI 兼容网关调用；每个模型的积分单价在后台维护。
 - **媒体工具** —— 裁切、分割、抽帧、音画分离，以及带字幕 / BGM / 水印的合成，基于 `ffmpeg`。
 - **社区** —— 公开信息流、关注、点赞、评论、榜单、举报与审核队列。
 - **商业化** —— 会员计划、积分包、订单、微信支付与支付宝、发票、增长机制（邀请、签到、活动）、团队额度。
@@ -39,7 +39,7 @@ easytv-web (Nuxt)  ─┐                      ┌─ MySQL 8  (GORM AutoMigrate
 easytv-manage (Nuxt)┘        │             ├─ 对象存储 (本地 / OSS / 七牛)
                              │             └─ ffmpeg / ffprobe
                              ▼
-              兼容 New API 的模型网关（文本 · 图像 · 视频 · 音频）
+              OpenAI 兼容的模型网关（文本 · 图像 · 视频 · 音频）
 ```
 
 客户端以 Bearer Token 加 `EasyTV-User` 头鉴权；CORS 回显请求来源，创作台与后台可以部署在任意域名。所有运行期可变的配置都在 `setting` 表，由后台编辑。
@@ -61,13 +61,13 @@ curl http://localhost:8383/healthz
 
 Compose 会拉取 `ghcr.io/easytv-ai/easytv-api:latest`，启动 MySQL 8.4、Redis 7 和监听 8383 的 API，上传文件与日志放在命名卷里。首次启动自动迁移数据库，并用 `ROOT_PASSWORD` 创建 `admin` 账号。
 
-加上 `full` profile 可以把创作台与运营后台（同样是预构建镜像）一起拉起来：
+加上 `full` profile 可以把创作台、运营后台与代理商后台（同样是预构建镜像）一起拉起来：
 
 ```bash
-docker compose --profile full up -d     # 创作台 :3005，运营后台 :3006
+docker compose --profile full up -d     # 创作台 :3005，运营后台 :3006，代理商后台 :3010
 ```
 
-浏览器不是通过 localhost 访问容器时，在 `.env` 里设置 `PUBLIC_API_URL` / `PUBLIC_STUDIO_URL`。想本地构建 API 镜像而不拉取，把 `docker-compose.yml` 里的 `build: .` 取消注释即可。
+浏览器不是通过 localhost 访问容器时，在 `.env` 里设置 `PUBLIC_API_URL` / `PUBLIC_STUDIO_URL` / `PUBLIC_PARTNER_URL`（填浏览器能访问到的地址，不是 Compose 内部服务名）。想本地构建 API 镜像而不拉取，把 `docker-compose.yml` 里的 `build: .` 取消注释即可。
 
 镜像提供 `linux/amd64` 与 `linux/arm64`，标签跟随版本（`1.2.3`、`1.2`、`1`），另有 `latest` 与 `main`。
 
@@ -81,11 +81,26 @@ cp .env.example .env            # 设置 SQL_DSN、ROOT_PASSWORD、CRYPTO_SECRET
 go run . --port 8383
 ```
 
-### 接下来
+### 从零到第一条视频
 
-1. 把创作台指向后端：在 `easytv-web` 设置 `NUXT_PUBLIC_API_BASE_URL=http://localhost:8383`。
-2. 用 `admin` 登录 `easytv-manage`，打开 **系统 → 网关**，填入网关地址与 Key，拉取模型清单并导入定价。
-3. 可选：`go run ./cmd/seed --env-file .env` 灌入演示内容。
+用 `full` profile 起好之后：
+
+1. **进后台配模型**：打开运营后台 `http://localhost:3006`，用 `admin` 和 `.env` 里的 `ROOT_PASSWORD` 登录。首页顶部的「开始使用」会带你走三步：填模型网关的地址与 Key → 拉取模型 → 勾选并导入定价。任何 OpenAI 兼容网关都可以。
+2. **登录创作台**：打开 `http://localhost:3005`。中文界面用手机号 + 验证码登录；没有配置短信通道时验证码不会真发，而是打印在后端日志里：
+
+   ```bash
+   docker compose logs --tail=20 api | grep 联调模式
+   ```
+
+   英文界面（右上角切换语言）用邮箱注册 / 登录，邮箱验证码同样在日志里。
+3. **出第一条视频**：新建画布，加一个视频节点，写提示词，选模型，点生成。
+
+本地磁盘存储（缺省）下要知道的两件事：
+
+- 参考**图片**会随请求内联传给网关，不需要公网地址，单张上限 10 MB。
+- 参考**视频 / 音频**不内联。要用它们，启用对象存储（OSS / 七牛），或把 `UPLOAD_BASE_URL` 配成网关能访问到的本站地址（形如 `https://你的域名/upload`）。
+
+可选：`go run ./cmd/seed --env-file .env` 灌入演示内容。
 
 ## 配置
 
@@ -215,7 +230,6 @@ tests/        HTTP 级冒烟测试（sqlmock）
 | [easytv-web](https://github.com/easytv-ai/easytv-web) | 创作台：画布、导演台、一句话成片 |
 | [easytv-manage](https://github.com/easytv-ai/easytv-manage) | 运营后台：用户、作品、审核、计费、设置 |
 | [easytv-website](https://github.com/easytv-ai/easytv-website) | 项目官网 |
-| [New API](https://github.com/QuantumNous/new-api) | 本后端对接的模型网关，其架构也是我们的参考 |
 
 ## 开源协议
 
@@ -230,4 +244,4 @@ EasyTV API 采用 **AGPL + 商业** 双许可：
 [leida@easyapi.com](mailto:leida@easyapi.com)，主题加 `[LICENSE] easytv-api`。
 [English terms](COMMERCIAL-LICENSE.md) 是准据文本。
 
-用户、支付与对象存储模块的结构参考了 [New API](https://github.com/QuantumNous/new-api)（源自 [One API](https://github.com/songquanpeng/one-api)），二者同为 AGPL-3.0。再分发时请保留此署名。商业许可**不能**改变这些源自 New API / One API 的部分。
+用户、支付与对象存储模块的结构参考了上游开源项目，项目名称与各自的协议见 [NOTICE](NOTICE)。再分发时请保留该文件。商业许可**不能**改变这些部分。
