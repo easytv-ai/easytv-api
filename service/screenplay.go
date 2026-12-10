@@ -313,6 +313,40 @@ func newEdge(src, dst string) graphEdge {
 	return graphEdge{Id: "e-" + src + "-" + dst, Type: "easytv", Source: src, Target: dst, SourceHandle: "out", TargetHandle: "in"}
 }
 
+// planSubjectIDs 按出场人物 key 收集策划案上的定妆主体，最多 4 个、去重。
+func planSubjectIDs(plan *model.Plan, keys []string) []int {
+	if plan == nil || len(keys) == 0 {
+		return nil
+	}
+	byKey := map[string]int{}
+	for _, c := range plan.Characters {
+		if c.SubjectId > 0 {
+			byKey[c.Key] = c.SubjectId
+		}
+	}
+	seen := map[int]bool{}
+	var ids []int
+	for _, k := range keys {
+		id := byKey[k]
+		if id <= 0 || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+		if len(ids) >= 4 {
+			break
+		}
+	}
+	return ids
+}
+
+func attachSubjectIds(extra map[string]any, ids []int) {
+	if len(ids) == 0 {
+		return
+	}
+	extra["subjectIds"] = ids
+}
+
 // BuildPlanGraph 把策划案铺成画布：
 // 第 1 列文本节点（整份策划案）；第 2 列角色图；第 3 列每镜分镜图（连角色图作参考）；第 4 列镜头视频（连分镜图作首帧）；第 5 列有台词的镜头配音。
 func BuildPlanGraph(plan *model.Plan, m BuildModels) string {
@@ -328,8 +362,9 @@ func BuildPlanGraph(plan *model.Plan, m BuildModels) string {
 		id := fmt.Sprintf("image-%d", imgIdx)
 		charNode[c.Key] = id
 		prompt := fmt.Sprintf("%s，%s，%s，角色三视图参考，干净背景", c.Name, c.Look, plan.Style)
-		nodes = append(nodes, newNode(id, "image", "角色 · "+c.Name, prompt, "", colGap, i*rowGap,
-			map[string]any{"model": m.Image, "sp": map[string]any{"layer": "character", "key": c.Key}}))
+		extra := map[string]any{"model": m.Image, "sp": map[string]any{"layer": "character", "key": c.Key}}
+		attachSubjectIds(extra, planSubjectIDs(plan, []string{c.Key}))
+		nodes = append(nodes, newNode(id, "image", "角色 · "+c.Name, prompt, "", colGap, i*rowGap, extra))
 		edges = append(edges, newEdge("text-1", id))
 	}
 	sceneLook := map[string]string{}
@@ -341,17 +376,20 @@ func BuildPlanGraph(plan *model.Plan, m BuildModels) string {
 		imgIdx++
 		imgId := fmt.Sprintf("image-%d", imgIdx)
 		imgPrompt, vidPrompt := shotPrompts(plan, s, sceneLook)
-		nodes = append(nodes, newNode(imgId, "image", fmt.Sprintf("分镜 %d", s.No), imgPrompt, "", colGap*2, i*rowGap,
-			map[string]any{"model": m.Image, "sp": map[string]any{"layer": "shot_image", "shot": s.No, "shot_id": s.Id, "seconds": s.Seconds}}))
+		shotSubjects := planSubjectIDs(plan, s.Characters)
+		imgExtra := map[string]any{"model": m.Image, "sp": map[string]any{"layer": "shot_image", "shot": s.No, "shot_id": s.Id, "seconds": s.Seconds}}
+		attachSubjectIds(imgExtra, shotSubjects)
+		nodes = append(nodes, newNode(imgId, "image", fmt.Sprintf("分镜 %d", s.No), imgPrompt, "", colGap*2, i*rowGap, imgExtra))
 		for _, ck := range s.Characters {
 			if cid, ok := charNode[ck]; ok {
 				edges = append(edges, newEdge(cid, imgId))
 			}
 		}
 		vidId := fmt.Sprintf("video-%d", s.No)
-		nodes = append(nodes, newNode(vidId, "video", fmt.Sprintf("镜头 %d", s.No), vidPrompt, "", colGap*3, i*rowGap,
-			map[string]any{"model": m.Video, "refNodeId": imgId, "seconds": s.Seconds, "line": s.Line,
-				"sp": map[string]any{"layer": "shot_video", "shot": s.No, "shot_id": s.Id, "seconds": s.Seconds}}))
+		vidExtra := map[string]any{"model": m.Video, "refNodeId": imgId, "seconds": s.Seconds, "line": s.Line,
+			"sp": map[string]any{"layer": "shot_video", "shot": s.No, "shot_id": s.Id, "seconds": s.Seconds}}
+		attachSubjectIds(vidExtra, shotSubjects)
+		nodes = append(nodes, newNode(vidId, "video", fmt.Sprintf("镜头 %d", s.No), vidPrompt, "", colGap*3, i*rowGap, vidExtra))
 		edges = append(edges, newEdge(imgId, vidId))
 		if s.Line != "" {
 			audioIdx++

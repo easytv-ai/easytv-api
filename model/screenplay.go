@@ -71,6 +71,8 @@ type PlanCharacter struct {
 	// Voice 角色声音（TTS 音色名，如 nova）；VoiceStyle 说话风格（如「沉稳」），拼进配音提示（API.md 25.1）
 	Voice      string `json:"voice,omitempty"`
 	VoiceStyle string `json:"voice_style,omitempty"`
+	// SubjectId 主体库角色（从剧集设定沿用），建画布时写进节点 data.subjectIds
+	SubjectId int `json:"subject_id,omitempty"`
 }
 
 // PlanLine 一条对白（API.md 25.1）：谁说、说什么、什么情绪；Lines 多语言译文。
@@ -179,6 +181,9 @@ func (p *Plan) Normalize(targetSeconds int) error {
 		c.Look = truncRunes(strings.TrimSpace(c.Look), 300)
 		c.Voice = truncRunes(strings.TrimSpace(c.Voice), 40)
 		c.VoiceStyle = truncRunes(strings.TrimSpace(c.VoiceStyle), 40)
+		if c.SubjectId < 0 {
+			c.SubjectId = 0
+		}
 	}
 	for i := range p.Scenes {
 		s := &p.Scenes[i]

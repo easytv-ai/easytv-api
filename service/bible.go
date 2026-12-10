@@ -343,7 +343,7 @@ func MergeEpisodeRecord(b *model.Bible, plan *model.Plan, sp *model.Screenplay, 
 	// 人物：策划案里有、圣经里没有的补进来（沿用 key、外貌、音色）
 	for _, pc := range plan.Characters {
 		if b.CharacterByKey(pc.Key) == nil {
-			b.Characters = append(b.Characters, model.BibleCharacter{Key: pc.Key, Name: pc.Name, Look: pc.Look, Voice: pc.Voice, VoiceStyle: pc.VoiceStyle, Relationships: []model.BibleRelationship{}, Knows: []string{}})
+			b.Characters = append(b.Characters, model.BibleCharacter{Key: pc.Key, Name: pc.Name, Look: pc.Look, Voice: pc.Voice, VoiceStyle: pc.VoiceStyle, SubjectId: pc.SubjectId, Relationships: []model.BibleRelationship{}, Knows: []string{}})
 		}
 	}
 	rec := model.BibleEpisode{No: epNo, ScreenplayId: sp.Id, Title: plan.Title, Summary: d.Summary, Revealed: []string{}, Open: []string{},
@@ -473,7 +473,7 @@ func threadByTitle(b *model.Bible, title string) *model.BibleThread {
 	return nil
 }
 
-// ApplyBibleToPlan 新一集策划案沿用圣经里同 key 人物的外貌 / 音色 / 说话风格（策划案自己没填的才补），返回是否有改动。
+// ApplyBibleToPlan 新一集策划案沿用圣经里同 key 人物的外貌 / 音色 / 说话风格 / 定妆主体（策划案自己没填的才补），返回是否有改动。
 func ApplyBibleToPlan(b *model.Bible, plan *model.Plan) bool {
 	if b == nil || plan == nil {
 		return false
@@ -496,6 +496,9 @@ func ApplyBibleToPlan(b *model.Bible, plan *model.Plan) bool {
 		}
 		if strings.TrimSpace(pc.Look) == "" && c.Look != "" {
 			pc.Look, changed = c.Look, true
+		}
+		if pc.SubjectId <= 0 && c.SubjectId > 0 {
+			pc.SubjectId, changed = c.SubjectId, true
 		}
 	}
 	return changed

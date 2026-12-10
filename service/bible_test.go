@@ -189,4 +189,12 @@ func TestMergeEpisodeRecordByNameAndDedupe(t *testing.T) {
 	if !ApplyBibleToPlan(b, plan) || plan.Characters[0].Voice != "onyx" || plan.Characters[0].VoiceStyle != "低沉" {
 		t.Fatalf("应补进音色：%+v", plan.Characters[0])
 	}
+	b.Characters[0].SubjectId = 42
+	if !ApplyBibleToPlan(b, plan) || plan.Characters[0].SubjectId != 42 {
+		t.Fatalf("应补进定妆主体：%+v", plan.Characters[0])
+	}
+	plan.Characters[0].SubjectId = 7
+	if ApplyBibleToPlan(b, plan) && plan.Characters[0].SubjectId != 7 {
+		t.Fatalf("策划案已有主体时不应覆盖：%+v", plan.Characters[0])
+	}
 }
