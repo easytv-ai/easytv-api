@@ -307,15 +307,22 @@ func seedWorks(userId int) {
 }
 
 func seedSkills() {
-	// SEED_REPLACE_SKILLS=1 时清掉全部技能再按上面的清单重建。
+	// SEED_REPLACE_SKILLS=1 时清掉官方技能（user_id = 0）再按上面的清单重建。
+	// 用户自建的技能和对它们的收藏不动；官方技能重建后换了 id，对旧 id 的收藏一并清掉。
 	if os.Getenv("SEED_REPLACE_SKILLS") == "1" {
-		if err := model.DB.Exec("DELETE FROM skill_favorite").Error; err != nil {
+		var officialIds []int
+		if err := model.DB.Unscoped().Model(&model.Skill{}).Where("user_id = 0").Pluck("id", &officialIds).Error; err != nil {
 			panic(err)
 		}
-		if err := model.DB.Exec("DELETE FROM skill").Error; err != nil {
-			panic(err)
+		if len(officialIds) > 0 {
+			if err := model.DB.Exec("DELETE FROM skill_favorite WHERE skill_id IN ?", officialIds).Error; err != nil {
+				panic(err)
+			}
+			if err := model.DB.Exec("DELETE FROM skill WHERE user_id = 0").Error; err != nil {
+				panic(err)
+			}
 		}
-		fmt.Println("skills: cleared")
+		fmt.Printf("skills: cleared %d official\n", len(officialIds))
 	}
 	created := 0
 	for i, s := range skills {
@@ -328,7 +335,8 @@ func seedSkills() {
 				Updates(map[string]any{"cover_url": cover, "video_url": ""})
 		}
 		var count int64
-		model.DB.Unscoped().Model(&model.Skill{}).Where("title = ?", s.title).Count(&count)
+		// 只看官方技能：用户自建了同名技能不该挡住官方这条
+		model.DB.Unscoped().Model(&model.Skill{}).Where("user_id = 0 AND title = ?", s.title).Count(&count)
 		if count > 0 {
 			continue
 		}

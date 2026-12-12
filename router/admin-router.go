@@ -116,6 +116,8 @@ func SetAdminRouter(router *gin.Engine) {
 		adminRouter.POST("/style/:id/review", controller.AdminReviewStyle)
 
 		// 内容运营：Banner / 公告
+		// 运营素材上传：只存文件、不建资产行
+		adminRouter.POST("/upload", controller.AdminUpload)
 		adminRouter.GET("/banner", controller.AdminGetBanners)
 		adminRouter.POST("/banner", controller.AdminCreateBanner)
 		adminRouter.PUT("/banner/:id", controller.AdminUpdateBanner)

@@ -60,13 +60,15 @@ func partialThought(content string) string {
 	return clipRunes(b.String(), agentLiveTextMax)
 }
 
-// agentLive 把这一轮已经能看的思考写进还在跑的任务。完成时停掉，避免盖掉最终计划。
+// agentLive 把已经能看的思考写进还在跑的任务。完成时停掉，避免盖掉最终计划。
+// reason / content 只装当前这一轮；一轮结束（endRound）后折进 history，和工具说明按发生顺序排在一起。
+// 不分轮的话各轮正文是 {...}{...} 连在一起的 JSON，取 thought 永远只取到第一轮。
 type agentLive struct {
 	mu      sync.Mutex
 	taskId  int
 	reason  strings.Builder
 	content strings.Builder
-	extra   strings.Builder
+	history strings.Builder
 	saved   string
 	savedAt time.Time
 	stopped bool
@@ -103,11 +105,56 @@ func (a *agentLive) tool(line string) {
 	if a.stopped {
 		return
 	}
-	if a.extra.Len() > 0 {
-		a.extra.WriteString("\n\n")
-	}
-	a.extra.WriteString(line)
+	a.foldRound()
+	a.appendHistory(line)
 	a.flush(true)
+}
+
+// endRound 一轮模型返回后调用：把这一轮的思考折进 history，下一轮从空的开始。
+func (a *agentLive) endRound() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped {
+		return
+	}
+	a.foldRound()
+	a.flush(true)
+}
+
+// foldRound / appendHistory 必须在持有 a.mu 时调用。
+func (a *agentLive) foldRound() {
+	a.appendHistory(a.current())
+	a.reason.Reset()
+	a.content.Reset()
+}
+
+func (a *agentLive) appendHistory(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	if a.history.Len() > 0 {
+		a.history.WriteString("\n\n")
+	}
+	a.history.WriteString(text)
+}
+
+// current 当前这一轮已经能看的文字。
+func (a *agentLive) current() string {
+	var b strings.Builder
+	if reason := strings.TrimSpace(a.reason.String()); reason != "" {
+		b.WriteString(reason)
+	}
+	if thought := strings.TrimSpace(partialThought(a.content.String())); thought != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(thought)
+	}
+	return b.String()
 }
 
 func (a *agentLive) text() string {
@@ -117,18 +164,6 @@ func (a *agentLive) text() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.visible()
-}
-
-func (a *agentLive) sync() {
-	if a == nil {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.stopped {
-		return
-	}
-	a.flush(true)
 }
 
 func (a *agentLive) stop() {
@@ -141,23 +176,24 @@ func (a *agentLive) stop() {
 }
 
 func (a *agentLive) visible() string {
-	var b strings.Builder
-	if reason := strings.TrimSpace(a.reason.String()); reason != "" {
-		b.WriteString(reason)
-	}
-	if thought := strings.TrimSpace(partialThought(a.content.String())); thought != "" {
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
+	text := strings.TrimSpace(a.history.String())
+	if cur := a.current(); cur != "" {
+		if text != "" {
+			text += "\n\n"
 		}
-		b.WriteString(thought)
+		text += cur
 	}
-	if extra := strings.TrimSpace(a.extra.String()); extra != "" {
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString(extra)
+	// 写得很长时留最新的：对话栏滚动看的是正在发生的这一轮
+	return clipRunesTail(text, agentLiveTextMax)
+}
+
+// clipRunesTail 超长时保留末尾 max 个字符。
+func clipRunesTail(text string, max int) string {
+	r := []rune(text)
+	if max <= 0 || len(r) <= max {
+		return text
 	}
-	return clipRunes(b.String(), agentLiveTextMax)
+	return string(r[len(r)-max:])
 }
 
 // flush 必须在持有 a.mu 时调用。

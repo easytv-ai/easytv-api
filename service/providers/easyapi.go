@@ -502,6 +502,11 @@ func (p *EasyAPIProvider) ChatWithOptions(modelName, prompt string, opts service
 // ChatStream 以 stream:true 调用 /v1/chat/completions。网关若忽略流式、直接回一整段 JSON，也按一次性结果处理。
 // onDelta 收到的是增量：reason 来自 reasoning_content / reasoning，content 是正文。
 func (p *EasyAPIProvider) ChatStream(modelName, prompt string, opts service.ChatParams, images []*model.Asset, onDelta func(reasonDelta, contentDelta string)) (string, error) {
+	return p.ChatStreamContext(context.Background(), modelName, prompt, opts, images, onDelta)
+}
+
+// ChatStreamContext 同 ChatStream，ctx 取消时断开与网关的连接（用户取消任务、本轮超时）。
+func (p *EasyAPIProvider) ChatStreamContext(ctx context.Context, modelName, prompt string, opts service.ChatParams, images []*model.Asset, onDelta func(reasonDelta, contentDelta string)) (string, error) {
 	body := chatRequestBody(modelName, prompt, opts)
 	if len(images) > 0 {
 		content := []map[string]any{{"type": "text", "text": prompt}}
@@ -519,7 +524,7 @@ func (p *EasyAPIProvider) ChatStream(modelName, prompt string, opts service.Chat
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequest(http.MethodPost, p.baseUrl+"/v1/chat/completions", bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseUrl+"/v1/chat/completions", bytes.NewReader(raw))
 	if err != nil {
 		return "", err
 	}

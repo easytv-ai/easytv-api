@@ -323,6 +323,9 @@ func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt stri
 		err  error
 	}
 	ch := make(chan outcome, 1)
+	// 超时、取消、正常返回都会走到这里的 cancel：流式请求带着它，上游不再白白生成
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -335,13 +338,19 @@ func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt stri
 		streamed := false
 		if delta != nil {
 			if streamer, ok := chatter.(interface {
+				ChatStreamContext(ctx context.Context, modelName, prompt string, opts ChatParams, images []*model.Asset, onDelta func(reasonDelta, contentDelta string)) (string, error)
+			}); ok {
+				text, err = streamer.ChatStreamContext(callCtx, modelName, prompt, opts, images, delta)
+				streamed = err == nil || text != ""
+			} else if streamer, ok := chatter.(interface {
 				ChatStream(modelName, prompt string, opts ChatParams, images []*model.Asset, onDelta func(reasonDelta, contentDelta string)) (string, error)
 			}); ok {
 				text, err = streamer.ChatStream(modelName, prompt, opts, images, delta)
 				streamed = err == nil || text != ""
 			}
 		}
-		if !streamed {
+		// 已经超时或取消就不再退回一次性调用：结果没人要了，白花一次上游费用
+		if !streamed && callCtx.Err() == nil {
 			if vision, ok := chatter.(interface {
 				ChatWithImages(modelName, prompt string, images []*model.Asset) (string, error)
 			}); ok && len(images) > 0 {
@@ -991,7 +1000,7 @@ func RunAgentLoop(task *model.GenerationTask, chatter AgentChatter) {
 	sink := &dbAgentStepSink{taskId: task.Id, canvasId: task.CanvasId, userId: task.UserId, maxRounds: maxRounds}
 	live := newAgentLive(task.Id)
 	in.ThoughtDelta = live.deltas
-	in.ThoughtFlush = live.sync
+	in.ThoughtFlush = live.endRound
 	in.ToolNote = live.tool
 	result := RunAgentRounds(context.Background(), chatter, in, sink)
 	live.stop()
