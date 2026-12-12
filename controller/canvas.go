@@ -231,6 +231,8 @@ func SaveCanvas(c *gin.Context) {
 	service.CanvasLive().Saved(id, userId, newVersion)
 	if graph, ok := fields["graph"].(string); ok {
 		service.ReleaseDroppedMedia(cv.UserId, cv.Graph, graph)
+		// 撤销删除、旧标签页保存会让节点回到图上：对应的加工文件若已进回收站，恢复回来
+		service.ReviveGraphMedia(cv.UserId, graph)
 	}
 	common.ApiSuccess(c, gin.H{
 		"id":         id,
@@ -371,6 +373,8 @@ func RestoreMyCanvasVersion(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
+	// 旧版本里的节点回来了，它们用的加工文件可能已被清进回收站
+	service.ReviveGraphMedia(cv.UserId, cv.Graph)
 	view := cv.View(true)
 	view["version"] = newVersion
 	view["updated_at"] = updatedAt

@@ -172,6 +172,8 @@ func enumStrings(prop gatewayParamProperty) []string {
 }
 
 func init() {
+	// 估价要知道没给 size 时实际发出的尺寸
+	service.ImageSizeResolver = imageSizeFor
 	// 多镜衔接要知道模型收不收首帧。写在这里是因为 service 不能 import providers。
 	service.SetVideoRoleReader(func(modelName string) (firstFrame, referenceVideo, known bool) {
 		modelName = strings.TrimSpace(modelName)

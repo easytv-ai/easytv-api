@@ -206,13 +206,23 @@ func TestEstimateTaskPointsUpscale(t *testing.T) {
 		return sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status"}).
 			AddRow(1, "image-edit", "image", "高清", "image", 8, 6, 1)
 	}
-	expect := func(params string, member bool, want int) {
+	// stored：素材库里记的原图宽高（0 表示没记，此时才用客户端申报的）
+	expectWith := func(params, inputs string, stored [2]int, member bool, want int) {
 		t.Helper()
 		mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(row())
-		points, _, err := service.EstimateTaskPoints("image", "image-edit", params, member)
-		if err != nil || points != want {
-			t.Fatalf("params=%s member=%v points=%d want=%d err=%v", params, member, points, want, err)
+		if inputs != "" {
+			mock.ExpectQuery("SELECT .* FROM `asset` WHERE id = \\?").WillReturnRows(
+				sqlmock.NewRows([]string{"id", "width", "height"}).AddRow(1, stored[0], stored[1]))
 		}
+		points, _, err := service.EstimateTaskPointsWithInputs("image", "image-edit", params, inputs, member)
+		if err != nil || points != want {
+			t.Fatalf("params=%s inputs=%s member=%v points=%d want=%d err=%v", params, inputs, member, points, want, err)
+		}
+	}
+	src := `[{"asset_id":1,"role":"image"}]`
+	expect := func(params string, member bool, want int) {
+		t.Helper()
+		expectWith(params, src, [2]int{}, member, want)
 	}
 	expect(`{"edit":"upscale","scale":2,"width":1024,"height":1024}`, false, 9)
 	expect(`{"edit":"upscale","scale":4,"width":1024,"height":1024}`, false, 34)
@@ -225,7 +235,11 @@ func TestEstimateTaskPointsUpscale(t *testing.T) {
 	expect(`{"edit":"upscale","scale":2,"width":100,"height":100}`, false, 8)
 	expect(`{"edit":"upscale","scale":4,"width":100,"height":100}`, false, 32)
 	expect(`{"edit":"upscale","scale":6,"width":100,"height":100}`, false, 72)
-	expect(`{"scale":4,"width":1024,"height":1024}`, false, 8)
+	expectWith(`{"scale":4,"width":1024,"height":1024}`, "", [2]int{}, false, 8)
+	// 素材库记了原图尺寸：以它为准，客户端申报 1x1 不能把 2048 的原图按保底价算
+	expectWith(`{"edit":"upscale","scale":2,"width":1,"height":1}`, src, [2]int{2048, 2048}, false, 34)
+	// 没带原图的「高清」不是高清，按普通生图算
+	expectWith(`{"edit":"upscale","scale":6}`, "", [2]int{}, false, 8)
 }
 
 // TestEstimateTaskPointsImageTiers 图片表达式分档：2K 输出 ×2 + 输入图 ×0.08（加法）。
@@ -310,5 +324,55 @@ func TestBillingRoutesRequireAuth(t *testing.T) {
 	data := resp["data"].(map[string]any)
 	if len(data["plans"].([]any)) != 1 || len(data["packs"].([]any)) != 1 || data["promo"] == nil {
 		t.Fatalf("plans payload: %v", data)
+	}
+}
+
+// TestEstimateSmartDurationBillsLongest duration=-1（模型自定时长）按模型最长一档预扣；没声明档位按 15 秒。
+func TestEstimateSmartDurationBillsLongest(t *testing.T) {
+	mock := initMockDB(t)
+	cols := []string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status", "durations"}
+	mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(sqlmock.NewRows(cols).AddRow(1, "v", "video", "视频", "second", 10, 0, 1, "5,10,12"))
+	if points, _, err := service.EstimateTaskPoints("video", "v", `{"duration":-1}`, false); err != nil || points != 120 {
+		t.Fatalf("declared durations: points=%d err=%v, want 120", points, err)
+	}
+	mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(sqlmock.NewRows(cols).AddRow(1, "v", "video", "视频", "second", 10, 0, 1, ""))
+	if points, _, err := service.EstimateTaskPoints("video", "v", `{"duration":-1}`, false); err != nil || points != 150 {
+		t.Fatalf("no durations: points=%d err=%v, want 150", points, err)
+	}
+}
+
+// TestEstimateImageClarityAndStyleRefs 清晰度 2K 不带 size 也按 2K 档；风格库追加的参考图计入输入图数量。
+func TestEstimateImageClarityAndStyleRefs(t *testing.T) {
+	mock := initMockDB(t)
+	price := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status", "price_factors"}).
+			AddRow(1, "seedream-4", "image", "图片", "image", 100, 0, 1, `{"image_output_tier":{"1K":1,"2K":2},"image_input_ratio":0.1}`)
+	}
+	mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(price())
+	if points, _, err := service.EstimateTaskPoints("image", "seedream-4", `{"clarity":"2K","ratio":"16:9"}`, false); err != nil || points != 200 {
+		t.Fatalf("clarity 2K: points=%d err=%v, want 200", points, err)
+	}
+	mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(price())
+	if points, _, err := service.EstimateTaskPoints("image", "seedream-4", `{"size":"2560x1440"}`, false); err != nil || points != 200 {
+		t.Fatalf("2560x1440: points=%d err=%v, want 200", points, err)
+	}
+	mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(price())
+	mock.ExpectQuery("SELECT .* FROM `style` WHERE id = \\?").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "ref_urls"}).AddRow(7, `["/upload/a.png","/upload/b.png","/upload/c.png"]`))
+	if points, _, err := service.EstimateTaskPoints("image", "seedream-4", `{"style_preset":7}`, false); err != nil || points != 130 {
+		t.Fatalf("style refs: points=%d err=%v, want 130", points, err)
+	}
+}
+
+// TestEstimateReferenceVideoNeedsDuration 按参考视频秒数计费的模型：量不到参考视频时长就不给价，不能当 0 秒放过去。
+func TestEstimateReferenceVideoNeedsDuration(t *testing.T) {
+	mock := initMockDB(t)
+	mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status", "price_factors"}).
+			AddRow(1, "wan3.0-video", "video", "万相", "second", 16, 16, 1, `{"video_input_bill_seconds":true}`))
+	mock.ExpectQuery("SELECT .* FROM `asset` WHERE id IN").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "duration", "url", "storage_key"}).AddRow(661, 0.0, "", ""))
+	if points, _, err := service.EstimateTaskPointsWithInputs("video", "wan3.0-video", `{"duration":3}`, `[{"asset_id":661,"role":"reference_video"}]`, false); err == nil {
+		t.Fatalf("unknown reference duration should be rejected, got points=%d", points)
 	}
 }

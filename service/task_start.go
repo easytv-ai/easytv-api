@@ -41,6 +41,8 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 			return nil, err
 		}
 	}
+	// 重拍 / 重试沿用旧输入：上一条成功后被清进回收站的加工文件（首帧适配图、蒙版）先恢复，否则网关读不到素材
+	ReviveTaskInputMedia(task.UserId, task.CanvasId, task.Inputs)
 	// 重试沿用旧任务参数，老数据里可能带 count>1：只会产出一份，就只按一份计费
 	if TaskResultCount(task.Params) > 1 {
 		task.Params = WithSingleCount(task.Params)

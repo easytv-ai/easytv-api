@@ -87,12 +87,41 @@ func ReleaseCanvasGraphs(rows []model.CanvasGraph) {
 // RestoreCanvasGraphs 项目或画布从回收站回来：把当时清掉、还在回收站里的加工文件一并恢复。
 func RestoreCanvasGraphs(rows []model.CanvasGraph) {
 	ids := map[int]struct{}{}
+	owners := make([]int, 0, len(rows))
 	for _, row := range rows {
+		owners = append(owners, row.UserId)
 		for id := range GraphAssetIds(row.Graph) {
 			ids[id] = struct{}{}
 		}
 	}
-	if len(ids) == 0 {
+	reviveMedia(owners, ids)
+}
+
+// ReviveGraphMedia 画布保存或从版本历史恢复之后：图上又出现、但已经在回收站里的加工文件恢复回来。
+// 删节点后撤销、另一个标签页用旧图保存、恢复旧版本，都会让节点回来而文件还躺在回收站
+// （加工文件在回收站列表里不显示，30 天后就被清掉，用户发现不了）。
+func ReviveGraphMedia(ownerUserId int, graph string) {
+	reviveMedia([]int{ownerUserId}, GraphAssetIds(graph))
+}
+
+// ReviveTaskInputMedia 任务要用的输入里有已进回收站的加工文件（上一条成功任务用完被清掉的首帧适配图、蒙版）：
+// 重拍沿用旧输入，先恢复回来再提交。
+func ReviveTaskInputMedia(taskUserId, canvasId int, inputsJSON string) {
+	ids := map[int]struct{}{}
+	for _, id := range taskInputAssetIds(inputsJSON) {
+		ids[id] = struct{}{}
+	}
+	owners := []int{taskUserId}
+	if owner := canvasOwnerId(canvasId, taskUserId); owner != taskUserId {
+		owners = append(owners, owner)
+	}
+	reviveMedia(owners, ids)
+}
+
+// reviveMedia 把 ids 里已进回收站的加工文件恢复。ids 来自画布 JSON 或任务输入，不可信：
+// 只恢复属于 owners（画布作者 / 任务提交人）或其团队空间的。
+func reviveMedia(owners []int, ids map[int]struct{}) {
+	if len(ids) == 0 || model.DB == nil {
 		return
 	}
 	list := make([]int, 0, len(ids))
@@ -103,14 +132,13 @@ func RestoreCanvasGraphs(rows []model.CanvasGraph) {
 		list = list[:mediaGCBatchMax]
 	}
 	var assets []*model.Asset
-	if err := model.DB.Unscoped().Where("id IN ? AND source = ? AND deleted_at IS NOT NULL", list, model.AssetSourceMedia).Find(&assets).Error; err != nil {
+	if err := model.DB.Unscoped().Where("id IN ? AND source = ? AND deleted_at IS NOT NULL", list, model.AssetSourceMedia).Find(&assets).Error; err != nil || len(assets) == 0 {
 		return
 	}
-	// 图是用户写的，里面的资产 id 不可信：只恢复属于这些画布作者（或其团队）的加工文件
 	scopes := map[int]mediaScope{}
-	for _, row := range rows {
-		if _, ok := scopes[row.UserId]; !ok && row.UserId > 0 {
-			scopes[row.UserId] = mediaScopeOf(row.UserId)
+	for _, owner := range owners {
+		if _, ok := scopes[owner]; !ok && owner > 0 {
+			scopes[owner] = mediaScopeOf(owner)
 		}
 	}
 	for _, a := range assets {
