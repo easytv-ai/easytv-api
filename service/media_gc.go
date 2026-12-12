@@ -99,13 +99,51 @@ func RestoreCanvasGraphs(rows []model.CanvasGraph) {
 	for id := range ids {
 		list = append(list, id)
 	}
+	if len(list) > mediaGCBatchMax {
+		list = list[:mediaGCBatchMax]
+	}
 	var assets []*model.Asset
 	if err := model.DB.Unscoped().Where("id IN ? AND source = ? AND deleted_at IS NOT NULL", list, model.AssetSourceMedia).Find(&assets).Error; err != nil {
 		return
 	}
-	for _, a := range assets {
-		_ = model.RestoreAsset(a.UserId, a.Id)
+	// 图是用户写的，里面的资产 id 不可信：只恢复属于这些画布作者（或其团队）的加工文件
+	scopes := map[int]mediaScope{}
+	for _, row := range rows {
+		if _, ok := scopes[row.UserId]; !ok && row.UserId > 0 {
+			scopes[row.UserId] = mediaScopeOf(row.UserId)
+		}
 	}
+	for _, a := range assets {
+		for _, scope := range scopes {
+			if scope.owns(a) {
+				_ = model.RestoreAsset(a.UserId, a.Id)
+				break
+			}
+		}
+	}
+}
+
+// mediaGCBatchMax 一次清理 / 恢复最多看多少个资产 id。正常画布到不了这个数，超出的留给下次保存。
+const mediaGCBatchMax = 500
+
+// mediaScope 一张画布有权处置哪些加工文件：画布作者自己的，以及作者所在团队空间里的（协作者在这张图上传的蒙版、裁切）。
+type mediaScope struct {
+	userId int
+	teamId int
+}
+
+func mediaScopeOf(ownerUserId int) mediaScope {
+	return mediaScope{userId: ownerUserId, teamId: TeamIdOf(ownerUserId)}
+}
+
+func (s mediaScope) owns(a *model.Asset) bool {
+	if a == nil || s.userId <= 0 {
+		return false
+	}
+	if a.UserId == s.userId {
+		return true
+	}
+	return s.teamId > 0 && a.TeamId == s.teamId
 }
 
 // ReleaseTaskInputMedia 生成成功后：这次用掉的蒙版、临时片段，没有摆在画布上就进回收站。
@@ -142,16 +180,27 @@ func taskInputAssetIds(inputsJSON string) []int {
 	return out
 }
 
-// ReleaseMediaAssets 只处理 source=media。还在画布 / 主体 / 作品上，或还有未成功的任务要用，就留下。
+// ReleaseMediaAssets 只处理 source=media，且只处理 ownerUserId（画布作者）自己或其团队空间里的。还在画布 / 主体 / 作品上，或还有未成功的任务要用，就留下。
 func ReleaseMediaAssets(ownerUserId int, ids []int) {
 	if len(ids) == 0 {
 		return
+	}
+	if ownerUserId <= 0 {
+		return
+	}
+	if len(ids) > mediaGCBatchMax {
+		ids = ids[:mediaGCBatchMax]
 	}
 	var list []*model.Asset
 	if err := model.DB.Where("id IN ? AND source = ?", ids, model.AssetSourceMedia).Find(&list).Error; err != nil {
 		return
 	}
+	// ids 来自画布 JSON 或任务输入，都是用户可写的：别人的加工文件写进来也不动
+	scope := mediaScopeOf(ownerUserId)
 	for _, a := range list {
+		if !scope.owns(a) {
+			continue
+		}
 		if mediaStillUsed(ownerUserId, a) {
 			continue
 		}

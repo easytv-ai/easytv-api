@@ -76,6 +76,24 @@ func rawString(raw json.RawMessage) string {
 	return strings.Trim(strings.TrimSpace(string(raw)), `"`)
 }
 
+// DeclaredParamKeys 网关参数表里声明的全部字段名（各分类合并，小写）。没有结构化参数时 known=false。
+func DeclaredParamKeys(params json.RawMessage) (keys map[string]bool, known bool) {
+	if len(params) == 0 || !json.Valid(params) {
+		return nil, false
+	}
+	var cats map[string]gatewayParamCategory
+	if json.Unmarshal(params, &cats) != nil {
+		return nil, false
+	}
+	keys = map[string]bool{}
+	for _, cat := range cats {
+		for key := range cat.Properties {
+			keys[strings.ToLower(strings.TrimSpace(key))] = true
+		}
+	}
+	return keys, len(keys) > 0
+}
+
 // ParseGatewayParams 把网关 params 翻译成 model_price 字段。params 为空或没有结构化参数时返回 ok=false。
 func ParseGatewayParams(params json.RawMessage) (fields GatewaySyncFields, ok bool) {
 	if len(params) == 0 || !json.Valid(params) {

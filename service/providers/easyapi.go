@@ -722,11 +722,50 @@ var schemaSkip = map[string]bool{
 	"reverse": true, "frames": true, "optimize": true, "videoEditOperation": true,
 }
 
-// schemaScalars 把参数表里的字符串、布尔、数字交给网关。对象和数组不传。
-func schemaScalars(params taskParams) map[string]any {
+// schemaFallbackKeys 读不到网关参数表时仍放行的标量：都是画布自己会发、且不影响上游结算的开关。
+var schemaFallbackKeys = map[string]bool{
+	"negative_prompt": true, "seed": true, "watermark": true, "prompt_extend": true, "camera_fixed": true,
+	"output_format": true, "background": true, "output_compression": true, "moderation": true,
+}
+
+// schemaDenied 即使参数表声明了也不透传的键。
+// 一类会改变上游结算而平台估价不看（seconds 是 duration 的别名；组图一次出多张，平台只收一张的钱也只存一张）；
+// 一类是地址（素材必须走 inputs，过归属校验与参考素材加价；回调地址不该由用户指定）。
+func schemaDenied(key string) bool {
+	k := strings.ToLower(key)
+	switch k {
+	case "seconds", "sequential_image_generation", "sequential_image_generation_options",
+		"input_reference", "input_references", "url", "callback", "webhook":
+		return true
+	}
+	return strings.HasSuffix(k, "_url") || strings.HasSuffix(k, "_urls") ||
+		strings.Contains(k, "callback") || strings.Contains(k, "webhook") || strings.Contains(k, "notify")
+}
+
+// gatewayDeclaredKeys 该模型在网关参数表里声明的字段名（小写）。known=false 表示读不到参数表。测试里可替换。
+var gatewayDeclaredKeys = func(modelName string) (keys map[string]bool, known bool) {
+	modelName = strings.TrimSpace(modelName)
+	if modelName == "" || model.DB == nil || !setting.IsGatewayEnabled() {
+		return nil, false
+	}
+	detail, err := FetchGatewayModelDetail(modelName, "")
+	if err != nil || detail == nil {
+		return nil, false
+	}
+	return DeclaredParamKeys(detail.Params)
+}
+
+// schemaScalars 只把「该模型参数表里声明过」的字符串、布尔、数字交给网关。对象和数组不传。
+// 读不到参数表时退到 schemaFallbackKeys。params 是用户请求原样落库的，不能见键就发。
+func schemaScalars(modelName string, params taskParams) map[string]any {
+	declared, known := gatewayDeclaredKeys(modelName)
 	extra := map[string]any{}
 	for key, value := range params {
-		if schemaSkip[key] || value == nil {
+		if schemaSkip[key] || value == nil || schemaDenied(key) {
+			continue
+		}
+		lower := strings.ToLower(key)
+		if known && !declared[lower] || !known && !schemaFallbackKeys[lower] {
 			continue
 		}
 		switch v := value.(type) {
@@ -989,6 +1028,29 @@ func appendStyleRefURLs(urls []string, extra []string) []string {
 	return urls
 }
 
+// styleRefHTTP 拉用户填的风格参考图地址用：建连时拒绝非公网地址，跳转也一样拦。
+var styleRefHTTP = common.NewPublicHTTPClient(30 * time.Second)
+
+// openPublicImage 从公网地址读一张图：只收 2xx 且 Content-Type 是 image/* 的响应。
+func openPublicImage(raw string) (io.ReadCloser, error) {
+	if err := common.CheckPublicHTTPURL(raw); err != nil {
+		return nil, err
+	}
+	res, err := styleRefHTTP.Get(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		res.Body.Close()
+		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
+	}
+	if ct := strings.ToLower(res.Header.Get("Content-Type")); !strings.HasPrefix(ct, "image/") {
+		res.Body.Close()
+		return nil, fmt.Errorf("不是图片（%s）", ct)
+	}
+	return res.Body, nil
+}
+
 // readRemoteImageURL 读一张风格参考图。本地 /upload/ 走磁盘，公网地址下载。
 func readRemoteImageURL(raw string) (ImageFile, error) {
 	name := path.Base(strings.TrimSpace(raw))
@@ -1009,9 +1071,11 @@ func readRemoteImageURL(raw string) (ImageFile, error) {
 		}
 		r = f
 	} else {
-		body, err := openResult(raw)
+		// 地址是用户建风格时填的：只连公网，且不把底层网络错误回给用户（那等于替人探测内网端口）
+		body, err := openPublicImage(raw)
 		if err != nil {
-			return ImageFile{}, fmt.Errorf("读取风格参考图失败：%v", err)
+			common.SysLog("style ref fetch failed: " + raw + ": " + err.Error())
+			return ImageFile{}, errors.New("读取风格参考图失败，请检查参考图地址能否公开访问")
 		}
 		r = body
 	}
@@ -1108,7 +1172,7 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 	case len(refs) == 0 && len(styleURLs) == 0 || mode == model.ImageInputNone:
 		// 不支持参考图的模型：用户直接提交的参考图在创建接口已拒绝，走到这里的只有主体库并入的参考图，保留提示词里的主体描述。
 		// 风格库的参考图同样不送，提示词里已经拼了风格片段。
-		url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, nil, schemaScalars(params))
+		url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, nil, schemaScalars(task.Model, params))
 	case mode == model.ImageInputEdits:
 		files := make([]ImageFile, 0, len(refs)+len(styleURLs))
 		for _, a := range refs {
@@ -1136,7 +1200,7 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 			}
 		}
 		if err == nil {
-			url, b64, err = p.EditImage(task.Model, task.Prompt, size, quality, files, maskFile, schemaScalars(params))
+			url, b64, err = p.EditImage(task.Model, task.Prompt, size, quality, files, maskFile, schemaScalars(task.Model, params))
 		}
 	default:
 		urls := make([]string, 0, len(refs)+len(styleURLs))
@@ -1155,7 +1219,7 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 			err = fmt.Errorf("模型 %s 不支持蒙版局部修改，请换 gpt-image 系模型", task.Model)
 		}
 		if err == nil {
-			url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, urls, schemaScalars(params))
+			url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, urls, schemaScalars(task.Model, params))
 		}
 	}
 	if err != nil {
@@ -1461,7 +1525,7 @@ func (p *EasyAPIProvider) CreateVideosAPITask(modelName, prompt string, inputRef
 	if len(meta) > 0 {
 		body["metadata"] = meta
 	}
-	for key, value := range schemaScalars(params) {
+	for key, value := range schemaScalars(modelName, params) {
 		if _, exists := body[key]; exists {
 			continue
 		}

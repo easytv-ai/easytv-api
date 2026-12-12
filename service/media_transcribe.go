@@ -147,13 +147,13 @@ func createTranscribeJob(job *model.MediaJob, action *MediaAction, src *model.As
 	}
 
 	// 预扣按源时长（封顶 20 分钟，转写也只送前 20 分钟）。
-	// 浏览器抽好的音轨带上时长，避免没装 ffmpeg 时再去探文件。
+	// 浏览器抽好的音轨同样由服务端量时长，客户端申报的 duration 只在量不到时参与兜底。
 	if prepared {
-		if d := mediaParamFloat(req.Params, "duration", 0); d > 0 {
-			spec.Duration = math.Min(d, transcribeMaxSeconds)
-		} else {
-			spec.Duration = transcribeDefaultSeconds
+		d, err := preparedBillableSeconds(src, mediaParamFloat(req.Params, "duration", 0))
+		if err != nil {
+			return nil, err
 		}
+		spec.Duration = d
 	} else {
 		spec.Duration = transcribeBillableSeconds(src)
 	}
@@ -217,6 +217,52 @@ func transcribeBillableSeconds(src *model.Asset) float64 {
 		dur = transcribeDefaultSeconds
 	}
 	return math.Min(dur, transcribeMaxSeconds)
+}
+
+// preparedSpeechBytesPerSecond 浏览器抽的音轨是 48 kbps 单声道，约 6000 字节 / 秒。量不到时长时按体积折算。
+const preparedSpeechBytesPerSecond = 6000
+
+// preparedBillableSeconds 浏览器已抽好的音轨按什么时长预扣。
+// 顺序：资产已记的时长 → ffprobe → 纯 Go 读 MP4 头（浏览器产物是 m4a，没装 ffmpeg 也读得到）。
+// 都量不到才退到「申报值与按体积折算值取大」。超过 20 分钟直接拒绝：这条路径不经服务器截断，放进来就是整段送网关。
+func preparedBillableSeconds(src *model.Asset, declared float64) (float64, error) {
+	measured := measuredMediaSeconds(src)
+	if measured <= 0 {
+		measured = math.Max(declared, float64(src.Size)/preparedSpeechBytesPerSecond)
+	}
+	if measured <= 0 {
+		measured = transcribeDefaultSeconds
+	}
+	if measured > transcribeMaxSeconds+5 {
+		return 0, fmt.Errorf("音轨超过 %d 分钟，请裁短后再转写", transcribeMaxSeconds/60)
+	}
+	return math.Min(measured, transcribeMaxSeconds), nil
+}
+
+// measuredMediaSeconds 服务端自己量素材时长，量不到返回 0。
+func measuredMediaSeconds(src *model.Asset) float64 {
+	if src.Duration > 0 {
+		return src.Duration
+	}
+	probe := mediaProbeSource(src)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	dur, _, _, _ := ProbeMediaInfo(ctx, probe)
+	cancel()
+	if dur <= 0 {
+		dur = mediaDurationFallback(probe)
+	}
+	return dur
+}
+
+// transcriptSeconds 网关实际识别到的时长：返回的 duration 与最后一句结束时间取大。
+func transcriptSeconds(result TranscribeResult) float64 {
+	d := result.Duration
+	for _, sg := range result.Segments {
+		if sg.End > d {
+			d = sg.End
+		}
+	}
+	return d
 }
 
 // claimTranscribeJob worker 领取转写作业：计费任务还在进行中才领；被取消 / 超时判失败的作业直接标失败（积分已由任务侧退回）。
@@ -314,6 +360,15 @@ func runTranscribeJob(j *model.MediaJob) {
 		return
 	}
 	setMediaProgress(j, 80)
+
+	// 浏览器抽的音轨：识别出的时长明显长于预扣时按的时长，说明预扣时没量准（或被有意少报）。
+	// 这里没有补扣通道，整单判失败全额退回，不交付结果。
+	if spec.Prepared {
+		if actual := transcriptSeconds(result); actual > spec.Duration*1.1+3 {
+			failTranscribe(j, "音轨实际时长与提交时不符，请重新抽取音轨后再转写")
+			return
+		}
+	}
 
 	segments := result.Segments
 	noTimestamps := len(segments) == 0

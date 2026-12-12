@@ -45,6 +45,10 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 	if TaskResultCount(task.Params) > 1 {
 		task.Params = WithSingleCount(task.Params)
 	}
+	// 音频计费秒数由服务端按要合成的文本算，所有入口（创建、批量、重试）都过这里
+	if task.Type == model.TaskTypeAudio {
+		task.Params = WithAudioDuration(task.Params, task.Prompt)
+	}
 	isMember := IsMemberForPricing(task.UserId, task.TeamId)
 	points, price, err := EstimateTaskPointsWithInputs(task.Type, task.Model, task.Params, task.Inputs, isMember)
 	if err != nil {

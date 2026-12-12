@@ -403,6 +403,9 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 		if seconds < 1 {
 			seconds = audioOrVideoSeconds(taskType, params)
 		}
+		if seconds > maxBillSeconds {
+			return 0, nil, fmt.Errorf("时长超出上限（最多 %d 秒）", maxBillSeconds)
+		}
 		units = seconds * count
 	}
 	hasVideo := inputsHaveReferenceVideo(inputsJSON)
@@ -412,28 +415,105 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 	if hasVideo && price.NeedsReferenceSeconds() {
 		inputSeconds = referenceVideoSeconds(inputsJSON)
 	}
-	factor := price.ChargeFactorForTask(paramString(params, "resolution"), seconds, hasVideo, inputSeconds, hasImage, hasAudioOut)
-	return model.ScalePoints(unitPrice*units, factor), price, nil
+	// 视频只给了 size（sora 系的写法）没给 resolution 时，按短边折成分辨率档，别让它落回基准价
+	resolution := paramString(params, "resolution")
+	if resolution == "" && taskType == model.TaskTypeVideo {
+		resolution = resolutionFromSize(paramString(params, "size"))
+	}
+	factor := price.ChargeFactorForTask(resolution, seconds, hasVideo, inputSeconds, hasImage, hasAudioOut)
+	points = model.ScalePoints(unitPrice*units, factor)
+	if unitPrice > 0 && points <= 0 {
+		return 0, nil, errors.New("计费参数无效")
+	}
+	return points, price, nil
 }
 
-// WithAudioDuration 音频任务缺 duration 时按文本/分段估算秒数写回 params，
-// 让按秒计费的预扣与前端估算同源（单段 TTS 的文本在 task.Prompt，不在 params）。
+// resolutionFromSize "1920x1080" → "1080P"；解析不了返回空串。
+func resolutionFromSize(size string) string {
+	parts := strings.FieldsFunc(strings.ToLower(strings.TrimSpace(size)), func(r rune) bool { return r == 'x' || r == '*' || r == '×' })
+	if len(parts) != 2 {
+		return ""
+	}
+	w, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	h, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil || w <= 0 || h <= 0 {
+		return ""
+	}
+	if h < w {
+		w = h
+	}
+	return strconv.Itoa(w) + "P"
+}
+
+// maxBillSeconds 按秒计费时单个任务的秒数上限。远高于任何模型的实际时长，只用来挡住溢出和乱填。
+const maxBillSeconds = 3600
+
+// WithAudioDuration 音频任务的计费秒数一律由服务端按「实际要合成的文本」估算后写回 params。
+// 客户端传来的 duration 不采信：合成并不使用它，照单收就等于让调用方自己定价。
+// 文本来源与网关执行一致：多段、或单段带音色时读 segments；否则读 task.Prompt。
 func WithAudioDuration(paramsJSON, prompt string) string {
 	var m map[string]any
 	if json.Unmarshal([]byte(paramsJSON), &m) != nil || m == nil {
 		m = map[string]any{}
 	}
-	if _, ok := m["duration"]; ok {
-		return paramsJSON
-	}
-	withText := map[string]any{}
-	for k, v := range m {
-		withText[k] = v
-	}
-	withText["text"] = prompt
-	m["duration"] = audioOrVideoSeconds(model.TaskTypeAudio, withText)
+	m["duration"] = audioBillSeconds(m, prompt)
 	b, _ := json.Marshal(m)
 	return string(b)
+}
+
+// audioBillSeconds 按合成文本估秒（约 4 字 / 秒，段间停顿计入），至少 1 秒。
+func audioBillSeconds(params map[string]any, prompt string) int {
+	segs := voiceSegmentsForBilling(params)
+	if len(segs) > 1 || (len(segs) == 1 && segs[0].voice != "") {
+		total := 0.0
+		for i, sg := range segs {
+			total += float64(len([]rune(sg.text))) / 4.0
+			if i < len(segs)-1 {
+				total += sg.pause
+			}
+		}
+		if n := int(math.Ceil(total)); n >= 1 {
+			return n
+		}
+		return 1
+	}
+	if n := int(math.Ceil(float64(len([]rune(strings.TrimSpace(prompt)))) / 4.0)); n >= 1 {
+		return n
+	}
+	return 1
+}
+
+type billSegment struct {
+	text  string
+	voice string
+	pause float64
+}
+
+// voiceSegmentsForBilling 与 providers.parseVoiceSegments 同口径：空文本跳过，停顿只认 0~3 秒，缺省 0.35。
+func voiceSegmentsForBilling(params map[string]any) []billSegment {
+	raw, ok := params["segments"].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]billSegment, 0, len(raw))
+	for _, item := range raw {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		text, _ := m["text"].(string)
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
+		}
+		voice, _ := m["voice"].(string)
+		pause := 0.35
+		if v, ok := m["pause"].(float64); ok && v > 0 && v <= 3 {
+			pause = v
+		}
+		out = append(out, billSegment{text: text, voice: strings.TrimSpace(voice), pause: pause})
+	}
+	return out
 }
 
 // audioOrVideoSeconds 缺 duration 时的秒数兜底：音频按文本/分段估算，视频默认 5。

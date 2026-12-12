@@ -118,6 +118,14 @@
 
 **生成只走 EasyAPI 网关**（`service/providers/easyapi.go`），不直连任何模型厂商：文本 `POST /v1/chat/completions`、图片 `POST /v1/images/generations`、语音 `POST /v1/audio/speech`、视频 `POST /v1/videos` + `GET /v1/videos/{job_id}` 轮询（素材用 `input_references[{type,url,role}]` 数组，支持 `first_frame`/`last_frame`/`reference_image` 图、`reference_video`、`reference_audio`（画布 inputs 的 `reference` / `character` / `scene` / `style` / `subject` 出网关时写成 `reference_image`，与模型广场 playground 一致），任务完成后从响应 `download_url` 下载成片；网关任务 ID 记入 `generation_task.provider_task_id`，进程重启后自动恢复轮询）。可用模型清单 = **`model_price` 表（status=1）单一数据源**，通过 `GET /generation/models` 下发给前端；管理端 `GET /admin/gateway/fetch-models` 从网关拉取模型与定价（含建议积分：2026-12-02 起按 `ceil(人民币成本 / 0.04)`，无毛利系数、无附加积分；网关 `billing_expr` 为 v1 美元时先 ×汇率折人民币、v2 已是人民币；有表达式的模型用真实表达式求值折成参数分档，图片按输入图/输出尺寸档、视频按分辨率/参考视频/参考图/音频、音频统一积分/秒、文本折固定积分/次；无法求值的表达式返回 `warning` 且 `suggest_points=0` 需手填），`POST /admin/gateway/models/import` 导入 `model_price` 并定价（请求可带 `reprice=true` 显式按新规则重算已有模型单价/单位/分档，默认不覆盖手填价）。`POST /user/task` 的 `model` 不在清单里时返回 `模型暂未接入`，不落库。`params` 透传约定：`ratio` / `aspect_ratio`（比例，视频走顶层字段，`ratio` 为旧参数名兼容）、`resolution`（出网关时按该模型参数表枚举的原样写法，例如 `720P` 或 `720p`；参数表没声明时才用小写）、`duration`（秒）、`size`（直接指定尺寸）、`generate_audio`（是否生成音频）、`seed`（随机种子）、`voice`（语音音色）、`negative_prompt`（进 metadata）。`inputs` 素材角色：`first_frame`（首帧图）、`last_frame`（尾帧图）、`reference`（外观参考图，不作首帧）、`reference_video`（参考视频）、`reference_audio`（参考音频）。**文本任务（type=text）也可带图片**：`inputs` 里 `image` / `reference` 等图片角色的素材（最多 4 张）按 OpenAI 视觉格式随消息发给模型（`content` = `text` + `image_url` 数组；公网地址直接给 URL，本地存储转 data URL），用于画布「反推提示词」与智能编辑「智能识别」，需选能看图的文本模型（如 gpt-4o-mini）；不带图片时与原来一样只发文字。网关地址/令牌经 setting（`EasyAPIGatewayBaseUrl`/`EasyAPIGatewayKey`/`EasyAPIGatewayEnabled`）在 `/admin/gateway/config` 热更新；定价接口不在同域名时另填 `EasyAPIGatewayPricingBaseUrl`（`pricing_base_url`），`fetch-models` 会从网关分辨率倍率表推出视频模型的 `resolutions` 一并导入（已有值不覆盖）。
 
+**计费与透传的服务端口径（2026-12-12）**：
+- 音频按秒计费的秒数由服务端按「实际要合成的文本」估算（约 4 字 / 秒，分段停顿计入），客户端传的 `params.duration` 不采信；单个任务秒数上限 3600。
+- `params` 里除上面列出的约定字段外，只有**该模型网关参数表（`/pricing/detail` 的 `params.<分类>.properties`）声明过**的标量字段才发给网关；读不到参数表时只放行 `negative_prompt` / `seed` / `watermark` / `prompt_extend` / `camera_fixed` / `output_format` / `background` / `output_compression` / `moderation`。`seconds`、`sequential_image_generation`（组图）、任何 `*_url` / 回调类字段一律不发：素材必须走 `inputs`。
+- 视频只传 `size` 不传 `resolution` 时，按短边折成分辨率档（`1920x1080` → `1080P`）参与倍率计算。
+- 语音转字幕 `prepared:true`（浏览器已抽音轨）按服务端量到的音轨时长预扣，`params.duration` 只在量不到时参与兜底；音轨超过 20 分钟拒绝；识别出的时长明显长于预扣时长时任务判失败并全额退回。
+- 风格 `ref_urls` 只收本站 `/upload/` 或公网 http(s) 地址；服务端拉取时拒绝回环 / 内网 / 链路本地地址（含跳转）。
+- 启动时刷新倍率表：网关没给倍率的模型保留原值，每次变更写系统日志。
+
 ### 1.5 work 作品（发布后的成片）
 
 | 字段 | 类型 | 说明 |

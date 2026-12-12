@@ -268,6 +268,23 @@ func TestEstimateTaskPointsAudioSeconds(t *testing.T) {
 	expect(`{"duration":10}`, 10)
 	expect(`{"segments":[{"text":"abcdefgh"},{"text":"abcd"}]}`, 4)
 	expect(`{}`, 5)
+	// 秒数超出上限直接拒绝，不能靠溢出把积分算成 0 或负数
+	mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(row())
+	if points, _, err := service.EstimateTaskPoints("audio", "tts", `{"duration":4611686018427387904}`, false); err == nil {
+		t.Fatalf("huge duration should be rejected, got points=%d", points)
+	}
+}
+
+// TestEstimateVideoSizeCountsAsResolution 视频只传 size 不传 resolution 时按短边归档，不落回基准价。
+func TestEstimateVideoSizeCountsAsResolution(t *testing.T) {
+	mock := initMockDB(t)
+	mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "points_per_unit", "member_points_per_unit", "status", "price_factors"}).
+			AddRow(1, "v", "video", "视频", "second", 10, 0, 1, `{"resolution":{"720P":1,"1080P":1.5}}`))
+	points, _, err := service.EstimateTaskPoints("video", "v", `{"duration":4,"size":"1920x1080"}`, false)
+	if err != nil || points != 60 {
+		t.Fatalf("points=%d err=%v, want 60", points, err)
+	}
 }
 
 // TestBillingRoutesRequireAuth 付费域用户/管理路由未登录拒绝，公开路由可访问。

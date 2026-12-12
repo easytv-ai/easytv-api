@@ -285,6 +285,12 @@ func cleanStyleRefURLs(urls []string) ([]string, string) {
 		if !strings.HasPrefix(v, "https://") && !strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "/upload/") {
 			return nil, "参考图地址无效"
 		}
+		// 生成时服务端会去拉这张图，内网 / 本机地址不收
+		if !strings.HasPrefix(v, "/upload/") {
+			if err := common.CheckPublicHTTPURL(v); err != nil {
+				return nil, "参考图地址无效"
+			}
+		}
 		cleaned = append(cleaned, v)
 		if len(cleaned) > model.StyleRefMax {
 			return nil, "参考图最多 20 张"

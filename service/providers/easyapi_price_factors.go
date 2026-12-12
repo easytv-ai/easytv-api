@@ -276,6 +276,17 @@ func factorSpanContaining(expr string, pos int) [2]int {
 	return [2]int{start, end}
 }
 
+// refreshedPriceFactors 启动刷新时某个模型的倍率表该不该换。
+// 网关这次没给倍率（/pricing 失败退到 /v1/models、或该模型表达式没算出来）时保留原值：
+// 写成空串等于把高分辨率、参考视频、带音频全部降回基准价。
+func refreshedPriceFactors(stored, fromGateway string) (next string, changed bool) {
+	fromGateway = strings.TrimSpace(fromGateway)
+	if fromGateway == "" || fromGateway == stored {
+		return stored, false
+	}
+	return fromGateway, true
+}
+
 // RefreshStoredPriceFactors 用网关当前报价刷新已有模型的倍率表，不改运营填过的单价。
 // 启动时跑一次：否则老的定价行没有这张表，换分辨率仍然同价。
 func RefreshStoredPriceFactors() {
@@ -299,13 +310,19 @@ func RefreshStoredPriceFactors() {
 	updated := 0
 	for _, price := range prices {
 		item, ok := byName[price.Model]
-		if !ok || price.PriceFactors == item.PriceFactors {
+		if !ok {
 			continue
 		}
-		if err := model.UpdateModelPriceFields(price.Id, map[string]any{"price_factors": item.PriceFactors}); err != nil {
+		next, changed := refreshedPriceFactors(price.PriceFactors, item.PriceFactors)
+		if !changed {
+			continue
+		}
+		if err := model.UpdateModelPriceFields(price.Id, map[string]any{"price_factors": next}); err != nil {
 			common.SysError("refresh price factors " + price.Model + ": " + err.Error())
 			continue
 		}
+		// 倍率直接影响扣分，每次变更都留痕，方便事后对账
+		common.SysLog("price factors changed: " + price.Model + " " + price.PriceFactors + " -> " + next)
 		updated++
 	}
 	if updated > 0 {
