@@ -357,7 +357,8 @@ func TestCancelTaskRefundsChatQuotaOnce(t *testing.T) {
 	// CancelTask 预读（记 frozen 金额）
 	mock.ExpectQuery("SELECT .* FROM `generation_task` WHERE id = \\?").WillReturnRows(freeTaskRow(model.TaskStatusRunning))
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE `generation_task` SET .*WHERE id = \\? AND user_id = \\? AND status IN").
+	// 6dda80b 起取消条件后面多了「已提交网关的媒体任务不能取消」，原条件被括号包住
+	mock.ExpectExec("UPDATE `generation_task` SET .*WHERE \\(id = \\? AND user_id = \\? AND status IN").
 		WillReturnResult(sqlmock.NewResult(41, 1))
 	mock.ExpectQuery("SELECT .* FROM `generation_task` WHERE id = \\?").WillReturnRows(freeTaskRow(model.TaskStatusRunning))
 	mock.ExpectExec("UPDATE `generation_task` SET `payer_id`=\\? WHERE id = \\? AND payer_id = 0").
@@ -378,7 +379,7 @@ func TestCancelTaskRefundsChatQuotaOnce(t *testing.T) {
 	mock = chatQuotaTestDB(t)
 	mock.ExpectQuery("SELECT .* FROM `generation_task` WHERE id = \\?").WillReturnRows(freeTaskRow(model.TaskStatusCancelled))
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE `generation_task` SET .*WHERE id = \\? AND user_id = \\? AND status IN").
+	mock.ExpectExec("UPDATE `generation_task` SET .*WHERE \\(id = \\? AND user_id = \\? AND status IN").
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectRollback()
 	if err := CancelTask(8, 41); err == nil {
