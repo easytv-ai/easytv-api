@@ -43,7 +43,8 @@ func AdminUpload(c *gin.Context) {
 	filename := trimLimit(path.Base(header.Filename), 200)
 	// 类型按扩展名定，不信请求头：这里只收图片和视频
 	mimeType := mime.TypeByExtension(strings.ToLower(path.Ext(filename)))
-	if !strings.HasPrefix(mimeType, "image/") && !strings.HasPrefix(mimeType, "video/") {
+	// SVG 里能带脚本，直接打开上传地址就会在本站域名下执行，这里不收
+	if strings.HasPrefix(mimeType, "image/svg") || (!strings.HasPrefix(mimeType, "image/") && !strings.HasPrefix(mimeType, "video/")) {
 		common.ApiErrorMsg(c, "只支持图片或视频文件")
 		return
 	}
