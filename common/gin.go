@@ -24,6 +24,17 @@ func ApiErrorMsg(c *gin.Context, msg string) {
 	})
 }
 
+// ApiErrorCode 统一错误响应 + 机器可读的 code。
+// 鉴权失败用它：前端按 code 判断要不要退出重登，不靠 message 里的字眼猜
+// （第三方登录回调的「该账号已被禁用」和中间件的「账号已被禁用」只差一个字）。
+func ApiErrorCode(c *gin.Context, msg, code string) {
+	c.JSON(http.StatusOK, gin.H{
+		"success": false,
+		"message": msg,
+		"code":    code,
+	})
+}
+
 // ApiErrorData 统一错误响应 + 机器可读的 data。
 // 前端要按原因分流时用它（比如并发已满应该排队重试，而不是当成任务失败）；
 // message 仍然是给人看的那句话。

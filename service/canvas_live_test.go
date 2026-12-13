@@ -181,3 +181,34 @@ func TestWsTextRoundTrip(t *testing.T) {
 		t.Fatal("accept key")
 	}
 }
+
+// 单画布的上限拦不住一个账号开很多张画布：跨画布的总数也要封顶，断开后名额还回来。
+func TestCanvasLiveUserTotalCap(t *testing.T) {
+	hub := NewCanvasLiveHub()
+	user := CanvasLiveUser{Id: 7, Name: "P"}
+	var peers []*CanvasLivePeer
+	for i := 1; i <= canvasLiveConnsPerUserTotal; i++ {
+		peer, _ := hub.Join(100+i, user, true)
+		if peer == nil {
+			t.Fatalf("join canvas %d", 100+i)
+		}
+		peers = append(peers, peer)
+	}
+	if extra, _ := hub.Join(999, user, true); extra != nil {
+		t.Fatal("total cap should refuse")
+	}
+	if _, ok := hub.rooms[999]; ok {
+		t.Fatal("a refused join must not leave an empty room behind")
+	}
+	if other, _ := hub.Join(999, CanvasLiveUser{Id: 8, Name: "Q"}, true); other == nil {
+		t.Fatal("another user is not affected")
+	}
+	hub.Leave(101, peers[0])
+	hub.Leave(101, peers[0]) // 重复 Leave 不能多还名额
+	if again, _ := hub.Join(999, user, true); again == nil {
+		t.Fatal("slot should be free after leave")
+	}
+	if extra, _ := hub.Join(998, user, true); extra != nil {
+		t.Fatal("double leave must not free two slots")
+	}
+}

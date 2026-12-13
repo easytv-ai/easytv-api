@@ -13,6 +13,8 @@ import (
 const (
 	canvasLiveRoomCap      = 12
 	canvasLiveConnsPerUser = 4
+	// canvasLiveConnsPerUserTotal 一个账号在所有画布上的连接总数上限。单画布的上限拦不住他开很多张画布。
+	canvasLiveConnsPerUserTotal = 12
 )
 
 var canvasLiveColors = []string{
@@ -114,10 +116,12 @@ type canvasLiveRoom struct {
 type CanvasLiveHub struct {
 	mu    sync.Mutex
 	rooms map[int]*canvasLiveRoom
+	// userConns 每个账号跨画布的连接数
+	userConns map[int]int
 }
 
 func NewCanvasLiveHub() *CanvasLiveHub {
-	return &CanvasLiveHub{rooms: map[int]*canvasLiveRoom{}}
+	return &CanvasLiveHub{rooms: map[int]*canvasLiveRoom{}, userConns: map[int]int{}}
 }
 
 var defaultCanvasLive = NewCanvasLiveHub()
@@ -179,18 +183,24 @@ func (h *CanvasLiveHub) Join(canvasId int, user CanvasLiveUser, writable bool) (
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.userConns[user.Id] >= canvasLiveConnsPerUserTotal {
+		return nil, nil
+	}
 	room := h.rooms[canvasId]
+	if room != nil {
+		if slot := room.slots[user.Id]; slot == nil && len(room.slots) >= canvasLiveRoomCap {
+			return nil, nil
+		} else if slot != nil && len(slot.conns) >= canvasLiveConnsPerUser {
+			return nil, nil
+		}
+	}
+	// 上面的拒绝都发生在建房间之前：被拒的连接不该留下一个空房间
 	if room == nil {
 		room = &canvasLiveRoom{slots: map[int]*canvasLiveSlot{}}
 		h.rooms[canvasId] = room
 	}
 	slot := room.slots[user.Id]
-	if slot == nil && len(room.slots) >= canvasLiveRoomCap {
-		return nil, nil
-	}
-	if slot != nil && len(slot.conns) >= canvasLiveConnsPerUser {
-		return nil, nil
-	}
+	h.userConns[user.Id]++
 	peer := &CanvasLivePeer{
 		User:     user,
 		Writable: writable,
@@ -249,6 +259,13 @@ func (h *CanvasLiveHub) Leave(canvasId int, peer *CanvasLivePeer) {
 	for _, item := range slot.conns {
 		if item != peer {
 			next = append(next, item)
+		}
+	}
+	if len(next) < len(slot.conns) {
+		if h.userConns[peer.User.Id] <= 1 {
+			delete(h.userConns, peer.User.Id)
+		} else {
+			h.userConns[peer.User.Id]--
 		}
 	}
 	slot.conns = next
