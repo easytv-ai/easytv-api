@@ -1118,6 +1118,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 - `GET /generation/models` 每行新增 `durations: [int]` 与 `resolutions: [string]`（未声明时为 `[]`）。
 - `POST /user/task` 在预扣积分之后、入库之前校验（`service.CheckModelParams`）：声明了而请求值不在列表里，返回「<model> 只支持 4 / 8 / 12 秒，当前请求 10 秒」或「<model> 只支持 512P / 768P / 1080P，当前请求 720P」，**不建任务、不扣分**。请求里没带该参数（图片任务等）一律放过。
+- `POST /admin/model-price` 另接受 `price_factors`（参数分档倍率表，JSON 对象字符串，≤ 8KB，格式不对返回「参数分档格式无效」）；只在新建时生效，`PUT` 忽略该字段。
 - `POST / PUT /admin/model-price` 接受 `durations` 与 `resolutions`，服务端分别用 `model.NormalizeDurations`（去空白、去非法、去重、升序，上限 600 秒）与 `model.NormalizeResolutions`（去空白、大写、去重、保序）清洗。
 - 前端：画布右栏的时长与分辨率档位按模型声明生成，换模型后原值不在新列表时回落到第一档；成片向导按模型档位对齐策划案给的镜头秒数，分辨率取声明里的第一个（没声明仍是 720P）。
 **首帧尺寸适配（frame_match）**
