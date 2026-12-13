@@ -159,7 +159,7 @@ func UploadAsset(c *gin.Context) {
 		Source:     source,
 	}
 	if err := asset.Insert(); err != nil {
-		_ = service.DefaultStorage.Remove(key)
+		service.RemoveStored(key)
 		respondModelError(c, err, "写入资产记录失败")
 		return
 	}
@@ -285,9 +285,8 @@ func PurgeMyAsset(c *gin.Context) {
 		respondModelError(c, err, "删除失败")
 		return
 	}
-	if key != "" && service.DefaultStorage != nil {
-		_ = service.DefaultStorage.Remove(key)
-	}
+	// 行已经删了；文件这次删不掉会记下来由后台重试
+	service.RemoveStored(key)
 	common.ApiSuccess(c, nil)
 }
 

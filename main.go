@@ -261,6 +261,13 @@ func startBackgroundTasks() {
 			time.Sleep(24 * time.Hour)
 		}
 	}()
+	// 没删掉的存储文件重试（每 10 分钟）：删行之后删文件失败的，按退避再删
+	go func() {
+		for {
+			time.Sleep(10 * time.Minute)
+			service.RunStorageGarbageSweep()
+		}
+	}()
 	// 回收站清理（每 6 小时，删除超过 30 天的项目/画布）
 	go func() {
 		for {
@@ -286,9 +293,7 @@ func purgeTrash() {
 		common.SysError("purge trashed assets failed: " + err.Error())
 	}
 	for _, key := range keys {
-		if service.DefaultStorage != nil {
-			_ = service.DefaultStorage.Remove(key)
-		}
+		service.RemoveStored(key)
 	}
 	if len(keys) > 0 {
 		common.SysLog(fmt.Sprintf("purged %d trashed assets", len(keys)))

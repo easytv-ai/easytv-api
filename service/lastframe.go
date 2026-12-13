@@ -42,7 +42,7 @@ func ExtractLastFrame(userId int, video *model.Asset) (*model.Asset, error) {
 		Mime: "image/jpeg", Size: int64(len(data)), Source: model.AssetSourceMedia,
 	}
 	if err := asset.Insert(); err != nil {
-		_ = DefaultStorage.Remove(key)
+		RemoveStored(key)
 		return nil, err
 	}
 	common.SysLog(fmt.Sprintf("lastframe extracted asset=%d from video=%d", asset.Id, video.Id))

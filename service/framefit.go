@@ -155,7 +155,7 @@ func FitFirstFrame(userId int, img *model.Asset, w, h int) (*model.Asset, error)
 		Mime: "image/jpeg", Size: int64(out.Len()), Source: model.AssetSourceMedia,
 	}
 	if err := asset.Insert(); err != nil {
-		_ = DefaultStorage.Remove(key)
+		RemoveStored(key)
 		return nil, err
 	}
 	common.SysLog(fmt.Sprintf("first frame fitted asset=%d from=%d size=%dx%d", asset.Id, img.Id, w, h))

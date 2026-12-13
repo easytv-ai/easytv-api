@@ -394,11 +394,7 @@ func AdminDeleteAsset(c *gin.Context) {
 		respondModelError(c, err, "删除失败")
 		return
 	}
-	if asset.StorageKey != "" && service.DefaultStorage != nil {
-		if err := service.DefaultStorage.Remove(asset.StorageKey); err != nil {
-			common.SysError("asset file remove failed: " + err.Error())
-		}
-	}
+	service.RemoveStored(asset.StorageKey)
 	common.ApiSuccess(c, nil)
 }
 

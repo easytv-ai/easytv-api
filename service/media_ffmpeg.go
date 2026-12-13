@@ -261,7 +261,7 @@ func SaveAssetFromFile(path string, d AssetDraft) (*model.Asset, error) {
 		asset.Size = st.Size()
 	}
 	if err := asset.Insert(); err != nil {
-		_ = DefaultStorage.Remove(key)
+		RemoveStored(key)
 		return nil, err
 	}
 	if asset.Type == model.AssetTypeVideo {
