@@ -41,6 +41,9 @@ type AssistNode struct {
 	Selected   bool     `json:"selected"`
 	Upstream   []string `json:"upstream"`
 	Downstream []string `json:"downstream"`
+	// Ratio / Duration 是节点卡片上的画幅和时长。提示词里写「16:9」不会改卡片形状。
+	Ratio    string `json:"ratio,omitempty"`
+	Duration int    `json:"duration,omitempty"`
 }
 
 // AssistTurn 之前的对话。

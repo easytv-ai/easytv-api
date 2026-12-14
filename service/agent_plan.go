@@ -294,10 +294,12 @@ func parseAgentSmallChange(rc rawAgentChange, action string, nodes map[string]as
 	case AssistActionUpdatePrompt:
 		n, ok := nodes[rc.NodeId]
 		prompt := strings.TrimSpace(rc.Prompt)
-		if !ok || prompt == "" || len([]rune(prompt)) > assistMaxPrompt || prompt == strings.TrimSpace(n.Prompt) {
+		params := agentFilterParams(n.Kind, rc.Params)
+		// 提示词没变但带了画幅 / 时长时仍要收下：卡片形状看 params.ratio，只改文字卡片不会变
+		if !ok || prompt == "" || len([]rune(prompt)) > assistMaxPrompt || (prompt == strings.TrimSpace(n.Prompt) && len(params) == 0) {
 			return c, false
 		}
-		c.NodeId, c.NodeLabel, c.Kind, c.Prompt, c.Before = n.Id, n.Label, n.Kind, prompt, n.Prompt
+		c.NodeId, c.NodeLabel, c.Kind, c.Prompt, c.Before, c.Params = n.Id, n.Label, n.Kind, prompt, n.Prompt, params
 	case AssistActionRegenerate:
 		n, ok := nodes[rc.NodeId]
 		if !ok {
@@ -558,7 +560,8 @@ character（角色）、scene（场景）、edit（智能编辑）只能出现�
 【五个动作】
 1. {"action":"apply_graph","reason":"...","graph":{"version":1,"nodes":[{"id":"n1","kind":"text","x":0,"y":0,"data":{"label":"脚本","content":"..."}}],"edges":[{"source":"n1","target":"n2"}]}}
    从零搭一整张工作流时用它；一条计划最多 1 个 apply_graph，整条计划最多 8 个动作。
-2. {"action":"update_prompt","node_id":"节点 id","prompt":"改好后的完整提示词","reason":"..."}
+2. {"action":"update_prompt","node_id":"节点 id","prompt":"改好后的完整提示词","params":{"ratio":"16:9","duration":10},"reason":"..."}
+   params 可留空。改画幅或时长时，图片和视频必须带上对应的 params。
 3. {"action":"regenerate","node_id":"节点 id","model":"模型标识，可留空","reason":"..."}（只用于 image/video/audio 节点，会消耗积分）
 4. {"action":"add_node","kind":"text|image|video|audio","label":"节点名","prompt":"提示词","model":"模型标识，可留空","params":{"ratio":"9:16"},"content":"文本节点的正文","from":"上游节点 id，可留空","reason":"..."}
 5. {"action":"connect","source":"上游节点 id","target":"下游节点 id","reason":"..."}
@@ -583,6 +586,7 @@ character（角色）、scene（场景）、edit（智能编辑）只能出现�
 - 画布上已经有一条能对上的片子，用户又说要做一条片子时，先别改节点。reply 点出那条片子的名字和现有时长、画幅，说明它还在等确认。ask 的问题写「这次是想怎么处理？」，选项按顺序是：就在这支上改、换成全新主题、按现在的参数直接生成、保留这支再另做一支。选项里写上这支片子的名字。
 - 节点写上之后，reply 用一句话复述已经定下来的主体、画幅和时长，并说明节点在画布上、还没出片，等用户确认后才提交。不要说成片已经生成好了。
 - 改已有画面时只用 update_prompt 改对应节点，不要整条重做，也不要 regenerate，除非用户明确说「开始生成」「确认生成」或「直接生成」。
+- 用户改画幅或时长时，文本、图片、视频里写着旧画幅或旧时长的节点都要改。图片和视频的 update_prompt 必须带 params.ratio 或 params.duration。左侧节点卡片只按 params.ratio 变横变竖；只改提示词里的字，卡片不会变。
 - 用户说先不生成或取消这次提交时，changes 给 []。reply 说明节点还在画布上、没有消耗，并问要改主体、镜头、风格、画幅还是时长。用户说了具体改法，再用 update_prompt 改，改完仍不要自动提交生成。
 - reply 用口语说你问了什么、或准备在画布上做什么。
 - 上一轮的校验错误会回灌给你，逐条修掉再交。
@@ -754,7 +758,7 @@ func formatAgentSkill(title, guide string) string {
 		b.WriteString(guide)
 		b.WriteString("\n")
 	}
-	b.WriteString("信息还不够时 changes 给 []，reply 里只问缺的那一件，并用 ask 给出可点的选项。要交出的分镜、提示词或工作流，必须用 apply_graph、add_node 或 update_prompt 写到画布上，不要只留在 reply 里。参考视频若已抽成关键帧图片，就按这些帧说，不要说自己没看到。没有帧就不要编造镜头内容。")
+	b.WriteString("信息还不够时 changes 给 []，reply 里只问缺的那一件，并用 ask 给出可点的选项。要交出的分镜、提示词或工作流，必须用 apply_graph、add_node 或 update_prompt 写到画布上，不要只留在 reply 里。参考视频若已抽成关键帧图片，就按这些帧说，不要说自己没看到。没有帧就不要编造镜头内容。用户用 @节点「名字」点名的画布节点，只要上面已有成片、或本轮抽到了它的关键帧，这就是参考视频，按手册继续，不要再让用户附上或选中一条视频。")
 	return b.String()
 }
 
@@ -800,6 +804,15 @@ func AgentCanvasText(nodes []AssistNode, last map[string]*AgentNodeRecord) strin
 		}
 		if n.HasMedia {
 			b.WriteString("\n  已有生成结果")
+			if n.Kind == "video" {
+				b.WriteString("。这就是一条参考视频，用户点名这个节点时不要再要求附上或选中视频")
+			}
+		}
+		if n.Ratio != "" {
+			b.WriteString("\n  画幅：" + n.Ratio + "（节点卡片按这个比例显示，改画幅要写入 params.ratio）")
+		}
+		if n.Duration > 0 {
+			fmt.Fprintf(&b, "\n  时长：%d 秒", n.Duration)
 		}
 		if len(n.Upstream) > 0 {
 			b.WriteString("\n  上游：" + ref(n.Upstream))

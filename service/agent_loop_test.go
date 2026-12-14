@@ -364,7 +364,7 @@ func TestAgentParamsKeepsCanvasContext(t *testing.T) {
 		{Id: "n1", Kind: "text", Label: "脚本", Content: "15 秒竖屏广告", Downstream: []string{"n2"}},
 		{Id: "n2", Kind: "image", Label: "产品首帧", Prompt: "产品特写", HasMedia: true,
 			Selected: true, Upstream: []string{"n1"}, Downstream: []string{"n3"}},
-		{Id: "n3", Kind: "video", Label: "主镜头", Prompt: "推近", Upstream: []string{"n2"}},
+		{Id: "n3", Kind: "video", Label: "主镜头", Prompt: "推近", HasMedia: true, Upstream: []string{"n2"}, Ratio: "9:16", Duration: 10},
 	}
 	last := map[string]*assistLastTask{"n2": {Model: "gpt-image-1", Status: "failed", Error: "审核没过"}}
 
@@ -390,7 +390,7 @@ func TestAgentParamsKeepsCanvasContext(t *testing.T) {
 
 	// 模型真正看到的那段文本：连线拓扑、选区、文本正文、已有产物都得在
 	text := AgentCanvasText(got, records)
-	for _, want := range []string{"选中 1 个", "★ ", "上游：n1（脚本）", "下游：n3（主镜头）", "文本内容：15 秒竖屏广告", "已有生成结果"} {
+	for _, want := range []string{"选中 1 个", "★ ", "上游：n1（脚本）", "下游：n3（主镜头）", "文本内容：15 秒竖屏广告", "已有生成结果", "这就是一条参考视频", "画幅：9:16", "时长：10 秒"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("画布上下文缺了 %q：\n%s", want, text)
 		}

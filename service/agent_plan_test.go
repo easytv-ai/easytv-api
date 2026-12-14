@@ -169,6 +169,23 @@ func TestParseAgentReplyAddNodeCarriesNewFields(t *testing.T) {
 	}
 }
 
+// TestParseAgentReplyUpdatePromptKeepsFrame 提示词没变但带了画幅时不能丢掉，否则左侧卡片还是旧比例。
+func TestParseAgentReplyUpdatePromptKeepsFrame(t *testing.T) {
+	raw := `{"reply":"改成横屏","changes":[
+		{"action":"update_prompt","node_id":"n2","prompt":"一只橘猫","params":{"ratio":"16:9","junk":1}},
+		{"action":"update_prompt","node_id":"n3","prompt":"雨夜横屏","params":{"ratio":"16:9","duration":10}}]}`
+	res := agentParse(t, raw)
+	if len(res.Changes) != 2 || res.Dropped != 0 {
+		t.Fatalf("Changes=%+v Dropped=%d", res.Changes, res.Dropped)
+	}
+	if res.Changes[0].Params["ratio"] != "16:9" || res.Changes[0].Params["junk"] != nil {
+		t.Fatalf("图片画幅没留下：%+v", res.Changes[0].Params)
+	}
+	if res.Changes[1].Params["ratio"] != "16:9" || res.Changes[1].Params["duration"] != float64(10) {
+		t.Fatalf("视频参数没留下：%+v", res.Changes[1].Params)
+	}
+}
+
 // TestParseAgentReplyDropsBadSmallChanges 引用不存在节点 / 空提示词等小改直接丢。
 func TestParseAgentReplyDropsBadSmallChanges(t *testing.T) {
 	raw := `{"reply":"改","changes":[
@@ -353,7 +370,7 @@ func TestBuildAgentPromptIncludesSkill(t *testing.T) {
 		Mode: "generate", Question: "复刻一条 15 秒广告",
 		SkillTitle: "爆款拉片复刻", SkillGuide: "没有参考就不要开工。",
 	})
-	for _, want := range []string{"【当前技能】", "爆款拉片复刻", "没有参考就不要开工。", "apply_graph", "不要编造镜头内容"} {
+	for _, want := range []string{"【当前技能】", "爆款拉片复刻", "没有参考就不要开工。", "apply_graph", "不要编造镜头内容", "不要再让用户附上或选中一条视频"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("提示词缺少 %q\n%s", want, prompt)
 		}

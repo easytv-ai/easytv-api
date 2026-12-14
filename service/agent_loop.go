@@ -605,6 +605,8 @@ type agentNodeRef struct {
 	Selected   bool            `json:"selected,omitempty"`
 	Upstream   []string        `json:"upstream,omitempty"`
 	Downstream []string        `json:"downstream,omitempty"`
+	Ratio      string          `json:"ratio,omitempty"`
+	Duration   int             `json:"duration,omitempty"`
 	LastTask   *assistLastTask `json:"last_task,omitempty"`
 }
 
@@ -615,6 +617,7 @@ func agentNodeRefs(nodes []AssistNode, last map[string]*assistLastTask) []agentN
 			Id: n.Id, Kind: n.Kind, Label: n.Label, Prompt: n.Prompt,
 			Content: n.Content, HasMedia: n.HasMedia, Selected: n.Selected,
 			Upstream: n.Upstream, Downstream: n.Downstream,
+			Ratio: n.Ratio, Duration: n.Duration,
 			LastTask: last[n.Id],
 		})
 	}
@@ -631,6 +634,7 @@ func agentLoopNodes(refs []agentNodeRef) ([]AssistNode, map[string]*AgentNodeRec
 			Id: n.Id, Kind: n.Kind, Label: n.Label, Prompt: n.Prompt,
 			Content: n.Content, HasMedia: n.HasMedia, Selected: n.Selected,
 			Upstream: n.Upstream, Downstream: n.Downstream,
+			Ratio: n.Ratio, Duration: n.Duration,
 		})
 		if n.LastTask == nil {
 			continue

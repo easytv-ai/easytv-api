@@ -2245,7 +2245,7 @@ L1 智能引用、L2 Slash 快捷入口全在前端，不动接口；L3 工作�
 
 | action | 字段 | 说明 |
 |---|---|---|
-| `update_prompt` | `node_id`(必填) `prompt`(必填) `reason?` | 回填 `node_id/node_label/kind/prompt/before` |
+| `update_prompt` | `node_id`(必填) `prompt`(必填) `params?` `reason?` | 回填 `node_id/node_label/kind/prompt/before`，`params` 原样带回（只留 ratio/duration 等白名单）。图片和视频的卡片形状看 `params.ratio` |
 | `regenerate` | `node_id`(必填) `model?` `reason?` | 回填 `type/model/params/points`；只用于 image/video/audio 节点，会消耗积分 |
 | `add_node` | `kind`(必填，限 `text/image/video/audio`) `label?` `prompt`(必填) `from?` `reason?` `model?` `params?` `content?` | `model` 写进新节点 `data.model`；`params` 只留白名单键；`content` 仅 `kind=text` 时写进 `data.content`（`prompt` 仍必填） |
 | `connect` | `source`(必填) `target`(必填) `reason?` | 回填 `node_label`；两端必须是画布上已有的节点 |
