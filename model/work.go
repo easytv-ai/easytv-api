@@ -21,7 +21,7 @@ type Work struct {
 	SourceCanvasId int    `json:"source_canvas_id" gorm:"default:0;comment:做同款来源画布 ID（必须属于作者）"`
 	SourceSkillId  int    `json:"source_skill_id" gorm:"default:0;comment:使用的 Skill ID，0 无"`
 	OpenSource     int    `json:"open_source" gorm:"type:tinyint;index;default:0;comment:1 开源：允许他人做同款"`
-	Lang           string `json:"lang" gorm:"type:varchar(10);index;default:'';comment:作品语种（F6 出海），空视为 zh"`
+	Lang           string `json:"lang" gorm:"type:varchar(10);index;default:'';comment:投放地区（zh/en/ja/fr/vi/ru），空视为 zh"`
 	// TemplateMeta 开源时来源画布的模型与能力快照（API.md 14.3），做同款预览据此提示模型下线 / 调价 / 能力变化
 	TemplateMeta string         `json:"-" gorm:"type:text"`
 	CloneCount   int            `json:"clone_count" gorm:"default:0;comment:被做同款次数"`
@@ -233,6 +233,17 @@ func GetPublishedWork(id int) (*Work, error) {
 	return w, nil
 }
 
+// scopeWorkLang 按投放地区收窄。zh 含历史空值；空串不筛选。
+func scopeWorkLang(db *gorm.DB, column, lang string) *gorm.DB {
+	if lang == "" {
+		return db
+	}
+	if lang == "zh" {
+		return db.Where("("+column+" = ? OR "+column+" = '')", lang)
+	}
+	return db.Where(column+" = ?", lang)
+}
+
 // WorkFilter 作品列表过滤条件。
 type WorkFilter struct {
 	UserId       int
@@ -261,13 +272,7 @@ func GetWorks(filter WorkFilter, pageInfo *common.PageInfo) (list []*Work, total
 	if filter.Status != nil {
 		query = query.Where("status = ?", *filter.Status)
 	}
-	if filter.Lang != "" {
-		if filter.Lang == "zh" {
-			query = query.Where("(lang = ? OR lang = '')", filter.Lang)
-		} else {
-			query = query.Where("lang = ?", filter.Lang)
-		}
-	}
+	query = scopeWorkLang(query, "lang", filter.Lang)
 	if filter.Keyword != "" {
 		query = query.Where("title LIKE ?", "%"+filter.Keyword+"%")
 	}

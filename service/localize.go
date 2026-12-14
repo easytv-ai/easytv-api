@@ -24,6 +24,20 @@ var langPromptName = map[string]string{
 	"zh": "简体中文", "en": "英文", "ja": "日文", "ko": "韩文", "es": "西班牙文", "fr": "法文",
 }
 
+// workRegions 作品投放地区。配音字幕语种仍走 SupportedLangs，两边不要混用。
+var workRegions = map[string]struct{}{
+	"zh": {}, "en": {}, "ja": {}, "fr": {}, "vi": {}, "ru": {}, "ko": {}, "es": {},
+}
+
+// NormalizeWorkLang 校验作品投放地区；不认识返回空。空在查询 zh 时与中文作品放在一起。
+func NormalizeWorkLang(lang string) string {
+	l := strings.ToLower(strings.TrimSpace(lang))
+	if _, ok := workRegions[l]; ok {
+		return l
+	}
+	return ""
+}
+
 // NormalizeLang 校验语种；未配置或不支持返回空。
 func NormalizeLang(lang string) string {
 	l := strings.ToLower(strings.TrimSpace(lang))

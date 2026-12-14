@@ -1089,7 +1089,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 | 项 | 说明 |
 |---|---|
-| 英文作品广场 | `GET /work` 新增 `lang?` 过滤（作品新增 `lang varchar(10)`，发布时按界面语言写入），英文站 `/en/watch/:id` 已由 i18n 路由覆盖 |
+| 作品按投放地区 | `work.lang` 是投放地区，不是发布时的界面语言。发布和编辑作品时选择，默认当前界面对应地区。认 `zh` / `en` / `ja` / `fr` / `vi` / `ru`（以及历史的 `ko` / `es`）。简体和繁体界面看 `zh`（含历史上的空值），其余界面看同名地区。`GET /work?lang=`、`GET /rank/works?lang=` 该地区没有成片就返回空列表。作者主页、关注动态不传 `lang`。后台 `GET /admin/work?lang=` 同样只筛所请求的地区 |
 | 海外注册 | 邮箱注册已不依赖手机号；注册接口对非 +86 不强制短信（现状即如此，补文档与前端引导） |
 | 分发引导 | 播放页分享弹窗新增 TikTok / YouTube 文案与跳转（前端） |
 | 英文礼包与邀请页 | `/en/invite/:code`、`/en/partner/:code` 由现有 i18n 路由自动覆盖（旧 `/en/i`、`/en/p` 同样 301），文案走词条 |

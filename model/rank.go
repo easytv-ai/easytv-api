@@ -25,15 +25,19 @@ type WorkRankRow struct {
 }
 
 // GetWorkRank 窗口内点赞数前 limit 的已发布作品；不足时用累计点赞补齐。
-func GetWorkRank(period string, limit int) []WorkRankRow {
+// lang 为空不按语种收窄；zh 含历史空值。
+func GetWorkRank(period string, limit int, lang string) []WorkRankRow {
 	since := RankPeriodSince(period)
 	type row struct {
 		WorkId int
 		Likes  int64
 	}
 	var rows []row
-	DB.Table("work_like").Select("work_id, COUNT(*) AS likes").
-		Where("created_at >= ?", since).Group("work_id").Order("likes desc").Limit(limit).Scan(&rows)
+	likesQuery := DB.Table("work_like").Select("work_like.work_id, COUNT(*) AS likes").
+		Joins("JOIN work ON work.id = work_like.work_id AND work.status = ?", WorkStatusPublished).
+		Where("work_like.created_at >= ?", since)
+	likesQuery = scopeWorkLang(likesQuery, "work.lang", lang)
+	likesQuery.Group("work_like.work_id").Order("likes desc").Limit(limit).Scan(&rows)
 	ids := make([]int, 0, len(rows))
 	likes := map[int]int64{}
 	for _, r := range rows {
@@ -64,7 +68,8 @@ func GetWorkRank(period string, limit int) []WorkRankRow {
 		seen[r.Work.Id] = true
 	}
 	var extra []*Work
-	DB.Where("status = ?", WorkStatusPublished).Order("like_count desc, view_count desc, id desc").Limit(limit * 2).Find(&extra)
+	extraQuery := scopeWorkLang(DB.Where("status = ?", WorkStatusPublished), "lang", lang)
+	extraQuery.Order("like_count desc, view_count desc, id desc").Limit(limit * 2).Find(&extra)
 	attachWorkAuthors(extra)
 	for _, w := range extra {
 		if len(out) >= limit {

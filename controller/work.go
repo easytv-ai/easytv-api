@@ -23,7 +23,7 @@ func GetPublicWorks(c *gin.Context) {
 		Keyword:  strings.TrimSpace(c.Query("keyword")),
 		Category: strings.TrimSpace(c.Query("category")),
 		UserId:   queryInt(c, "user_id", 0),
-		Lang:     service.NormalizeLang(c.Query("lang")),
+		Lang:     service.NormalizeWorkLang(c.Query("lang")),
 	}
 	if c.Query("featured") == "1" {
 		featured := 1
@@ -261,7 +261,7 @@ func CreateWork(c *gin.Context) {
 		SourceCanvasId int  `json:"source_canvas_id"`
 		SourceSkillId  int  `json:"source_skill_id"`
 		OpenSource     *int `json:"open_source"`
-		// Lang 作品语种：前端按界面语言传
+		// Lang 投放地区：发布弹窗选择，默认当前界面对应地区
 		Lang string `json:"lang"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
@@ -340,7 +340,7 @@ func CreateWork(c *gin.Context) {
 		SourceCanvasId: req.SourceCanvasId,
 		SourceSkillId:  req.SourceSkillId,
 		OpenSource:     openSource,
-		Lang:           service.NormalizeLang(req.Lang),
+		Lang:           service.NormalizeWorkLang(req.Lang),
 	}
 	if err := w.Insert(); err != nil {
 		respondModelError(c, err, "发布失败")
@@ -382,6 +382,8 @@ func UpdateMyWork(c *gin.Context) {
 		SourceCanvasId *int `json:"source_canvas_id"`
 		SourceSkillId  *int `json:"source_skill_id"`
 		OpenSource     *int `json:"open_source"`
+		// Lang 投放地区
+		Lang *string `json:"lang"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -447,6 +449,14 @@ func UpdateMyWork(c *gin.Context) {
 	}
 	if req.Category != nil {
 		fields["category"] = trimLimit(*req.Category, 50)
+	}
+	if req.Lang != nil {
+		lang := service.NormalizeWorkLang(*req.Lang)
+		if lang == "" {
+			common.ApiErrorMsg(c, "无效的投放地区")
+			return
+		}
+		fields["lang"] = lang
 	}
 	if req.ShowProcess != nil {
 		fields["show_process"] = *req.ShowProcess
