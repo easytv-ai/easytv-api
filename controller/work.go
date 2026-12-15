@@ -578,12 +578,28 @@ func GetWorkProcess(c *gin.Context) {
 	}
 	// 组内坐标是相对父组的。公开页不挂 parent，必须先换成画布绝对坐标，否则各组的子节点会叠在同一处。
 	nodes := buildWorkProcessNodes(graph.Nodes)
+	assetIDs := make([]int, 0, len(nodes))
+	byNode := make(map[string]int, len(nodes))
+	for _, n := range graph.Nodes {
+		if n.Data.AssetId > 0 && n.Data.Content != "" && n.Data.Kind != "text" && n.Data.Kind != "group" {
+			assetIDs = append(assetIDs, n.Data.AssetId)
+			byNode[n.Id] = n.Data.AssetId
+		}
+	}
+	assets := model.GetUserAssetsByIds(w.UserId, assetIDs)
+	for _, node := range nodes {
+		if asset := assets[byNode[node["id"].(string)]]; asset != nil && node["content"] == asset.Url {
+			if info := processMediaInfo(asset, w.AssetId); len(info) > 0 {
+				node["media"] = info
+			}
+		}
+	}
 	edges := make([]gin.H, 0, len(graph.Edges))
 	for _, e := range graph.Edges {
 		edges = append(edges, gin.H{"source": e.Source, "target": e.Target})
 	}
 	common.ApiSuccess(c, gin.H{
-		"work":   gin.H{"id": w.Id, "title": w.Title, "user_id": w.UserId},
+		"work":   gin.H{"id": w.Id, "title": w.Title, "user_id": w.UserId, "can_clone": w.CanClone()},
 		"canvas": gin.H{"id": cv.Id, "name": cv.Name, "updated_at": cv.UpdatedAt},
 		"nodes":  nodes,
 		"edges":  edges,

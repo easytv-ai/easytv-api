@@ -351,7 +351,7 @@
 | GET | `/work/:id` | 作品详情，浏览数 +1 |
 | GET | `/generation/models` | 可用模型 |
 | GET | `/skill`、`/skill/:id` | 官方技能模板（带登录态附 `favorited`） |
-| GET | `/work/:id/process` | 作品制作过程（作者公开时） |
+| GET | `/work/:id/process` | 作品制作过程（作者公开时）。`work.can_clone` 表示是否开放做同款。节点可带 `parent_id` 标识所属分组，仅用于目录，`x`、`y` 始终为画布绝对坐标。可选 `spec` 仅包含已保存的公开生成规格（mode、resolution、duration 秒数、seed、count、audio）。`media` 提供实际宽高（width、height）、时长（duration 秒）、生成标记（generated）和本作品成片标记（final），缺失字段省略。 |
 | GET | `/work/:id/comments` | 评论列表：一级评论分页（最新在前），每条附最多 3 条回复；带登录态附 `mine` |
 | GET | `/comment/:id/replies` | 某条评论的全部回复（最早在前），分页 |
 | GET | `/upload/*` | 本地存储静态文件（换 OSS 后废弃） |

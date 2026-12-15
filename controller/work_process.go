@@ -1,8 +1,11 @@
 package controller
 
 import (
+	"math"
 	"strconv"
 	"strings"
+
+	"easytv-api/model"
 
 	"github.com/gin-gonic/gin"
 )
@@ -23,22 +26,83 @@ type processGraphNode struct {
 		Height any `json:"height"`
 	} `json:"style"`
 	Data struct {
-		Kind    string `json:"kind"`
-		Label   string `json:"label"`
-		Prompt  string `json:"prompt"`
-		Content string `json:"content"`
-		Model   string `json:"model"`
-		RefUrl  string `json:"refUrl"`
-		AssetId int    `json:"assetId"`
-		Params  struct {
-			Ratio string `json:"ratio"`
-			Size  string `json:"size"`
+		Kind      string `json:"kind"`
+		Label     string `json:"label"`
+		Prompt    string `json:"prompt"`
+		Content   string `json:"content"`
+		Model     string `json:"model"`
+		RefUrl    string `json:"refUrl"`
+		VideoMode string `json:"videoMode"`
+		AssetId   int    `json:"assetId"`
+		Params    struct {
+			Ratio      string `json:"ratio"`
+			Size       string `json:"size"`
+			Mode       any    `json:"mode"`
+			Resolution any    `json:"resolution"`
+			Clarity    any    `json:"clarity"`
+			Duration   any    `json:"duration"`
+			Audio      any    `json:"audio"`
+			Seed       any    `json:"seed"`
+			Count      any    `json:"count"`
 		} `json:"params"`
 		CropRect struct {
 			Width  float64 `json:"width"`
 			Height float64 `json:"height"`
 		} `json:"cropRect"`
 	} `json:"data"`
+}
+
+// 公开预览只取可展示的生成规格。兼容历史画布中的数字字符串，不透传整个 params。
+func processGenerationSpec(n processGraphNode) gin.H {
+	p := n.Data.Params
+	spec := gin.H{}
+	mode, _ := p.Mode.(string)
+	if mode == "" || n.Data.VideoMode == "talking" {
+		mode = n.Data.VideoMode
+	}
+	if n.Data.Kind == "video" && mode != "" {
+		spec["mode"] = mode
+	}
+	for _, value := range []any{p.Resolution, p.Clarity} {
+		if s, ok := value.(string); ok && strings.TrimSpace(s) != "" {
+			spec["resolution"] = strings.TrimSpace(s)
+			break
+		}
+	}
+	for key, value := range map[string]any{"duration": p.Duration, "seed": p.Seed, "count": p.Count} {
+		if s, ok := value.(string); ok {
+			num, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+			if err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
+				continue
+			}
+			value = num
+		}
+		if num, ok := value.(float64); ok {
+			spec[key] = num
+		}
+	}
+	if audio, ok := p.Audio.(bool); ok {
+		spec["audio"] = audio
+	}
+	return spec
+}
+
+// 只为当前公开画布上的素材补充展示信息，不向匿名访问者返回资产 ID 或存储信息。
+func processMediaInfo(asset *model.Asset, finalID int) gin.H {
+	info := gin.H{}
+	if asset.Width > 0 && asset.Height > 0 {
+		info["width"], info["height"] = asset.Width, asset.Height
+	}
+	if asset.Duration > 0 {
+		info["duration"] = asset.Duration
+	}
+	if asset.Source == model.AssetSourceGenerated {
+		info["generated"] = true
+	}
+	if asset.Type == model.AssetTypeVideo && asset.Id == finalID && finalID > 0 {
+		info["final"] = true
+	}
+	return info
 }
 
 func parseProcessDim(value any) float64 {
@@ -145,11 +209,26 @@ func buildWorkProcessNodes(list []processGraphNode) []gin.H {
 		if size := strings.TrimSpace(n.Data.Params.Size); size != "" {
 			item["size"] = size
 		}
+		if spec := processGenerationSpec(n); len(spec) > 0 {
+			item["spec"] = spec
+		}
 		if n.Data.CropRect.Width > 0 && n.Data.CropRect.Height > 0 {
 			item["crop_w"] = n.Data.CropRect.Width
 			item["crop_h"] = n.Data.CropRect.Height
 		}
 		rest = append(rest, item)
 	}
-	return append(groups, rest...)
+	// 目录按原始分组组织，画布仍使用绝对坐标。只返回公开的组框 ID。
+	publicGroups := make(map[string]bool, len(groups))
+	for _, group := range groups {
+		publicGroups[group["id"].(string)] = true
+	}
+	nodes := append(groups, rest...)
+	for _, node := range nodes {
+		id := node["id"].(string)
+		if parent := byID[id].ParentNode; parent != id && publicGroups[parent] {
+			node["parent_id"] = parent
+		}
+	}
+	return nodes
 }
