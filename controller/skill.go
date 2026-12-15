@@ -112,14 +112,15 @@ func GetMyFavoriteSkills(c *gin.Context) {
 	pagedResponse(c, list, total)
 }
 
-// GetMySkills 我的 Skill（GET /user/skill）。
+// GetMySkills 我的 Skill（GET /user/skill?category=&keyword=）。
 func GetMySkills(c *gin.Context) {
 	userId := c.GetInt("id")
 	teamId := service.TeamIdOf(userId)
 	list, total, err := model.GetSkills(model.SkillFilter{
-		Keyword: strings.TrimSpace(c.Query("keyword")),
-		UserId:  &userId,
-		TeamId:  teamId,
+		Category: strings.TrimSpace(c.Query("category")),
+		Keyword:  strings.TrimSpace(c.Query("keyword")),
+		UserId:   &userId,
+		TeamId:   teamId,
 	}, parsePageInfo(c))
 	if err != nil {
 		respondModelError(c, err, "查询失败")
