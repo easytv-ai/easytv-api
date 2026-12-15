@@ -31,6 +31,7 @@ type Asset struct {
 	ImportFrom int            `json:"import_from,omitempty" gorm:"default:0;index;comment:跨空间引入的源资产ID"`
 	CreatedAt  int64          `json:"created_at" gorm:"bigint;comment:创建时间（Unix 秒）"`
 	DeletedAt  gorm.DeletedAt `json:"deleted_at" gorm:"index;comment:删除时间"`
+	Favorited  bool           `json:"favorited" gorm:"-"`
 }
 
 func (Asset) TableName() string { return "asset" }
@@ -173,13 +174,46 @@ func GetUserAsset(userId, id int) (*Asset, error) {
 	return a, nil
 }
 
+// 资产在团队中可共同浏览，改名、查看引用、移入回收站等操作只允许本人。
+func ownedSpaceAssets(userId, teamId int) *gorm.DB {
+	return DB.Model(&Asset{}).Where("user_id = ? AND team_id = ?", userId, teamId)
+}
+
+func RequireOwnedSpaceAsset(userId, teamId, id int) error {
+	return wrapNotFound(ownedSpaceAssets(userId, teamId).Select("id").First(&Asset{}, id).Error)
+}
+
+func GetOwnedSpaceAssets(userId, teamId int, ids []int) (map[int]*Asset, error) {
+	var rows []*Asset
+	if err := ownedSpaceAssets(userId, teamId).Select("id, name").Where("id IN ?", ids).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[int]*Asset, len(rows))
+	for _, row := range rows {
+		out[row.Id] = row
+	}
+	return out, nil
+}
+
+func RenameAsset(userId, teamId, id int, name string) error {
+	result := ownedSpaceAssets(userId, teamId).Where("id = ?", id).Update("name", name)
+	if result.Error == nil && result.RowsAffected == 0 {
+		// MySQL 写入相同名称不计作修改。
+		return RequireOwnedSpaceAsset(userId, teamId, id)
+	}
+	return result.Error
+}
+
 // AssetFilter 资产列表过滤条件。
 type AssetFilter struct {
-	UserId    int
-	ProjectId int
-	Type      string
-	Source    string
-	Keyword   string
+	UserId     int
+	ProjectId  int
+	Unassigned bool
+	Favorite   bool
+	Sort       string
+	Type       string
+	Source     string
+	Keyword    string
 	// OmitMedia 用户资产列表默认不收加工文件（裁切 / 抽帧 / 蒙版，source=media）。显式传 source 时不忽略。
 	OmitMedia bool
 	// 用户侧空间（API.md 20）：Space=true 时 TeamId=0 只取 team_id=0（配合 UserId），TeamId>0 取该团队全部资产（忽略 UserId）
@@ -187,19 +221,28 @@ type AssetFilter struct {
 	TeamId int
 }
 
-// GetAssets 资产列表（用户侧 UserId > 0；管理端 UserId 可 0 查全站）。
+// inAssetLibrarySpace 限制素材和关联项目在同一可见空间。
+func inAssetLibrarySpace(db *gorm.DB, userId, teamId int) *gorm.DB {
+	if teamId > 0 {
+		return db.Where("team_id = ?", teamId)
+	}
+	return db.Where("user_id = ? AND team_id = 0", userId)
+}
+
+// GetAssets 资产列表。列表和收藏都必须先限定当前可见空间。
 func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
 	query := DB.Model(&Asset{})
-	switch {
-	case filter.Space && filter.TeamId > 0:
-		query = query.Where("team_id = ?", filter.TeamId)
-	case filter.Space:
-		query = query.Where("user_id = ? AND team_id = 0", filter.UserId)
-	case filter.UserId > 0:
+	if filter.Space {
+		query = inAssetLibrarySpace(query, filter.UserId, filter.TeamId)
+	} else if filter.UserId > 0 {
 		query = query.Where("user_id = ?", filter.UserId)
 	}
-	if filter.ProjectId > 0 {
+	if filter.ProjectId > 0 || filter.Unassigned {
 		query = query.Where("project_id = ?", filter.ProjectId)
+	}
+	if filter.Favorite {
+		favs := DB.Model(&AssetFavorite{}).Select("asset_id").Where("user_id = ?", filter.UserId)
+		query = query.Where("id IN (?)", favs)
 	}
 	if filter.Type != "" {
 		query = query.Where("type = ?", filter.Type)
@@ -212,33 +255,50 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 		query = query.Where("source <> ?", AssetSourceMedia)
 	}
 	if filter.Keyword != "" {
-		query = query.Where("name LIKE ?", "%"+filter.Keyword+"%")
+		like := "%" + filter.Keyword + "%"
+		projects := inAssetLibrarySpace(DB.Model(&Project{}), filter.UserId, filter.TeamId).
+			Select("id").Where("name LIKE ?", like)
+		// 团队成员共享产物，但不能通过关键词探查其他成员的任务提示词。
+		tasks := DB.Model(&GenerationTask{}).Select("id").
+			Where("user_id = ? AND team_id = ? AND prompt LIKE ?", filter.UserId, filter.TeamId, like)
+		query = query.Where("(name LIKE ? OR project_id IN (?) OR task_id IN (?))", like, projects, tasks)
 	}
 	if err = query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	err = query.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
+	order := "created_at desc, id desc"
+	switch filter.Sort {
+	case "oldest":
+		order = "created_at asc, id asc"
+	case "largest":
+		order = "size desc, id desc"
+	case "smallest":
+		order = "size asc, id desc"
+	}
+	if err = query.Order(order).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error; err != nil {
+		return nil, 0, err
+	}
+	if filter.Favorite {
+		for _, item := range list {
+			item.Favorited = true
+		}
+	} else if filter.Space {
+		err = AttachAssetFavorites(filter.UserId, list)
+	}
 	return list, total, err
 }
 
 // DeleteUserAsset 软删除资产。
-func DeleteUserAsset(userId, id int) error {
-	result := DB.Where("id = ? AND user_id = ?", id, userId).Delete(&Asset{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
+func DeleteUserAsset(userId, teamId, id int) error {
+	return deleteOne(ownedSpaceAssets(userId, teamId).Where("id = ?", id), &Asset{})
 }
 
 // DeleteUserAssets 把本人的多条资产一并软删除。空列表不碰表。
-func DeleteUserAssets(userId int, ids []int) error {
+func DeleteUserAssets(userId, teamId int, ids []int) error {
 	if userId <= 0 || len(ids) == 0 {
 		return nil
 	}
-	return DB.Where("user_id = ? AND id IN ?", userId, ids).Delete(&Asset{}).Error
+	return ownedSpaceAssets(userId, teamId).Where("id IN ?", ids).Delete(&Asset{}).Error
 }
 
 // ===== 管理端 =====
@@ -319,31 +379,32 @@ func AdminDeleteAsset(id int) error {
 	return nil
 }
 
-// GetUserTrashAssets 用户回收站资产。source 非空时只看该来源，资产页与列表一样只收 generated。
-func GetUserTrashAssets(userId int, source string, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
-	query := DB.Unscoped().Model(&Asset{}).Where("user_id = ? AND deleted_at IS NOT NULL AND source <> ?", userId, AssetSourceMedia)
-	if source != "" {
+// GetUserTrashAssets 回收站仅含当前空间下本人的素材，不含加工文件。
+func GetUserTrashAssets(userId, teamId int, source string, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
+	query := ownedSpaceAssets(userId, teamId).Unscoped().Where("deleted_at IS NOT NULL AND source <> ?", AssetSourceMedia)
+	if sources := LibrarySources(source); sources != nil {
+		query = query.Where("source IN ?", sources)
+	} else if source != "" {
 		query = query.Where("source = ?", source)
 	}
 	if err = query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	err = query.Order("deleted_at desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
+	err = query.Order("deleted_at desc, id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
 	return list, total, err
 }
 
 // PurgeUserAsset 彻底删除回收站里的一条资产。不在回收站的不会删。
 // 返回需要从存储删掉的 key；同一地址还有别的资产行用着时返回空串。
-func PurgeUserAsset(userId, id int) (string, error) {
+func PurgeUserAsset(userId, teamId, id int) (string, error) {
 	var asset Asset
-	err := DB.Unscoped().Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).First(&asset).Error
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", ErrNotFound
-		}
-		return "", err
+	trash := ownedSpaceAssets(userId, teamId).Unscoped().
+		Where("id = ? AND deleted_at IS NOT NULL AND source <> ?", id, AssetSourceMedia).Session(&gorm.Session{})
+	if err := trash.First(&asset).Error; err != nil {
+		return "", wrapNotFound(err)
 	}
-	if err = DB.Unscoped().Delete(&asset).Error; err != nil {
+	// 删除时再次限定回收站，避免把并发恢复的资产连同文件一起删掉。
+	if err := deleteOne(trash, &Asset{}); err != nil {
 		return "", err
 	}
 	if asset.StorageKey != "" && !assetUrlStillReferenced(asset.Url, asset.Id) {
@@ -353,8 +414,8 @@ func PurgeUserAsset(userId, id int) (string, error) {
 }
 
 // RestoreAsset 用户恢复资产。
-func RestoreAsset(userId, id int) error {
-	result := DB.Unscoped().Model(&Asset{}).Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).Update("deleted_at", nil)
+func RestoreAsset(userId, teamId, id int) error {
+	result := ownedSpaceAssets(userId, teamId).Unscoped().Where("id = ? AND deleted_at IS NOT NULL", id).Update("deleted_at", nil)
 	if result.Error != nil {
 		return result.Error
 	}

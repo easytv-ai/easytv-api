@@ -79,9 +79,11 @@
 |---|---|---|
 | id | int | |
 | user_id | int | |
+| team_id | int | 0 表示个人空间 |
 | project_id | int | 可 0 |
 | type | string | `image` / `video` / `audio` / `text` / `other`，上传时按 MIME 自动判断 |
-| name | string(200) | 原始文件名 |
+| name | string(200) | 可修改的展示名，上传时为原始文件名 |
+| favorited | bool | 用户资产列表和详情中表示当前用户是否收藏 |
 | url | string(1000) | 可直接访问的地址 |
 | cover_url | string(1000) | 视频资产自动抽帧的封面（OSS 截帧或 ffmpeg，异步写入，可能为空） |
 | storage_key | string(500) | 存储路径（本地 `upload/…`，后续换 OSS 不改契约） |
@@ -89,7 +91,7 @@
 | size | int64 | 字节 |
 | width / height | int | 图片、视频 |
 | duration | float | 秒，音视频 |
-| source | string | `upload` 用户上传 / `generated` 任务产物 |
+| source | string | `upload` 上传 / `import` 跨空间引入 / `generated` 任务产物 / `compose` 成片 / `media` 加工文件 |
 | task_id | int | 产物来源任务 |
 | created_at / deleted_at | int64 | |
 
@@ -209,7 +211,7 @@
 单个源失败只记日志并写进 `last_error`，不影响其他源。删除来源时已同步的提示词保留，只清空它们的 `source_id`。
 
 公开：`GET /prompt?keyword=&tag=&category=&source_id=&page=&page_size=`（仅已上架，不含正文）、
-`GET /prompt/tags`（标签云）、`GET /prompt/sources`（来源筛选项）、`GET /prompt/:id`（含正文，复制次数 +1）。
+`GET /prompt/tags`（标签云）、`GET /prompt/sources`（仅列出至少有一条上架提示词的来源）、`GET /prompt/:id`（含正文，复制次数 +1）。
 
 后台管理：`GET /admin/prompt`（含正文，可按 `status` 过滤）、`POST /admin/prompt`、`PUT /admin/prompt/:id`、
 `DELETE /admin/prompt/:id`；`GET|POST /admin/prompt-source`、`PUT|DELETE /admin/prompt-source/:id`、
@@ -304,12 +306,14 @@
 | PUT | `/user/canvas/:id/chat/:sid` | 覆盖保存标题和消息 | 请求体同新建 |
 | DELETE | `/user/canvas/:id/chat/:sid` | 删除一段对话 | |
 | DELETE | `/user/canvas/:id/chat` | 清空这张画布的对话历史 | `{ deleted }` |
-| GET | `/user/asset` | 资产列表 | `type?, project_id?, source?, keyword?, page, page_size`。`source=generated` 含成片导出，`source=upload` 含跨空间引进的副本。不传 `source` 时不含加工文件（`source=media`：裁切 / 抽帧 / 蒙版） |
+| GET | `/user/asset` | 当前空间的资产列表 | `type?, project_id?, source?, keyword?, favorite?, sort?, page, page_size`，筛选和排序规则见下文 |
+| PUT | `/user/asset/:id` | 重命名当前空间本人的资产 | `{ name }`，去掉首尾空白后 1 到 200 字符，无控制字符。返回 `{ name }`，不移动文件 |
+| POST | `/user/asset/:id/favorite` | 切换本人收藏，可收藏当前团队其他人的素材 | 返回 `{ favorited }`。移入回收站时保留收藏，永久删除时清理 |
 | POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`，可选 `source=media`（加工文件，默认 `upload`）；返回 asset。请求体在解析表单前按 `UPLOAD_MAX_MB` + 1 MB 表单余量限制，超限（按 `Content-Length` 或实际读取量）返回 `文件超过大小限制（单个文件最大 N MB）`，不落盘 |
-| DELETE | `/user/asset/:id` | 进回收站（文件保留 30 天） | |
-| GET | `/user/asset/trash` | 资产回收站 | 分页，可选 `source`（与列表相同；资产页只看 `generated`） |
-| POST | `/user/asset/:id/restore` | 恢复资产 | |
-| DELETE | `/user/asset/:id/purge` | 彻底删除回收站中的资产，文件一并清掉，不可恢复 | |
+| DELETE | `/user/asset/:id` | 移入回收站（文件保留 30 天） | 仅当前空间本人资产 |
+| GET | `/user/asset/trash` | 当前空间本人的回收站 | 分页，可选 `source`，分组与列表相同，不含加工文件 |
+| POST | `/user/asset/:id/restore` | 恢复资产 | 仅当前空间本人已删除的资产 |
+| DELETE | `/user/asset/:id/purge` | 彻底删除回收站中的资产，不可恢复 | 限当前空间本人操作。其他资产仍使用同一地址时保留文件 |
 | POST | `/user/self/mobile` | 绑定 / 换绑手机号 | `{ mobile, code }`，验证码走 `GET /sms/verification`；短信注册账号的 username 同步改为新号 |
 | GET | `/generation/models` | 可用模型（匿名） | 返回 `[{ provider, model, type, label }]` |
 | GET | `/generation/models/detail` | 模型详情（匿名，见 28） | `model?`（兼容 `model_name`）；返回积分定价 + 网关展示元数据 |
@@ -338,6 +342,14 @@
 | GET | `/user/notification` | 站内通知 | `unread=1?`，见 1.9 |
 | POST | `/user/notification/read` | 标记已读 | `{ ids?: [] }` |
 | GET | `/user/asset/:id` | 单个资产 | |
+
+`GET /user/asset` 的筛选与排序
+
+- 不传 `project_id` 时不限项目，传 0 只看未归属项目的素材。
+- 不传 `source` 时排除 `media` 加工文件。`source=generated` 含成片导出，`source=upload` 含跨空间引入的副本。
+- `keyword` 匹配素材名、当前空间的项目名和当前空间本人任务的提示词。
+- `favorite=1` 只看本人在当前空间收藏的素材。
+- `sort` 支持 `newest`（默认）、`oldest`、`largest`、`smallest`，分别按创建时间倒序、正序或文件大小倒序、正序排列。
 
 ### 2.2 公开
 
@@ -458,7 +470,7 @@
 | web `/canvas?id=` | `GET /user/canvas/:id`、`PUT /user/canvas/:id`（自动保存；Ctrl+S / 保存按钮带 `snapshot: true`）、无 id 首次保存走 `POST /user/canvas`；「历史」按钮 `GET /user/canvas/:id/versions` + `POST …/versions/:vid/restore` |
 | web 画布对话栏 | `GET /generation/models`（能力列表、文本模型）、`POST /user/task`（type=text）+ 轮询 `GET /user/task/:id`；会话与历史走 `GET/POST/PUT/DELETE /user/canvas/:id/chat`（见上表），按当前用户和画布保存 |
 | web `/settings` 我的作品 | `GET /user/work`（含 status / remark）、`PUT /user/work/:id`（status 1/2）、`DELETE /user/work/:id` |
-| web `/assets` | `GET /user/asset`、`POST /user/asset/upload`、`DELETE /user/asset/:id` |
+| web `/assets` | `GET /user/asset`、`POST /user/asset/upload`、`PUT/DELETE /user/asset/:id`、`POST /user/asset/:id/favorite`、`GET /user/asset/trash` |
 | web 画布 Inspector「生成」 | `GET /generation/models` → `POST /user/task` → 轮询 `GET /user/task/:id` → 结果写回节点 |
 | web `/studio` 信息流、`/watch/:id` | `GET /work`、`GET /work/:id`、`GET /category?scope=work`、`POST /user/work/:id/report` |
 | web `/agent` Skill / 收藏 / 我的 | `GET /skill`（附 favorited）、`GET /user/skill/favorites`、`GET/POST/PUT/DELETE /user/skill`、`POST /user/skill/:id/favorite`；「加入创作台」跳 `/canvas?skill=&prompt=&asset=`，画布用 `GET /skill/:id` 的模板生成文本节点、`GET /user/asset/:id` 放素材节点 |
@@ -1300,6 +1312,7 @@ worker 每轮：
 
 ### 14.1 素材引用与安全删除
 
+- 查询引用、单条及批量删除、恢复和彻底删除仅限当前空间本人的资产。批量操作把其他空间和其他用户的资产归入 `missing`。
 - `GET /user/asset/:id/refs` → `{ refs: [{ type: canvas|subject|work|timeline, id, name, node_ids? }] }`，最多 20 处。画布按节点数据里任意 `assetId / asset_id / *AssetId` 键精确匹配（含 refItems、导演台场景），主体看封面与参考图，作品看成片资产，时间线看换上的候选。不维护引用表，按用户范围 LIKE 粗筛后解析 JSON 确认。
 - `DELETE /user/asset/:id`：仍有引用时返回 `success=false`，message「该素材正在被 N 张画布、M 个主体… 使用，删除后这些地方会失效」，`data={ reason: 'in_use', refs }`；确认后带 `?force=1` 再删。前端资产页据此二次确认并列出引用。
 - `POST /user/asset/delete`：多选进回收站，`{ ids, force? }`，一次最多 100 条，只删上传者本人的。`force` 缺省时，没被引用的放进 `trashed` 并软删，正在使用的留在 `in_use`（`{ id, name, refs }`，不删），不是本人的放进 `missing`。确认后对 `in_use` 的 id 再请求一次并带 `force: true`。

@@ -261,6 +261,13 @@ func GetPromptSources(enabledOnly bool) (list []*PromptSource, err error) {
 	return list, err
 }
 
+// GetPublicPromptSources 只展示有已上架提示词的来源，与同步开关和上次抓取数量无关。
+func GetPublicPromptSources() (list []*PromptSource, err error) {
+	published := DB.Model(&Prompt{}).Select("source_id").Where("status = ?", PromptStatusOn)
+	err = DB.Select("id, name, tag").Where("id IN (?)", published).Order("id asc").Find(&list).Error
+	return list, err
+}
+
 // MarkPromptSourceSynced 回写同步结果。
 func MarkPromptSourceSynced(id, count int, errMsg string) {
 	DB.Model(&PromptSource{}).Where("id = ?", id).Updates(map[string]any{

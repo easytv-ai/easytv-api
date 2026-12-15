@@ -172,6 +172,8 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/asset/import", controller.ImportMyAssets) // 跨空间引入（API.md 36.1）
 				selfRoute.POST("/asset/delete", controller.TrashMyAssets)  // 多选进回收站
 				selfRoute.GET("/asset/:id", controller.GetMyAsset)
+				selfRoute.PUT("/asset/:id", controller.RenameMyAsset)
+				selfRoute.POST("/asset/:id/favorite", controller.ToggleAssetFavorite)
 				selfRoute.GET("/asset/:id/refs", controller.GetMyAssetRefs)
 				selfRoute.POST("/asset/:id/extend", middleware.UserCriticalRateLimit("task"), controller.ExtendMyAsset)
 				selfRoute.POST("/asset/:id/upscale", middleware.UserCriticalRateLimit("task"), controller.UpscaleMyTask)

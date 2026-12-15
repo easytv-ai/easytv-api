@@ -144,7 +144,7 @@ func reviveMedia(owners []int, ids map[int]struct{}) {
 	for _, a := range assets {
 		for _, scope := range scopes {
 			if scope.owns(a) {
-				_ = model.RestoreAsset(a.UserId, a.Id)
+				_ = model.RestoreAsset(a.UserId, a.TeamId, a.Id)
 				break
 			}
 		}
@@ -232,7 +232,7 @@ func ReleaseMediaAssets(ownerUserId int, ids []int) {
 		if mediaStillUsed(ownerUserId, a) {
 			continue
 		}
-		_ = model.DeleteUserAsset(a.UserId, a.Id)
+		_ = model.DeleteUserAsset(a.UserId, a.TeamId, a.Id)
 	}
 }
 

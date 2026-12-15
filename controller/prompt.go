@@ -72,7 +72,7 @@ func GetPublicPrompt(c *gin.Context) {
 
 // GetPublicPromptSources 前台来源筛选项（GET /prompt/sources），只给 id 和名字。
 func GetPublicPromptSources(c *gin.Context) {
-	list, err := model.GetPromptSources(false)
+	list, err := model.GetPublicPromptSources()
 	if err != nil {
 		respondModelError(c, err, "查询失败")
 		return

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"easytv-api/common"
 	"easytv-api/model"
@@ -17,18 +19,27 @@ import (
 
 // ===== 资产（用户侧）=====
 
-// GetMyAssets 资产列表（GET /user/asset?type=&project_id=&source=&keyword=）。
+// GetMyAssets 资产列表（GET /user/asset?type=&project_id=&source=&keyword=&favorite=&sort=）。
 // 按请求空间（API.md 20）：个人空间只列自己 team_id=0 的资产；团队空间列该团队的全部资产（不分上传者）。
 func GetMyAssets(c *gin.Context) {
 	filter := model.AssetFilter{
 		UserId:    c.GetInt("id"),
 		Space:     true,
 		TeamId:    teamIdOf(c),
-		ProjectId: queryInt(c, "project_id", 0),
+		Favorite:  c.Query("favorite") == "1",
+		Sort:      strings.TrimSpace(c.Query("sort")),
 		Type:      strings.TrimSpace(c.Query("type")),
 		Source:    strings.TrimSpace(c.Query("source")),
 		Keyword:   strings.TrimSpace(c.Query("keyword")),
 		OmitMedia: strings.TrimSpace(c.Query("source")) == "",
+	}
+	if strings.TrimSpace(c.Query("project_id")) != "" {
+		filter.ProjectId = queryInt(c, "project_id", -1)
+		if filter.ProjectId < 0 {
+			common.ApiErrorMsg(c, "无效的项目 ID")
+			return
+		}
+		filter.Unassigned = filter.ProjectId == 0
 	}
 	if filter.Type != "" && !model.IsValidAssetType(filter.Type) {
 		common.ApiErrorMsg(c, "无效的资产类型")
@@ -169,7 +180,44 @@ func UploadAsset(c *gin.Context) {
 	common.ApiSuccess(c, asset)
 }
 
-// DeleteMyAsset 删除资产（DELETE /user/asset/:id），同时移除本地文件。
+// RenameMyAsset 只修改展示名，不移动存储文件。
+func RenameMyAsset(c *gin.Context) {
+	id := paramInt(c, "id")
+	var req struct {
+		Name string `json:"name"`
+	}
+	if id == 0 || c.ShouldBindJSON(&req) != nil {
+		common.ApiErrorMsg(c, "无效的参数")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || utf8.RuneCountInString(name) > 200 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		common.ApiErrorMsg(c, "请输入 1 到 200 个字符的素材名称")
+		return
+	}
+	if err := model.RenameAsset(c.GetInt("id"), teamIdOf(c), id, name); err != nil {
+		respondModelError(c, err, "重命名失败")
+		return
+	}
+	common.ApiSuccess(c, gin.H{"name": name})
+}
+
+// ToggleAssetFavorite 收藏归个人，允许收藏当前团队空间里队友的素材。
+func ToggleAssetFavorite(c *gin.Context) {
+	id := paramInt(c, "id")
+	if id == 0 {
+		common.ApiErrorMsg(c, "无效的资产 ID")
+		return
+	}
+	favorited, err := model.ToggleAssetFavorite(c.GetInt("id"), teamIdOf(c), id)
+	if err != nil {
+		respondModelError(c, err, "更新收藏失败")
+		return
+	}
+	common.ApiSuccess(c, gin.H{"favorited": favorited})
+}
+
+// DeleteMyAsset 仅将当前空间本人拥有的资产移入回收站。
 func DeleteMyAsset(c *gin.Context) {
 	userId := c.GetInt("id")
 	id := paramInt(c, "id")
@@ -177,8 +225,8 @@ func DeleteMyAsset(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的资产 ID")
 		return
 	}
-	asset, err := model.GetUserAsset(userId, id)
-	if err != nil {
+	teamId := teamIdOf(c)
+	if err := model.RequireOwnedSpaceAsset(userId, teamId, id); err != nil {
 		respondModelError(c, err, "查询失败")
 		return
 	}
@@ -189,12 +237,11 @@ func DeleteMyAsset(c *gin.Context) {
 			return
 		}
 	}
-	if err := model.DeleteUserAsset(userId, id); err != nil {
+	if err := model.DeleteUserAsset(userId, teamId, id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
 	// 进回收站，文件保留 30 天由后台任务清理，以便恢复
-	_ = asset
 	common.ApiSuccess(c, nil)
 }
 
@@ -238,7 +285,12 @@ func TrashMyAssets(c *gin.Context) {
 		return
 	}
 	userId := c.GetInt("id")
-	owned := model.GetUserAssetsByIds(userId, ids)
+	teamId := teamIdOf(c)
+	owned, err := model.GetOwnedSpaceAssets(userId, teamId, ids)
+	if err != nil {
+		respondModelError(c, err, "查询失败")
+		return
+	}
 	missing := []int{}
 	free := []int{}
 	inUse := []gin.H{}
@@ -256,7 +308,7 @@ func TrashMyAssets(c *gin.Context) {
 		}
 		free = append(free, asset.Id)
 	}
-	if err := model.DeleteUserAssets(userId, free); err != nil {
+	if err := model.DeleteUserAssets(userId, teamId, free); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
@@ -265,7 +317,7 @@ func TrashMyAssets(c *gin.Context) {
 
 // GetMyTrashAssets 资产回收站（GET /user/asset/trash?source=）。
 func GetMyTrashAssets(c *gin.Context) {
-	list, total, err := model.GetUserTrashAssets(c.GetInt("id"), strings.TrimSpace(c.Query("source")), parsePageInfo(c))
+	list, total, err := model.GetUserTrashAssets(c.GetInt("id"), teamIdOf(c), strings.TrimSpace(c.Query("source")), parsePageInfo(c))
 	if err != nil {
 		respondModelError(c, err, "查询失败")
 		return
@@ -280,7 +332,7 @@ func PurgeMyAsset(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的资产 ID")
 		return
 	}
-	key, err := model.PurgeUserAsset(c.GetInt("id"), id)
+	key, err := model.PurgeUserAsset(c.GetInt("id"), teamIdOf(c), id)
 	if err != nil {
 		respondModelError(c, err, "删除失败")
 		return
@@ -297,7 +349,7 @@ func RestoreMyAsset(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的资产 ID")
 		return
 	}
-	if err := model.RestoreAsset(c.GetInt("id"), id); err != nil {
+	if err := model.RestoreAsset(c.GetInt("id"), teamIdOf(c), id); err != nil {
 		respondModelError(c, err, "恢复失败")
 		return
 	}
@@ -332,6 +384,10 @@ func GetMyAsset(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
+	if err := model.AttachAssetFavorites(c.GetInt("id"), []*model.Asset{asset}); err != nil {
+		respondModelError(c, err, "查询失败")
+		return
+	}
 	common.ApiSuccess(c, asset)
 }
 
@@ -339,7 +395,7 @@ func GetMyAsset(c *gin.Context) {
 func GetMyAssetRefs(c *gin.Context) {
 	userId := c.GetInt("id")
 	id := paramInt(c, "id")
-	if _, err := model.GetUserAsset(userId, id); err != nil {
+	if err := model.RequireOwnedSpaceAsset(userId, teamIdOf(c), id); err != nil {
 		respondModelError(c, err, "查询失败")
 		return
 	}
