@@ -81,6 +81,7 @@ type AgentLoopInput struct {
 	TeamId       int
 	Model        string // 文本模型
 	Question     string
+	Industry     string
 	SkillTitle   string // 选中技能的名字；与 SkillGuide 都空时提示词不加【当前技能】
 	SkillGuide   string // 技能手册（已截断）
 	Images       []*model.Asset
@@ -202,7 +203,7 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 			prompt := BuildAgentPrompt(AgentPromptInput{
 				Mode: in.Mode, Kinds: AgentKindSchemas(), Models: agentCatalogHints(in.Catalog),
 				Templates: templates, Canvas: AgentCanvasText(in.Nodes, in.LastTasks), History: in.History,
-				Question: in.Question, SkillTitle: in.SkillTitle, SkillGuide: in.SkillGuide,
+				Question: in.Question, Industry: in.Industry, SkillTitle: in.SkillTitle, SkillGuide: in.SkillGuide,
 				HasImages: seeImages,
 				Issues:    issues, ToolFeed: toolFeed, Round: round, MaxRounds: maxRounds,
 				Knowledge: chatKnowledgeFromSetting(), Facts: in.Facts,
@@ -451,7 +452,8 @@ type AgentParams struct {
 	PlanBytes  int            `json:"plan_bytes"`
 	RoundsUsed int            `json:"rounds_used"`
 	// Free 创建时是否命中免积分对话开关（契约第 7 条）：一次落库，之后运营翻转开关不影响在途任务。
-	Free bool `json:"free,omitempty"`
+	Free     bool   `json:"free,omitempty"`
+	Industry string `json:"industry,omitempty"` // 创建任务时的行业指引快照
 	// SkillTitle / SkillGuide 用户这次选中的技能。空则提示词不出现【当前技能】。
 	// 老任务没有这两字段，按空读，回放时提示词与当时没选技能一样。
 	SkillTitle string `json:"skill_title,omitempty"`
@@ -469,12 +471,13 @@ type agentTaskParams struct {
 
 // AgentRequest POST /user/canvas/:id/agent 请求体。
 type AgentRequest struct {
-	Question  string       `json:"question"`
-	Mode      string       `json:"mode"` // generate / patch，缺省 patch
-	Model     string       `json:"model"`
-	Nodes     []AssistNode `json:"nodes"`
-	History   []AssistTurn `json:"history"`
-	MaxRounds int          `json:"max_rounds"`
+	IndustryID int          `json:"industry_id"`
+	Question   string       `json:"question"`
+	Mode       string       `json:"mode"` // generate / patch，缺省 patch
+	Model      string       `json:"model"`
+	Nodes      []AssistNode `json:"nodes"`
+	History    []AssistTurn `json:"history"`
+	MaxRounds  int          `json:"max_rounds"`
 	// SkillId 选中的一个技能。SkillIds 可带多个，选一个加一个。都空表示没选。
 	SkillId  int   `json:"skill_id"`
 	SkillIds []int `json:"skill_ids"`
@@ -738,8 +741,23 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	if question == "" {
 		return nil, nil, errors.New("请输入问题")
 	}
-	if len([]rune(question)) > assistMaxQuestion {
-		return nil, nil, fmt.Errorf("问题太长了，最多 %d 字", assistMaxQuestion)
+	industry := ""
+	limit := assistMaxQuestion
+	if req.IndustryID > 0 {
+		row, err := model.ActiveIndustry(req.IndustryID)
+		if err != nil {
+			return nil, nil, errors.New("创作行业已不可用，请重新选择")
+		}
+		industry = industryContext(row)
+		if strings.TrimSpace(req.Model) == "" {
+			req.Model = row.TextModel
+		}
+		if row.InputKind == "script" {
+			limit = 6000
+		}
+	}
+	if len([]rune(question)) > limit {
+		return nil, nil, fmt.Errorf("问题太长了，最多 %d 字", limit)
 	}
 	skillIds := req.SkillIds
 	if len(skillIds) == 0 && req.SkillId > 0 {
@@ -781,7 +799,8 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 		videoModel = agentConfiguredMediaModel(model.TaskTypeVideo)
 	}
 	prompt := BuildAgentPrompt(AgentPromptInput{
-		Mode: mode, Kinds: AgentKindSchemas(), Models: agentCatalogHints(DBModelCatalog{}),
+		Industry: industry,
+		Mode:     mode, Kinds: AgentKindSchemas(), Models: agentCatalogHints(DBModelCatalog{}),
 		Canvas: AgentCanvasText(nodes, agentNodeRecords(last)), History: history,
 		Question: question, SkillTitle: skillTitle, SkillGuide: skillGuide,
 		HasImages: len(imageIds) > 0,
@@ -794,7 +813,7 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	params := agentTaskParams{Agent: &AgentParams{
 		Question: question, Mode: mode, MaxRounds: maxRounds,
 		Nodes: agentNodeRefs(nodes, last), History: history,
-		Free: freeChat, SkillTitle: skillTitle, SkillGuide: skillGuide, ImageIds: imageIds,
+		Free: freeChat, Industry: industry, SkillTitle: skillTitle, SkillGuide: skillGuide, ImageIds: imageIds,
 		ImageModel: imageModel, VideoModel: videoModel,
 	}}
 	raw, _ := json.Marshal(params)
@@ -889,6 +908,7 @@ func NewAgentRetryTask(userId int, cv *model.Canvas, src *model.GenerationTask, 
 		Question: srcParams.Agent.Question, Mode: mode, MaxRounds: rounds, RetryOf: src.Id,
 		Nodes: srcParams.Agent.Nodes, History: history,
 		Free:       setting.IsChatFreeEnabled(),
+		Industry:   srcParams.Agent.Industry,
 		SkillTitle: srcParams.Agent.SkillTitle,
 		SkillGuide: srcParams.Agent.SkillGuide,
 		ImageIds:   srcParams.Agent.ImageIds,
@@ -987,7 +1007,7 @@ func RunAgentLoop(task *model.GenerationTask, chatter AgentChatter) {
 	isMember := IsMemberForPricing(task.UserId, task.TeamId)
 	in := AgentLoopInput{
 		UserId: task.UserId, TeamId: task.TeamId, Model: task.Model, Question: ap.Question,
-		SkillTitle: ap.SkillTitle, SkillGuide: ap.SkillGuide,
+		Industry: ap.Industry, SkillTitle: ap.SkillTitle, SkillGuide: ap.SkillGuide,
 		ImageModel: ap.ImageModel, VideoModel: ap.VideoModel,
 		Images: agentImageAssets(task.UserId, ap.ImageIds), Mode: mode,
 		MaxRounds: maxRounds, RoundTimeout: setting.GetAgentRoundTimeout(), TotalTimeout: setting.GetAgentTotalTimeout(),

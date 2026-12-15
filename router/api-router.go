@@ -79,6 +79,8 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/share/canvas/:token", middleware.TryUserAuth(), controller.GetSharedCanvas)
 		apiRouter.GET("/comment/:id/replies", middleware.TryUserAuth(), controller.GetCommentReplies)
 		apiRouter.GET("/banner", controller.GetPublicBanners)
+		apiRouter.GET("/industry", controller.GetIndustries)
+		apiRouter.GET("/industry/:id/skills", controller.GetIndustrySkills)
 		apiRouter.GET("/category", controller.GetPublicCategories)
 		apiRouter.GET("/notice", controller.GetPublicNotices)
 		apiRouter.GET("/notice/:id", controller.GetPublicNotice)

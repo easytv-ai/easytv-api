@@ -113,6 +113,7 @@ func migrateDB() error {
 		&SkillFavorite{},
 		&Notification{},
 		&UserNotificationPref{},
+		&Industry{},
 		&Category{},
 		&Prompt{},
 		&PromptSource{},
@@ -165,6 +166,9 @@ func migrateDB() error {
 		&AIChatUsage{},
 		&UserPreference{},
 	); err != nil {
+		return err
+	}
+	if err := seedIndustries(); err != nil {
 		return err
 	}
 	if err := backfillRechargeInvoiceable(); err != nil {

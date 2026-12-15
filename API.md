@@ -250,6 +250,14 @@
 
 同一 scope 内名称唯一。删除分类不影响已使用该名称的作品 / 技能。公开：`GET /category?scope=work|skill`（仅启用，按 sort_order 升序，不分页）。
 
+#### 首页创作行业（industry）
+
+- `GET /industry` 公开启用项，按 sort_order、id 升序。首项为默认行业。空列表时隐藏行业栏。公开响应不含行业指引和内部关联名单。
+- `GET /industry/:id/skills` 按手选顺序返回最多四个公开技能，过滤未上架和私有技能。指定 skill_category 时按分类补位。两者均为空则取全站推荐。
+- `GET /admin/industry` 返回全部行业（items、total）。`POST /admin/industry` 新建，`PUT /admin/industry/:id` 全量保存。status 为 1 启用、2 停用。首次迁移空表时写入七个默认行业。
+
+配置包括 name、title、icon、background、sort_order、input_kind（image、script、audio、video）、placeholder、text_model、ratio、guide（最多 2000 字）、skill_ids（最多四个，按顺序）、skill_category、work_category 和 tools（remake、canvas、edit 的有序子集）。平台指定的 AgentModel 优先，其次为请求指定的模型，自动模式使用行业默认模型，无可用配置时沿用平台兜底模型。画幅作为规划建议。技能和成片分类按名称匹配。
+
 ### 1.8 work_report 作品举报（社区审核）
 
 | 字段 | 类型 | 说明 |
@@ -2308,7 +2316,8 @@ L1 智能引用、L2 Slash 快捷入口全在前端，不动接口；L3 工作�
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `question` | 是 | ≤ 1000 字（沿用 assist 上限） |
+| `question` | 是 | 通常 ≤ 1000 字，剧本行业 ≤ 6000 字 |
+| `industry_id` | 否 | 启用的创作行业 ID，服务端加载行业指引并与技能一起用于规划，重试沿用原任务指引 |
 | `mode` | 否 | `generate`（从零搭图）/ `patch`（改现有画布）；缺省或非法按 `patch`。前端口径见 `agentModeFor`：画布为空、或用户在对话栏打开了「从零搭图」→ `generate`，否则 `patch`（只按「画布是否为空」判定的话，画布上随便留一个节点就再也搭不出整张图） |
 | `model` | 否 | 规划用文本模型；**后台配置了 `AgentModel` 时以后台为准，这里传的值不生效**（兼容保留）；未配 → 本字段 → 第一个已定价文本模型 |
 | `nodes` | 否 | 画布上下文（选区 + 上下游摘要），最多 40 条；服务端会补节点上次生成的真实记录 |
