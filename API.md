@@ -335,6 +335,8 @@
 | POST | `/user/comment/:id/report` | 举报评论 | `{ reason, content? }` |
 | GET | `/user/skill` | 我的私有 Skill | `keyword?` |
 | POST / PUT / DELETE | `/user/skill`、`/user/skill/:id` | 新建 / 修改 / 删除私有 Skill | `{ title, prompt, description?, category?, cover_url?, scene?, howto?, output?, canvas_id? }`，prompt 中 `{{prompt}}` 为灵感占位；`canvas_id` 把该画布（去敏后的 graph）存为模板，传 0 清除 |
+| POST | `/user/skill/distill` | 从 1–5 个参考视频蒸馏技能草稿（不落库） | `{ asset_ids, frame_ids? }`。`frame_ids` 为浏览器 ffmpeg 抽出的关键帧图片资产；有则服务端不再跑 ffmpeg。走看图模型，返回 `{ title, description, category, guide, cover_url?, video_url? }`，成功按文本模型扣积分 |
+| POST | `/user/skill/import` | 从 SKILL.md / ZIP 导入技能草稿（不落库） | multipart `file`，≤50MB；ZIP 须含 `SKILL.md`，返回同上（无封面 / 示例视频） |
 | GET | `/user/skill/:id` | 我的 Skill 详情（含 `graph`），官方已上架技能也可读 | |
 | GET | `/user/skill/favorites` | 我的收藏 | `keyword? / category?` |
 | POST | `/user/skill/:id/favorite` | 收藏 / 取消收藏（切换） | 返回 `{ favorited, stars }` |

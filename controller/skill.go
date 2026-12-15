@@ -2,6 +2,8 @@ package controller
 
 import (
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 
 	"easytv-api/common"
@@ -324,6 +326,61 @@ func CreateMySkill(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, s)
+}
+
+// DistillMySkill 从参考视频蒸馏技能草稿（POST /user/skill/distill）。
+// 不落库；前端拿到预填后再走 POST /user/skill 保存。
+func DistillMySkill(c *gin.Context) {
+	var req struct {
+		AssetIds []int `json:"asset_ids"`
+		FrameIds []int `json:"frame_ids"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorMsg(c, "无效的参数")
+		return
+	}
+	draft, err := service.DistillSkillFromVideos(c.Request.Context(), c.GetInt("id"), teamIdOf(c), req.AssetIds, req.FrameIds)
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	common.ApiSuccess(c, draft)
+}
+
+// ImportMySkill 从 SKILL.md / ZIP 导入技能草稿（POST /user/skill/import，multipart 字段 file）。
+func ImportMySkill(c *gin.Context) {
+	limit := int64(service.SkillImportMaxBytes + uploadFormOverhead)
+	if c.Request.ContentLength > limit {
+		common.ApiErrorMsg(c, "Skill 文件不能超过 50MB")
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+	file, header, err := c.Request.FormFile("file")
+	if err != nil {
+		if isBodyTooLarge(err) {
+			common.ApiErrorMsg(c, "Skill 文件不能超过 50MB")
+			return
+		}
+		common.ApiErrorMsg(c, "请上传 ZIP 或 Markdown 文件")
+		return
+	}
+	defer file.Close()
+	if header.Size > service.SkillImportMaxBytes {
+		common.ApiErrorMsg(c, "Skill 文件不能超过 50MB")
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(file, service.SkillImportMaxBytes+1))
+	if err != nil {
+		common.ApiErrorMsg(c, "读取文件失败")
+		return
+	}
+	draft, err := service.ParseSkillPackage(header.Filename, data)
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	service.NormalizeSkillDraftCategory(draft)
+	common.ApiSuccess(c, draft)
 }
 
 // UpdateMySkill 修改私有 Skill（PUT /user/skill/:id）。
