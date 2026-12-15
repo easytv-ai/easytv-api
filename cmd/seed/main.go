@@ -152,22 +152,22 @@ var skills = []skill{
 }
 
 var skillCovers = map[string]string{
-	"/viral-remake":        "/images/skills/viral-remake.jpg",
-	"/cinema-lens":         "/images/skills/cinema-lens.jpg",
-	"/storyboard-script":   "/images/skills/storyboard.jpg",
-	"/female-short-drama":  "/images/skills/short-drama.jpg",
-	"/cinematic-still":     "/images/skills/cinematic-still.jpg",
-	"/story-tvc":           "/images/skills/tvc.jpg",
-	"/casting":             "/images/skills/casting.jpg",
-	"/micro-expression":    "/images/skills/expression.jpg",
-	"/pop-mv":              "/images/skills/pop-mv.jpg",
-	"/commerce-drama":      "/images/skills/commerce-drama.jpg",
-	"/ad-styles":           "/images/skills/ad-styles.jpg",
-	"/product-flight":      "/images/skills/product-flight.jpg",
-	"/beauty-still":        "/images/skills/beauty.jpg",
-	"/film-within-film":    "/images/skills/film-in-film.jpg",
-	"/selling-point-video": "/images/skills/selling-point.jpg",
-	"/daily-outfit":        "/images/skills/outfit.jpg",
+	"/viral-remake":        "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317907827LDQCm0.jpg",
+	"/cinema-lens":         "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317908757wFBFXE.jpg",
+	"/storyboard-script":   "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317909105EJjebS.jpg",
+	"/female-short-drama":  "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317909427jLLi3O.jpg",
+	"/cinematic-still":     "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317909705xrrEw5.jpg",
+	"/story-tvc":           "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317910024bCtpTR.jpg",
+	"/casting":             "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317910353s4cqhs.jpg",
+	"/micro-expression":    "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317910688prOtRP.jpg",
+	"/pop-mv":              "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317910968HEA7uE.jpg",
+	"/commerce-drama":      "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317911292Vjl5oa.jpg",
+	"/ad-styles":           "https://tv-oss.easyapi.com/easytv/2026/12/15/17973179116179EMv8y.jpg",
+	"/product-flight":      "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317911906QHRDEh.jpg",
+	"/beauty-still":        "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317912203MthpJS.jpg",
+	"/film-within-film":    "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317912527zAOAk1.jpg",
+	"/selling-point-video": "https://tv-oss.easyapi.com/easytv/2026/12/15/17973179128445tDKJV.jpg",
+	"/daily-outfit":        "https://tv-oss.easyapi.com/easytv/2026/12/15/1797317913175TKGoRr.jpg",
 }
 
 var coverVideo = map[string]string{
