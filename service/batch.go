@@ -128,6 +128,10 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 			}
 		}
 		inputsJSON, _ := json.Marshal(it.Inputs)
+		// 预算估价与实际提交（StartTask）同口径
+		if it.Type == model.TaskTypeAudio {
+			params = WithAudioDuration(params, it.Prompt)
+		}
 		points, _, err := EstimateTaskPointsWithInputs(it.Type, it.Model, params, string(inputsJSON), isMember)
 		if err != nil {
 			if errors.Is(err, model.ErrNotFound) {

@@ -411,7 +411,7 @@ func runComposeJob(j *model.ComposeJob) {
 		asset.Size = st.Size()
 	}
 	if err := asset.Insert(); err != nil {
-		_ = DefaultStorage.Remove(key)
+		RemoveStored(key)
 		finishComposeFail(j, "写入资产失败")
 		return
 	}

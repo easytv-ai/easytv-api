@@ -68,13 +68,13 @@ func authHelper(c *gin.Context, minRole int) {
 		c.Abort()
 		return
 	case authErr != nil:
-		common.ApiErrorMsg(c, "无效的登录凭证")
+		common.ApiErrorCode(c, "无效的登录凭证", "invalid_token")
 		recordAdminAccessDenied(c, minRole, "invalid_token", nil)
 		c.Abort()
 		return
 	case auth == nil:
 		// 未提供 token
-		common.ApiErrorMsg(c, "未登录或登录已过期")
+		common.ApiErrorCode(c, "未登录或登录已过期", "not_logged_in")
 		recordAdminAccessDenied(c, minRole, "not_logged_in", nil)
 		c.Abort()
 		return
@@ -83,32 +83,32 @@ func authHelper(c *gin.Context, minRole int) {
 	// EasyTV-User 头校验（与前端 auth-user.ts 对齐）
 	apiUserIdStr := getEasyTVUserHeader(c)
 	if apiUserIdStr == "" {
-		common.ApiErrorMsg(c, "未提供用户标识（EasyTV-User 头）")
+		common.ApiErrorCode(c, "未提供用户标识（EasyTV-User 头）", "user_header_missing")
 		recordAdminAccessDenied(c, minRole, "user_header_missing", auth)
 		c.Abort()
 		return
 	}
 	apiUserId, err := strconv.Atoi(apiUserIdStr)
 	if err != nil {
-		common.ApiErrorMsg(c, "用户标识格式错误")
+		common.ApiErrorCode(c, "用户标识格式错误", "user_header_invalid")
 		recordAdminAccessDenied(c, minRole, "user_header_invalid", auth)
 		c.Abort()
 		return
 	}
 	if auth.id != apiUserId {
-		common.ApiErrorMsg(c, "用户标识与登录凭证不匹配")
+		common.ApiErrorCode(c, "用户标识与登录凭证不匹配", "user_mismatch")
 		recordAdminAccessDenied(c, minRole, "user_mismatch", auth)
 		c.Abort()
 		return
 	}
 	if auth.status == constant.UserStatusDisabled {
-		common.ApiErrorMsg(c, "账号已被禁用")
+		common.ApiErrorCode(c, "账号已被禁用", "user_disabled")
 		recordAdminAccessDenied(c, minRole, "user_disabled", auth)
 		c.Abort()
 		return
 	}
 	if auth.role < minRole {
-		common.ApiErrorMsg(c, "权限不足")
+		common.ApiErrorCode(c, "权限不足", "insufficient_role")
 		recordAdminAccessDenied(c, minRole, "insufficient_role", auth)
 		c.Abort()
 		return

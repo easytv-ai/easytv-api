@@ -93,7 +93,8 @@ func rankPeriod(c *gin.Context) string {
 // GetWorkRank GET /rank/works?period=
 func GetWorkRank(c *gin.Context) {
 	period := rankPeriod(c)
-	rows := model.GetWorkRank(period, 20)
+	lang := service.NormalizeWorkLang(c.Query("lang"))
+	rows := model.GetWorkRank(period, 20, lang)
 	model.AttachLiked(c.GetInt("id"), worksOfRank(rows))
 	common.ApiSuccess(c, gin.H{"period": period, "items": rows})
 }

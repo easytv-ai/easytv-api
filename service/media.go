@@ -492,9 +492,7 @@ func setMediaProgress(j *model.MediaJob, p int) {
 // discardMediaAssets 回滚已经落库的产物（含存储里的文件）。
 func discardMediaAssets(list []*model.Asset) {
 	for _, a := range list {
-		if a.StorageKey != "" && DefaultStorage != nil {
-			_ = DefaultStorage.Remove(a.StorageKey)
-		}
+		RemoveStored(a.StorageKey)
 		_ = model.DB.Unscoped().Delete(&model.Asset{}, a.Id).Error
 	}
 }

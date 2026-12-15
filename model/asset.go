@@ -375,7 +375,7 @@ func PurgeTrashedAssetsBefore(cutoff int64) ([]string, error) {
 		if err := DB.Unscoped().Delete(a).Error; err != nil {
 			return keys, err
 		}
-		// 还有别的（未删除）资产行指向同一地址——跨空间引入的副本（API.md 36.1）——文件要留着
+		// 还有别的资产行指向同一地址——跨空间引入的副本（API.md 36.1），在回收站里的也算——文件要留着
 		if a.StorageKey != "" && !assetUrlStillReferenced(a.Url, a.Id) {
 			keys = append(keys, a.StorageKey)
 		}
@@ -383,13 +383,14 @@ func PurgeTrashedAssetsBefore(cutoff int64) ([]string, error) {
 	return keys, nil
 }
 
-// assetUrlStillReferenced 除 exceptId 外是否还有未删除的资产行用着这个地址。
+// assetUrlStillReferenced 除 exceptId 外是否还有资产行用着这个地址。
+// 回收站里的行也算：它还能被恢复，文件删了恢复回来就是裂图。
 func assetUrlStillReferenced(url string, exceptId int) bool {
 	if url == "" {
 		return false
 	}
 	var n int64
-	DB.Model(&Asset{}).Where("url = ? AND id <> ?", url, exceptId).Count(&n)
+	DB.Unscoped().Model(&Asset{}).Where("url = ? AND id <> ?", url, exceptId).Count(&n)
 	return n > 0
 }
 

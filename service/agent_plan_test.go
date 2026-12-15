@@ -169,6 +169,23 @@ func TestParseAgentReplyAddNodeCarriesNewFields(t *testing.T) {
 	}
 }
 
+// TestParseAgentReplyUpdatePromptKeepsFrame 提示词没变但带了画幅时不能丢掉，否则左侧卡片还是旧比例。
+func TestParseAgentReplyUpdatePromptKeepsFrame(t *testing.T) {
+	raw := `{"reply":"改成横屏","changes":[
+		{"action":"update_prompt","node_id":"n2","prompt":"一只橘猫","params":{"ratio":"16:9","junk":1}},
+		{"action":"update_prompt","node_id":"n3","prompt":"雨夜横屏","params":{"ratio":"16:9","duration":10}}]}`
+	res := agentParse(t, raw)
+	if len(res.Changes) != 2 || res.Dropped != 0 {
+		t.Fatalf("Changes=%+v Dropped=%d", res.Changes, res.Dropped)
+	}
+	if res.Changes[0].Params["ratio"] != "16:9" || res.Changes[0].Params["junk"] != nil {
+		t.Fatalf("图片画幅没留下：%+v", res.Changes[0].Params)
+	}
+	if res.Changes[1].Params["ratio"] != "16:9" || res.Changes[1].Params["duration"] != float64(10) {
+		t.Fatalf("视频参数没留下：%+v", res.Changes[1].Params)
+	}
+}
+
 // TestParseAgentReplyDropsBadSmallChanges 引用不存在节点 / 空提示词等小改直接丢。
 func TestParseAgentReplyDropsBadSmallChanges(t *testing.T) {
 	raw := `{"reply":"改","changes":[
@@ -228,6 +245,24 @@ func TestBuildAgentPlanRefTokenLeft(t *testing.T) {
 	}
 	if plan.Validate.OK || len(plan.Changes) != 0 {
 		t.Fatalf("带占位符的图必须整条丢弃：ok=%v changes=%d", plan.Validate.OK, len(plan.Changes))
+	}
+}
+
+// TestParseAgentAsk 选择题随计划返回；带了画布改动时不把选项一起交出去。
+func TestParseAgentAsk(t *testing.T) {
+	raw := `{"reply":"画布上已经有那支咖啡短片，参数还在等你确认。","changes":[],"ask":{"question":"这次是想怎么处理？","options":["就在咖啡这支上改，我把要改的点告诉你","不要咖啡了，换个全新主题","其它，请直接输入","按现在的参数直接生成","保留咖啡这支，另外再做一支"]}}`
+	res := agentParse(t, raw)
+	plan := BuildAgentPlan(res, AgentValidateOptions{Catalog: agentTestCatalog()}, &fakeAssistPricer{}, 1, 6, "patch")
+	if !plan.Validate.OK || plan.Ask == nil || plan.Ask.Question != "这次是想怎么处理？" {
+		t.Fatalf("ask = %+v ok=%v", plan.Ask, plan.Validate.OK)
+	}
+	if len(plan.Ask.Options) != 4 || plan.Ask.Options[0] != "就在咖啡这支上改，我把要改的点告诉你" || plan.Ask.Options[2] != "按现在的参数直接生成" {
+		t.Fatalf("options = %#v", plan.Ask.Options)
+	}
+	withChange := agentParse(t, `{"reply":"改提示词","changes":[{"action":"update_prompt","node_id":"n2","prompt":"一只金毛"}],"ask":{"question":"这次是想怎么处理？","options":["改这支","另做一支"]}}`)
+	changed := BuildAgentPlan(withChange, AgentValidateOptions{Catalog: agentTestCatalog()}, &fakeAssistPricer{}, 1, 6, "patch")
+	if changed.Ask != nil || len(changed.Changes) != 1 {
+		t.Fatalf("有改动时不应再问：ask=%+v changes=%d", changed.Ask, len(changed.Changes))
 	}
 }
 
@@ -293,6 +328,9 @@ func TestAgentSystemPromptFrozen(t *testing.T) {
 		"{{ref:", "search_models", "get_kind_schema", "list_templates", "get_canvas", "validate_graph", "estimate_points",
 		"一个节点只有一个输入口",
 		"你看着办",
+		"一次只问缺的一件",
+		"不要编品牌名",
+		"这次是想怎么处理？",
 	} {
 		if !strings.Contains(AgentSystemPrompt, want) {
 			t.Fatalf("AgentSystemPrompt 缺少 %q", want)
@@ -332,13 +370,25 @@ func TestBuildAgentPromptIncludesSkill(t *testing.T) {
 		Mode: "generate", Question: "复刻一条 15 秒广告",
 		SkillTitle: "爆款拉片复刻", SkillGuide: "没有参考就不要开工。",
 	})
-	for _, want := range []string{"【当前技能】", "爆款拉片复刻", "没有参考就不要开工。", "apply_graph", "不要编造镜头内容"} {
+	for _, want := range []string{"【当前技能】", "爆款拉片复刻", "没有参考就不要开工。", "apply_graph", "不要编造镜头内容", "不要再让用户附上或选中一条视频"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("提示词缺少 %q\n%s", want, prompt)
 		}
 	}
 	if !strings.Contains(prompt, "用户这次的要求：复刻一条 15 秒广告") {
 		t.Fatal("技能手册不应盖住用户原话")
+	}
+}
+
+func TestBuildAgentPromptPinsMediaModels(t *testing.T) {
+	prompt := BuildAgentPrompt(AgentPromptInput{
+		Mode: "generate", Question: "做一条 10 秒猫咪视频",
+		ImageModel: "seedream", VideoModel: "kling-v1",
+	})
+	for _, want := range []string{"【指定生成模型】", "seedream", "kling-v1", "不要换成目录里的其它模型"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("提示词缺少 %q\n%s", want, prompt)
+		}
 	}
 }
 

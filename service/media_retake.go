@@ -388,7 +388,7 @@ func saveFrameAsset(ctx context.Context, job *model.MediaJob, src *model.Asset, 
 		Mime: "image/jpeg", Size: int64(len(data)), Source: model.AssetSourceMedia,
 	}
 	if err := asset.Insert(); err != nil {
-		_ = DefaultStorage.Remove(key)
+		RemoveStored(key)
 		return nil, err
 	}
 	return asset, nil

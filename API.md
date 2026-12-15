@@ -118,6 +118,24 @@
 
 **生成只走 EasyAPI 网关**（`service/providers/easyapi.go`），不直连任何模型厂商：文本 `POST /v1/chat/completions`、图片 `POST /v1/images/generations`、语音 `POST /v1/audio/speech`、视频 `POST /v1/videos` + `GET /v1/videos/{job_id}` 轮询（素材用 `input_references[{type,url,role}]` 数组，支持 `first_frame`/`last_frame`/`reference_image` 图、`reference_video`、`reference_audio`（画布 inputs 的 `reference` / `character` / `scene` / `style` / `subject` 出网关时写成 `reference_image`，与模型广场 playground 一致），任务完成后从响应 `download_url` 下载成片；网关任务 ID 记入 `generation_task.provider_task_id`，进程重启后自动恢复轮询）。可用模型清单 = **`model_price` 表（status=1）单一数据源**，通过 `GET /generation/models` 下发给前端；管理端 `GET /admin/gateway/fetch-models` 从网关拉取模型与定价（含建议积分：2026-12-02 起按 `ceil(人民币成本 / 0.04)`，无毛利系数、无附加积分；网关 `billing_expr` 为 v1 美元时先 ×汇率折人民币、v2 已是人民币；有表达式的模型用真实表达式求值折成参数分档，图片按输入图/输出尺寸档、视频按分辨率/参考视频/参考图/音频、音频统一积分/秒、文本折固定积分/次；无法求值的表达式返回 `warning` 且 `suggest_points=0` 需手填），`POST /admin/gateway/models/import` 导入 `model_price` 并定价（请求可带 `reprice=true` 显式按新规则重算已有模型单价/单位/分档，默认不覆盖手填价）。`POST /user/task` 的 `model` 不在清单里时返回 `模型暂未接入`，不落库。`params` 透传约定：`ratio` / `aspect_ratio`（比例，视频走顶层字段，`ratio` 为旧参数名兼容）、`resolution`（出网关时按该模型参数表枚举的原样写法，例如 `720P` 或 `720p`；参数表没声明时才用小写）、`duration`（秒）、`size`（直接指定尺寸）、`generate_audio`（是否生成音频）、`seed`（随机种子）、`voice`（语音音色）、`negative_prompt`（进 metadata）。`inputs` 素材角色：`first_frame`（首帧图）、`last_frame`（尾帧图）、`reference`（外观参考图，不作首帧）、`reference_video`（参考视频）、`reference_audio`（参考音频）。**文本任务（type=text）也可带图片**：`inputs` 里 `image` / `reference` 等图片角色的素材（最多 4 张）按 OpenAI 视觉格式随消息发给模型（`content` = `text` + `image_url` 数组；公网地址直接给 URL，本地存储转 data URL），用于画布「反推提示词」与智能编辑「智能识别」，需选能看图的文本模型（如 gpt-4o-mini）；不带图片时与原来一样只发文字。网关地址/令牌经 setting（`EasyAPIGatewayBaseUrl`/`EasyAPIGatewayKey`/`EasyAPIGatewayEnabled`）在 `/admin/gateway/config` 热更新；定价接口不在同域名时另填 `EasyAPIGatewayPricingBaseUrl`（`pricing_base_url`），`fetch-models` 会从网关分辨率倍率表推出视频模型的 `resolutions` 一并导入（已有值不覆盖）。
 
+**计费与透传的服务端口径（2026-12-12）**：
+- 音频按秒计费的秒数由服务端按「实际要合成的文本」估算（约 4 字 / 秒，分段停顿计入），客户端传的 `params.duration` 不采信；单个任务秒数上限 3600。
+- `params` 里除上面列出的约定字段外，只有**该模型网关参数表（`/pricing/detail` 的 `params.<分类>.properties`）声明过**的标量字段才发给网关；读不到参数表时只放行 `negative_prompt` / `seed` / `watermark` / `prompt_extend` / `camera_fixed` / `output_format` / `background` / `output_compression` / `moderation`。`seconds`、`sequential_image_generation`（组图）、任何 `*_url` / 回调类字段一律不发：素材必须走 `inputs`。
+- 视频只传 `size` 不传 `resolution` 时，按短边折成分辨率档（`1920x1080` → `1080P`）参与倍率计算。
+- 语音转字幕 `prepared:true`（浏览器已抽音轨）按服务端量到的音轨时长预扣，`params.duration` 只在量不到时参与兜底；音轨超过 20 分钟拒绝；识别出的时长明显长于预扣时长时任务判失败并全额退回。
+- 风格 `ref_urls` 只收本站 `/upload/` 或公网 http(s) 地址；服务端拉取时拒绝回环 / 内网 / 链路本地地址（含跳转）。
+- 启动时刷新倍率表：网关没给倍率的模型保留原值，每次变更写系统日志。
+- 视频 `duration:-1`（智能时长）按该模型声明的最长一档预扣，没声明档位按 15 秒。
+- 图片高清（`edit:"upscale"`）的原图宽高取素材库里记的，客户端传的 `width` / `height` 只在素材没记尺寸时使用；没带原图时按普通生图计费。
+- 图片没传 `size` 时按实际提交网关的尺寸归档（`clarity:"2K"` 即 2K 档）；长边 ≥ 2048 也算 2K 档。风格库追加的参考图计入输入图数量。
+- 按参考视频秒数计费的模型：参考视频没记时长时服务端现量并回写，量不到则拒绝提交。
+- 加工文件（`source=media`）：画布保存、从版本历史恢复、任务提交时，图上或输入里引用到的、已在回收站的本人 / 本团队加工文件会自动恢复。
+- 彻底删除资产时，同一地址只要还有别的资产行（包括回收站里的）就保留文件。
+- 行删掉之后文件没删成（对象存储超时等）的，记进 `storage_garbage` 表由后台每 10 分钟重试：间隔从 10 分钟起翻倍、封顶一天，试满 20 次停下并打日志，`next_at = 0` 的行需要人工处理。新表由启动时的自动迁移建出。
+- `POST /admin/upload`（role ≥ 10，表单字段 `file`）：后台运营素材上传，只收图片和视频（不含 SVG），只存文件、不建资产行，返回 `{ url, mime, size }`。后台的 Banner、活动图、各类封面都走它，不再走 `/user/asset/upload`。
+- 鉴权失败的响应带 `code`：`invalid_token` / `not_logged_in` / `user_header_missing` / `user_header_invalid` / `user_mismatch` / `user_disabled` / `insufficient_role`。前端按 `code` 判断是否退出重登，不要按 `message` 的字眼判断。
+- 画布实时通道：每条连接入站限速（每秒 60 帧，可攒 120，超出丢弃，持续超速断开）；每个账号跨画布最多 12 条连接；握手后每 60 秒复查一次账号状态与画布权限，失去权限断开，降为只读后拖动不再转发。
+
 ### 1.5 work 作品（发布后的成片）
 
 | 字段 | 类型 | 说明 |
@@ -333,7 +351,7 @@
 | GET | `/work/:id` | 作品详情，浏览数 +1 |
 | GET | `/generation/models` | 可用模型 |
 | GET | `/skill`、`/skill/:id` | 官方技能模板（带登录态附 `favorited`） |
-| GET | `/work/:id/process` | 作品制作过程（作者公开时） |
+| GET | `/work/:id/process` | 作品制作过程（作者公开时）。`work.can_clone` 表示是否开放做同款。节点可带 `parent_id` 标识所属分组，仅用于目录，`x`、`y` 始终为画布绝对坐标。可选 `spec` 仅包含已保存的公开生成规格（mode、resolution、duration 秒数、seed、count、audio）。`media` 提供实际宽高（width、height）、时长（duration 秒）、生成标记（generated）和本作品成片标记（final），缺失字段省略。 |
 | GET | `/work/:id/comments` | 评论列表：一级评论分页（最新在前），每条附最多 3 条回复；带登录态附 `mine` |
 | GET | `/comment/:id/replies` | 某条评论的全部回复（最早在前），分页 |
 | GET | `/upload/*` | 本地存储静态文件（换 OSS 后废弃） |
@@ -1071,7 +1089,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 | 项 | 说明 |
 |---|---|
-| 英文作品广场 | `GET /work` 新增 `lang?` 过滤（作品新增 `lang varchar(10)`，发布时按界面语言写入），英文站 `/en/watch/:id` 已由 i18n 路由覆盖 |
+| 作品按投放地区 | `work.lang` 是投放地区，不是发布时的界面语言。发布和编辑作品时选择，默认当前界面对应地区。认 `zh` / `en` / `ja` / `fr` / `vi` / `ru`（以及历史的 `ko` / `es`）。简体和繁体界面看 `zh`（含历史上的空值），其余界面看同名地区。`GET /work?lang=`、`GET /rank/works?lang=` 该地区没有成片就返回空列表。作者主页、关注动态不传 `lang`。后台 `GET /admin/work?lang=` 同样只筛所请求的地区 |
 | 海外注册 | 邮箱注册已不依赖手机号；注册接口对非 +86 不强制短信（现状即如此，补文档与前端引导） |
 | 分发引导 | 播放页分享弹窗新增 TikTok / YouTube 文案与跳转（前端） |
 | 英文礼包与邀请页 | `/en/invite/:code`、`/en/partner/:code` 由现有 i18n 路由自动覆盖（旧 `/en/i`、`/en/p` 同样 301），文案走词条 |
@@ -1101,6 +1119,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 - `GET /generation/models` 每行新增 `durations: [int]` 与 `resolutions: [string]`（未声明时为 `[]`）。
 - `POST /user/task` 在预扣积分之后、入库之前校验（`service.CheckModelParams`）：声明了而请求值不在列表里，返回「<model> 只支持 4 / 8 / 12 秒，当前请求 10 秒」或「<model> 只支持 512P / 768P / 1080P，当前请求 720P」，**不建任务、不扣分**。请求里没带该参数（图片任务等）一律放过。
+- `POST /admin/model-price` 另接受 `price_factors`（参数分档倍率表，JSON 对象字符串，≤ 8KB，格式不对返回「参数分档格式无效」）；只在新建时生效，`PUT` 忽略该字段。
 - `POST / PUT /admin/model-price` 接受 `durations` 与 `resolutions`，服务端分别用 `model.NormalizeDurations`（去空白、去非法、去重、升序，上限 600 秒）与 `model.NormalizeResolutions`（去空白、大写、去重、保序）清洗。
 - 前端：画布右栏的时长与分辨率档位按模型声明生成，换模型后原值不在新列表时回落到第一档；成片向导按模型档位对齐策划案给的镜头秒数，分辨率取声明里的第一个（没声明仍是 720P）。
 **首帧尺寸适配（frame_match）**
@@ -2226,7 +2245,7 @@ L1 智能引用、L2 Slash 快捷入口全在前端，不动接口；L3 工作�
 
 | action | 字段 | 说明 |
 |---|---|---|
-| `update_prompt` | `node_id`(必填) `prompt`(必填) `reason?` | 回填 `node_id/node_label/kind/prompt/before` |
+| `update_prompt` | `node_id`(必填) `prompt`(必填) `params?` `reason?` | 回填 `node_id/node_label/kind/prompt/before`，`params` 原样带回（只留 ratio/duration 等白名单）。图片和视频的卡片形状看 `params.ratio` |
 | `regenerate` | `node_id`(必填) `model?` `reason?` | 回填 `type/model/params/points`；只用于 image/video/audio 节点，会消耗积分 |
 | `add_node` | `kind`(必填，限 `text/image/video/audio`) `label?` `prompt`(必填) `from?` `reason?` `model?` `params?` `content?` | `model` 写进新节点 `data.model`；`params` 只留白名单键；`content` 仅 `kind=text` 时写进 `data.content`（`prompt` 仍必填） |
 | `connect` | `source`(必填) `target`(必填) `reason?` | 回填 `node_label`；两端必须是画布上已有的节点 |

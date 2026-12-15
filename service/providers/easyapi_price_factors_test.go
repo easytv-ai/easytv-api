@@ -61,3 +61,23 @@ func TestParseBillingVideoFactorsDurationTerm(t *testing.T) {
 		t.Fatalf("res = %v input = %v scalar = %v add = %v", res, input, scalar, add)
 	}
 }
+
+// 启动刷新：网关没给倍率时保留原值，不能把已有倍率清空。
+func TestRefreshedPriceFactorsKeepsStoredWhenGatewayEmpty(t *testing.T) {
+	stored := `{"resolution":{"1080P":1.5}}`
+	if next, changed := refreshedPriceFactors(stored, ""); changed || next != stored {
+		t.Fatalf("empty gateway value: next=%q changed=%v", next, changed)
+	}
+	if next, changed := refreshedPriceFactors(stored, "  "); changed || next != stored {
+		t.Fatalf("blank gateway value: next=%q changed=%v", next, changed)
+	}
+	if _, changed := refreshedPriceFactors(stored, stored); changed {
+		t.Fatal("same value should not count as change")
+	}
+	if next, changed := refreshedPriceFactors(stored, `{"resolution":{"1080P":2}}`); !changed || next != `{"resolution":{"1080P":2}}` {
+		t.Fatalf("new value: next=%q changed=%v", next, changed)
+	}
+	if next, changed := refreshedPriceFactors("", stored); !changed || next != stored {
+		t.Fatalf("fill empty: next=%q changed=%v", next, changed)
+	}
+}

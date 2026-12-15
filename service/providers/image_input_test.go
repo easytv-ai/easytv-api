@@ -94,7 +94,8 @@ func TestSchemaScalarsReachImageRequest(t *testing.T) {
 	defer srv.Close()
 	p := NewEasyAPIProvider(srv.URL, "sk-test", nil)
 	params := parseParams(`{"size":"2048x2048","count":4,"enable_thinking":true,"prompt_extend":false,"prompt_extend_mode":"direct","negative_prompt":"模糊","seed":7,"watermark":false}`)
-	if _, _, err := p.generateImage("qwen-image-3.0-pro", "设定图", "2048x2048", "", nil, schemaScalars(params)); err != nil {
+	stubDeclaredKeys(t, "enable_thinking", "prompt_extend", "prompt_extend_mode", "negative_prompt", "seed", "watermark")
+	if _, _, err := p.generateImage("qwen-image-3.0-pro", "设定图", "2048x2048", "", nil, schemaScalars("qwen-image-3.0-pro", params)); err != nil {
 		t.Fatal(err)
 	}
 	if req["size"] != "2048x2048" || req["n"] != float64(1) {

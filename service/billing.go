@@ -387,12 +387,34 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 	}
 	// 图片高清：单价按产出像素计，产出 = 原图宽 × 高 × 倍数²。普通生图仍是单价 × 张数。
 	if taskType == model.TaskTypeImage {
-		if edit, _ := params["edit"].(string); edit == "upscale" {
-			return upscaleBillPoints(unitPrice, paramInt(params, "width", 0), paramInt(params, "height", 0), paramInt(params, "scale", 2), count), price, nil
-		}
-		// 表达式分档：输出尺寸档 + 输入图片数量。
 		inputImages := countInputImages(inputsJSON)
-		tier := model.NormalizePriceImageTier(paramString(params, "size"), paramInt(params, "width", 0), paramInt(params, "height", 0))
+		// 高清按产出像素计费，原图宽高取素材库里记的，客户端申报的只在素材没记尺寸时用。
+		// 没带原图就不是高清，按普通生图算，不能靠一个 edit 标记绕开尺寸档和输入图倍率。
+		if edit, _ := params["edit"].(string); edit == "upscale" && inputImages > 0 {
+			width, height := paramInt(params, "width", 0), paramInt(params, "height", 0)
+			if w, h := firstInputImageSize(inputsJSON); w > 0 && h > 0 {
+				width, height = w, h
+			}
+			if width > upscaleMaxSide || height > upscaleMaxSide {
+				return 0, nil, errors.New("原图尺寸超出高清上限")
+			}
+			return upscaleBillPoints(unitPrice, width, height, paramInt(params, "scale", 2), count), price, nil
+		}
+		// 表达式分档：输出尺寸档 + 输入图片数量（风格库追加的参考图也算，和实际送出的张数一致）。
+		if !inputsHaveRole(inputsJSON, "mask") {
+			if extra := stylePresetRefCount(params); extra > 0 {
+				inputImages += extra
+				if inputImages > imageBillRefMax {
+					inputImages = imageBillRefMax
+				}
+			}
+		}
+		// 没显式给 size 时，用和提交网关同一个函数算出实际尺寸（清晰度 2K 会发 2K 尺寸）
+		size := paramString(params, "size")
+		if size == "" && ImageSizeResolver != nil {
+			size = ImageSizeResolver(modelName, paramString(params, "ratio"), paramString(params, "clarity"))
+		}
+		tier := model.NormalizePriceImageTier(size, paramInt(params, "width", 0), paramInt(params, "height", 0))
 		factor := price.ImageChargeFactor(tier, inputImages)
 		return model.ScalePoints(unitPrice*count, factor), price, nil
 	}
@@ -400,8 +422,15 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 	units := count
 	if price.Unit == model.PriceUnitSecond {
 		seconds = paramInt(params, "duration", 0)
+		// duration=-1 是「模型自己定时长」：实际可能出到最长一档，按最长的预扣
+		if seconds == -1 && taskType == model.TaskTypeVideo {
+			seconds = smartDurationSeconds(price)
+		}
 		if seconds < 1 {
 			seconds = audioOrVideoSeconds(taskType, params)
+		}
+		if seconds > maxBillSeconds {
+			return 0, nil, fmt.Errorf("时长超出上限（最多 %d 秒）", maxBillSeconds)
 		}
 		units = seconds * count
 	}
@@ -410,30 +439,174 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 	hasAudioOut := paramBool(params, "audio") || paramBool(params, "generate_audio")
 	inputSeconds := 0
 	if hasVideo && price.NeedsReferenceSeconds() {
-		inputSeconds = referenceVideoSeconds(inputsJSON)
+		var known bool
+		inputSeconds, known = referenceVideoSeconds(inputsJSON)
+		if !known {
+			return 0, nil, errors.New("读不到参考视频的时长，请重新上传或换一段视频")
+		}
 	}
-	factor := price.ChargeFactorForTask(paramString(params, "resolution"), seconds, hasVideo, inputSeconds, hasImage, hasAudioOut)
-	return model.ScalePoints(unitPrice*units, factor), price, nil
+	// 视频只给了 size（sora 系的写法）没给 resolution 时，按短边折成分辨率档，别让它落回基准价
+	resolution := paramString(params, "resolution")
+	if resolution == "" && taskType == model.TaskTypeVideo {
+		resolution = resolutionFromSize(paramString(params, "size"))
+	}
+	factor := price.ChargeFactorForTask(resolution, seconds, hasVideo, inputSeconds, hasImage, hasAudioOut)
+	points = model.ScalePoints(unitPrice*units, factor)
+	if unitPrice > 0 && points <= 0 {
+		return 0, nil, errors.New("计费参数无效")
+	}
+	return points, price, nil
 }
 
-// WithAudioDuration 音频任务缺 duration 时按文本/分段估算秒数写回 params，
-// 让按秒计费的预扣与前端估算同源（单段 TTS 的文本在 task.Prompt，不在 params）。
+// ImageSizeResolver 图片任务没显式给 size 时实际会发给网关的尺寸。由 providers 包在 init 里注册，
+// 让估价和提交用同一个函数（service 不能反过来引用 providers）。
+var ImageSizeResolver func(modelName, ratio, clarity string) string
+
+const (
+	// imageBillRefMax 单次图片请求最多送的参考图张数（与 providers.imageRefMax 一致）。
+	imageBillRefMax = 10
+	// upscaleMaxSide 高清原图的边长上限，只用来挡乱填和溢出。
+	upscaleMaxSide = 16384
+	// smartDurationFallback 模型没声明时长档位时，智能时长按多少秒预扣。
+	smartDurationFallback = 15
+)
+
+// smartDurationSeconds 智能时长的预扣秒数：模型声明的最长一档；没声明按 smartDurationFallback。
+func smartDurationSeconds(price *model.ModelPrice) int {
+	longest := 0
+	for _, n := range price.AllowedDurations() {
+		if n > longest {
+			longest = n
+		}
+	}
+	if longest <= 0 {
+		return smartDurationFallback
+	}
+	return longest
+}
+
+// stylePresetRefCount params.style_preset 指向的风格带了几张参考图。读不到按 0。
+func stylePresetRefCount(params map[string]any) int {
+	id := paramInt(params, "style_preset", 0)
+	if id <= 0 || model.DB == nil {
+		return 0
+	}
+	s, err := model.GetStyleById(id)
+	if err != nil || s == nil {
+		return 0
+	}
+	return len(s.RefURLList())
+}
+
+// firstInputImageSize 第一张输入图在素材库里记的宽高；没有或没记返回 0。
+func firstInputImageSize(inputsJSON string) (width, height int) {
+	var inputs []struct {
+		AssetId int    `json:"asset_id"`
+		Role    string `json:"role"`
+	}
+	if json.Unmarshal([]byte(inputsJSON), &inputs) != nil || model.DB == nil {
+		return 0, 0
+	}
+	for _, in := range inputs {
+		role := strings.ToLower(strings.TrimSpace(in.Role))
+		if in.AssetId <= 0 || role == "mask" || role == "reference_video" || role == "reference_audio" {
+			continue
+		}
+		var a model.Asset
+		if err := model.DB.Select("id, width, height").Where("id = ?", in.AssetId).First(&a).Error; err != nil {
+			return 0, 0
+		}
+		return a.Width, a.Height
+	}
+	return 0, 0
+}
+
+// resolutionFromSize "1920x1080" → "1080P"；解析不了返回空串。
+func resolutionFromSize(size string) string {
+	parts := strings.FieldsFunc(strings.ToLower(strings.TrimSpace(size)), func(r rune) bool { return r == 'x' || r == '*' || r == '×' })
+	if len(parts) != 2 {
+		return ""
+	}
+	w, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+	h, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err1 != nil || err2 != nil || w <= 0 || h <= 0 {
+		return ""
+	}
+	if h < w {
+		w = h
+	}
+	return strconv.Itoa(w) + "P"
+}
+
+// maxBillSeconds 按秒计费时单个任务的秒数上限。远高于任何模型的实际时长，只用来挡住溢出和乱填。
+const maxBillSeconds = 3600
+
+// WithAudioDuration 音频任务的计费秒数一律由服务端按「实际要合成的文本」估算后写回 params。
+// 客户端传来的 duration 不采信：合成并不使用它，照单收就等于让调用方自己定价。
+// 文本来源与网关执行一致：多段、或单段带音色时读 segments；否则读 task.Prompt。
 func WithAudioDuration(paramsJSON, prompt string) string {
 	var m map[string]any
 	if json.Unmarshal([]byte(paramsJSON), &m) != nil || m == nil {
 		m = map[string]any{}
 	}
-	if _, ok := m["duration"]; ok {
-		return paramsJSON
-	}
-	withText := map[string]any{}
-	for k, v := range m {
-		withText[k] = v
-	}
-	withText["text"] = prompt
-	m["duration"] = audioOrVideoSeconds(model.TaskTypeAudio, withText)
+	m["duration"] = audioBillSeconds(m, prompt)
 	b, _ := json.Marshal(m)
 	return string(b)
+}
+
+// audioBillSeconds 按合成文本估秒（约 4 字 / 秒，段间停顿计入），至少 1 秒。
+func audioBillSeconds(params map[string]any, prompt string) int {
+	segs := voiceSegmentsForBilling(params)
+	if len(segs) > 1 || (len(segs) == 1 && segs[0].voice != "") {
+		total := 0.0
+		for i, sg := range segs {
+			total += float64(len([]rune(sg.text))) / 4.0
+			if i < len(segs)-1 {
+				total += sg.pause
+			}
+		}
+		if n := int(math.Ceil(total)); n >= 1 {
+			return n
+		}
+		return 1
+	}
+	if n := int(math.Ceil(float64(len([]rune(strings.TrimSpace(prompt)))) / 4.0)); n >= 1 {
+		return n
+	}
+	return 1
+}
+
+type billSegment struct {
+	text  string
+	voice string
+	pause float64
+}
+
+// voiceSegmentsForBilling 与 providers.parseVoiceSegments 同口径：空文本跳过，停顿只认 0~3 秒，缺省 0.35。
+func voiceSegmentsForBilling(params map[string]any) []billSegment {
+	raw, ok := params["segments"].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]billSegment, 0, len(raw))
+	for _, item := range raw {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		text, _ := m["text"].(string)
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
+		}
+		voice, _ := m["voice"].(string)
+		pause := 0.35
+		if v, ok := m["pause"].(float64); ok && v > 0 && v <= 3 {
+			pause = v
+		}
+		out = append(out, billSegment{text: text, voice: strings.TrimSpace(voice), pause: pause})
+	}
+	return out
 }
 
 // audioOrVideoSeconds 缺 duration 时的秒数兜底：音频按文本/分段估算，视频默认 5。
@@ -518,31 +691,40 @@ func inputsHaveRole(inputsJSON, role string) bool {
 }
 
 // referenceVideoSeconds 参考视频的秒数合计，四舍五入到整数秒。没有时长记 0，不拿一个假秒数去加价。
-func referenceVideoSeconds(inputsJSON string) int {
+func referenceVideoSeconds(inputsJSON string) (seconds int, known bool) {
 	ids := referenceVideoAssetIds(inputsJSON)
-	if len(ids) == 0 || model.DB == nil {
-		return 0
+	if len(ids) == 0 {
+		return 0, true
 	}
-	var rows []struct {
-		Duration float64
+	if model.DB == nil {
+		return 0, false
 	}
-	if err := model.DB.Model(&model.Asset{}).Select("duration").Where("id IN ?", ids).Find(&rows).Error; err != nil {
-		return 0
+	var rows []*model.Asset
+	if err := model.DB.Model(&model.Asset{}).Select("id, duration, url, storage_key").Where("id IN ?", ids).Find(&rows).Error; err != nil {
+		return 0, false
+	}
+	if len(rows) == 0 {
+		return 0, false
 	}
 	sum := 0.0
 	for _, row := range rows {
-		if row.Duration > 0 {
-			sum += row.Duration
+		d := row.Duration
+		if d <= 0 {
+			// 用户上传的视频入库时没量时长：这里补量一次并记下，量不到就算不出价
+			if d = measuredMediaSeconds(row); d > 0 && row.Id > 0 {
+				model.DB.Model(&model.Asset{}).Where("id = ? AND duration = 0", row.Id).Update("duration", d)
+			}
 		}
+		if d <= 0 {
+			return 0, false
+		}
+		sum += d
 	}
-	if sum <= 0 {
-		return 0
-	}
-	seconds := int(math.Round(sum))
+	seconds = int(math.Round(sum))
 	if seconds < 1 {
-		return 1
+		seconds = 1
 	}
-	return seconds
+	return seconds, true
 }
 
 func referenceVideoAssetIds(inputsJSON string) []int {

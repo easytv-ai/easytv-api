@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -407,6 +408,9 @@ type modelPricePayload struct {
 	// Abilities 媒体后处理能力（API.md 23）：upscale / remove_subtitle / vocal_separation / …
 	// 逗号分隔，空串=按模型名推断
 	Abilities *string `json:"abilities"`
+	// PriceFactors 参数分档倍率表（JSON 对象字符串），只在新建时接收：
+	// 后台手动给网关模型单独定价时，把网关拉到的分档一并存下，否则只按基准档计费
+	PriceFactors *string `json:"price_factors"`
 }
 
 func (p *modelPricePayload) fields() (map[string]any, string) {
@@ -597,6 +601,17 @@ func AdminCreateModelPrice(c *gin.Context) {
 	}
 	if v, ok := f["image_input"].(string); ok {
 		p.ImageInput = v
+	}
+	if req.PriceFactors != nil {
+		raw := strings.TrimSpace(*req.PriceFactors)
+		if raw != "" {
+			var obj map[string]any
+			if len(raw) > 8192 || json.Unmarshal([]byte(raw), &obj) != nil {
+				common.ApiErrorMsg(c, "参数分档格式无效")
+				return
+			}
+			p.PriceFactors = raw
+		}
 	}
 	if err := p.Insert(); err != nil {
 		respondModelError(c, err, "创建失败（模型可能已定价）")

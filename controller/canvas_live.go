@@ -110,7 +110,35 @@ func CanvasLive(c *gin.Context) {
 	readLiveFrames(conn, rw.Reader, canvasId, peer)
 }
 
+const (
+	// 入站帧限速：光标一秒二三十帧，给到每秒 60、可攒 120。超出的直接丢。
+	liveFrameRate  = 60.0
+	liveFrameBurst = 120.0
+	// 被丢的帧累计到这个数就断开：正常客户端到不了
+	liveFrameDropMax = 2000
+	// 权限复查间隔：握手之后被移出团队、被禁用、画布被删，最晚这么久断开或降为只读
+	liveRecheckEvery = 60 * time.Second
+)
+
+// liveStillAllowed 握手之后的复查：账号仍然启用、仍然能进这张画布。返回是否还能连、是否可写。
+// 包一层变量是为了测试里不连数据库。
+var liveStillAllowed = func(userId, canvasId int) (ok, writable bool) {
+	user, err := model.GetUserById(userId)
+	if err != nil || user == nil || user.Status != constant.UserStatusEnabled {
+		return false, false
+	}
+	_, perm, err := service.CanvasAccess(userId, canvasId)
+	if err != nil {
+		return false, false
+	}
+	return true, service.CanvasWritable(perm)
+}
+
 func readLiveFrames(conn net.Conn, reader *bufio.Reader, canvasId int, peer *service.CanvasLivePeer) {
+	tokens := liveFrameBurst
+	last := time.Now()
+	checkedAt := last
+	dropped := 0
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		opcode, payload, err := service.ReadWsFrame(reader)
@@ -120,6 +148,30 @@ func readLiveFrames(conn net.Conn, reader *bufio.Reader, canvasId int, peer *ser
 		if opcode == 8 {
 			return
 		}
+		now := time.Now()
+		// 权限只在握手时判一次不够：连接可以挂很久
+		if now.Sub(checkedAt) >= liveRecheckEvery {
+			checkedAt = now
+			ok, writable := liveStillAllowed(peer.User.Id, canvasId)
+			if !ok {
+				// 写出口归 WriteLoop 管，这里不抢着写关闭帧：直接断开，客户端按掉线处理
+				return
+			}
+			peer.Writable = writable
+		}
+		tokens += now.Sub(last).Seconds() * liveFrameRate
+		if tokens > liveFrameBurst {
+			tokens = liveFrameBurst
+		}
+		last = now
+		if tokens < 1 {
+			dropped++
+			if dropped > liveFrameDropMax {
+				return
+			}
+			continue
+		}
+		tokens--
 		if opcode != 1 {
 			continue
 		}

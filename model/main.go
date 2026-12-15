@@ -102,6 +102,7 @@ func migrateDB() error {
 		&Canvas{},
 		&CanvasVersion{},
 		&Asset{},
+		&StorageGarbage{},
 		&GenerationTask{},
 		&Work{},
 		&WorkLike{},

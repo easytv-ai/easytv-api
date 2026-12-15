@@ -251,6 +251,10 @@ func NormalizePriceImageTier(size string, width, height int) string {
 	if width > 0 && height > 0 && int64(width)*int64(height) >= 4_000_000 {
 		return "2K"
 	}
+	// 2560x1440 这类宽屏 2K 不到 400 万像素，按长边算
+	if width >= 2048 || height >= 2048 {
+		return "2K"
+	}
 	return "1K"
 }
 
