@@ -278,7 +278,7 @@ func TestAgentAdversarialNonJSONGarbage(t *testing.T) {
 		}
 	})
 
-	// 循环层：每轮重试 1 次后仍然全是垃圾 → 硬错误、无计划、不 panic
+	// 循环层：格式修复一次后仍然全是垃圾 → 硬错误、无计划、不 panic
 	chatter := &agentScriptChatter{replies: []string{"我们聊点别的吧"}}
 	in := agentLoopInput(chatter)
 	in.MaxRounds = 2
@@ -286,8 +286,8 @@ func TestAgentAdversarialNonJSONGarbage(t *testing.T) {
 	if res.Err == nil || res.Plan != nil {
 		t.Fatalf("一次都没解析出 JSON 必须是硬错误且没有计划：err=%v plan=%v", res.Err, res.Plan)
 	}
-	if chatter.calls() != 4 {
-		t.Fatalf("2 轮各重试 1 次 → 应调 4 次，实际 %d", chatter.calls())
+	if chatter.calls() != 2 {
+		t.Fatalf("原始调用加一次修复，实际 %d", chatter.calls())
 	}
 
 	// nil 入口不 panic

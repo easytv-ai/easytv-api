@@ -7,6 +7,7 @@ import (
 	"easytv-api/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // GenerationBatch 服务端批量生成（API.md 13）：一次提交整张画布多层节点，按依赖顺序在并发空出来时逐个提交，
@@ -31,23 +32,36 @@ type GenerationBatch struct {
 	UpdatedAt      int64  `json:"updated_at" gorm:"bigint"`
 	FinishedAt     int64  `json:"finished_at" gorm:"bigint;default:0"`
 
-	Items []*GenerationBatchItem `json:"items,omitempty" gorm:"-"`
+	// 复刻阶段与任务编号持久化。普通批次的阶段为空。
+	RemakeStage    string                 `json:"remake_stage,omitempty" gorm:"type:varchar(20);default:''"`
+	TrimJobId      int                    `json:"trim_job_id,omitempty" gorm:"default:0"`
+	MergeNodeId    string                 `json:"merge_node_id,omitempty" gorm:"type:varchar(64);default:''"`
+	ComposeJobId   int                    `json:"compose_job_id,omitempty" gorm:"default:0"`
+	RemakeError    string                 `json:"remake_error,omitempty" gorm:"type:varchar(500);default:''"`
+	OutputAssetId  int                    `json:"output_asset_id,omitempty" gorm:"default:0"`
+	OutputUrl      string                 `json:"output_url,omitempty" gorm:"type:varchar(1000);default:''"`
+	RemakeProgress int                    `json:"remake_progress,omitempty" gorm:"-"`
+	Items          []*GenerationBatchItem `json:"items,omitempty" gorm:"-"`
 }
 
 func (GenerationBatch) TableName() string { return "generation_batch" }
 
 // GenerationBatchItem 批次里的一个节点任务。
 type GenerationBatchItem struct {
-	Id      int    `json:"id"`
-	BatchId int    `json:"batch_id" gorm:"index"`
-	NodeId  string `json:"node_id" gorm:"type:varchar(64)"`
-	Layer   string `json:"layer" gorm:"type:varchar(20);default:''"`
-	Type    string `json:"type" gorm:"type:varchar(20)"`
-	Model   string `json:"model" gorm:"type:varchar(100)"`
-	Prompt  string `json:"prompt" gorm:"type:text"`
-	Params  string `json:"-" gorm:"type:text"`
-	Inputs  string `json:"-" gorm:"type:text;comment:静态输入 [{asset_id,role}]"`
-	Depends string `json:"-" gorm:"type:text;comment:依赖 [{node_id,role,from,asset_id}]，提交时取依赖节点的产物作为输入；from=last_frame 时先抽末帧"`
+	FrameJobId  int    `json:"-" gorm:"default:0"`
+	TrimSlot    int    `json:"-" gorm:"default:0"`
+	TrimAssetId int    `json:"trim_asset_id,omitempty" gorm:"default:0"`
+	TrimUrl     string `json:"trim_url,omitempty" gorm:"type:varchar(1000);default:''"`
+	Id          int    `json:"id"`
+	BatchId     int    `json:"batch_id" gorm:"index"`
+	NodeId      string `json:"node_id" gorm:"type:varchar(64)"`
+	Layer       string `json:"layer" gorm:"type:varchar(20);default:''"`
+	Type        string `json:"type" gorm:"type:varchar(20)"`
+	Model       string `json:"model" gorm:"type:varchar(100)"`
+	Prompt      string `json:"prompt" gorm:"type:text"`
+	Params      string `json:"-" gorm:"type:text"`
+	Inputs      string `json:"-" gorm:"type:text;comment:静态输入 [{asset_id,role}]"`
+	Depends     string `json:"-" gorm:"type:text;comment:依赖 [{node_id,role,from,asset_id}]，提交时取依赖节点的产物作为输入；from=last_frame 时先抽末帧"`
 	// FrameAssetId 已经抽好的末帧图。画布用它把下一镜的首帧槽填上。0 表示还没抽到。
 	FrameAssetId int    `json:"frame_asset_id,omitempty" gorm:"-"`
 	Status       string `json:"status" gorm:"type:varchar(20);index;default:'waiting';comment:waiting/submitted/succeeded/failed/skipped/cancelled"`
@@ -120,9 +134,34 @@ func (i *GenerationBatchItem) SettledFrameAssetId() int {
 
 // CreateBatch 批次与条目一起入库。
 func CreateBatch(b *GenerationBatch, items []*GenerationBatchItem) error {
+	return CreateBatchWithTrim(b, items, nil)
+}
+
+func CreateBatchWithTrim(b *GenerationBatch, items []*GenerationBatchItem, trim *MediaJob) error {
 	now := common.GetTimestamp()
 	b.CreatedAt, b.UpdatedAt, b.Total = now, now, len(items)
 	return DB.Transaction(func(tx *gorm.DB) error {
+		if b.RemakeStage != "" {
+			// 同一画布双击 / 两个窗口提交时，锁内再次检查。裁剪与批次一起提交。
+			var cv Canvas
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&cv, b.CanvasId).Error; err != nil {
+				return err
+			}
+			var n int64
+			if err := tx.Model(&GenerationBatch{}).Where("user_id = ? AND canvas_id = ? AND status IN ?", b.UserId, b.CanvasId, []string{BatchRunning, BatchPaused}).Count(&n).Error; err != nil {
+				return err
+			}
+			if n != 0 {
+				return errors.New("已有进行中的批次")
+			}
+			if trim != nil {
+				trim.CreatedAt = now
+				if err := tx.Create(trim).Error; err != nil {
+					return err
+				}
+				b.TrimJobId = trim.Id
+			}
+		}
 		if err := tx.Create(b).Error; err != nil {
 			return err
 		}
@@ -164,16 +203,41 @@ func GetBatchItems(batchId int) ([]*GenerationBatchItem, error) {
 
 // GetRunningOrPausedBatches worker 每轮处理的批次（暂停中的也要同步已提交任务的结果）。
 // 已取消但仍有「已提交」条目的批次也要领走：那些任务已经交给模型，只同步结果，不再提交新的。
-func GetRunningOrPausedBatches(limit int) ([]*GenerationBatch, error) {
+func GetRunningOrPausedBatches(limit, afterID int) ([]*GenerationBatch, error) {
 	var list []*GenerationBatch
 	err := DB.Where(
-		"worker_tag = ? AND (status IN ? OR (status = ? AND id IN (SELECT batch_id FROM generation_batch_item WHERE status = ?)))",
-		common.WorkerTag(),
-		[]string{BatchRunning, BatchPaused},
-		BatchCancelled,
+		"id > ? AND worker_tag = ? AND (status = ? OR (status IN ? AND id IN (SELECT batch_id FROM generation_batch_item WHERE status = ?)))",
+		afterID, common.WorkerTag(),
+		BatchRunning,
+		[]string{BatchPaused, BatchCancelled},
 		BatchItemSubmitted,
 	).Order("id asc").Limit(limit).Find(&list).Error
 	return list, err
+}
+
+// StopPendingBatch 只撤销尚未开始提交的条目，保留在途任务及其计费、结果同步。
+func StopPendingBatch(id int) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		now := common.GetTimestamp()
+		result := tx.Model(&GenerationBatch{}).Where("id = ? AND status IN ?", id, []string{BatchRunning, BatchPaused}).
+			Updates(map[string]any{"status": BatchCancelled, "pause_reason": "", "finished_at": now, "updated_at": now})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return ErrBatchStatus
+		}
+		return tx.Model(&GenerationBatchItem{}).Where("batch_id = ? AND status = ?", id, BatchItemWaiting).
+			Updates(map[string]any{"status": BatchItemCancelled, "updated_at": now}).Error
+	})
+}
+
+// ClaimBatchItem 提交前原子领取，旧轮询快照不能绕过暂停或取消。任务编号在提交返回时回填。
+func ClaimBatchItem(batchId, id int) bool {
+	running := DB.Model(&GenerationBatch{}).Select("id").Where("id = ? AND status = ?", batchId, BatchRunning)
+	res := DB.Model(&GenerationBatchItem{}).Where("id = ? AND batch_id IN (?) AND status = ?", id, running, BatchItemWaiting).
+		Updates(map[string]any{"status": BatchItemSubmitted, "updated_at": common.GetTimestamp()})
+	return res.Error == nil && res.RowsAffected == 1
 }
 
 // UpdateBatchItem 按当前状态条件更新（状态机：避免并发的暂停 / 取消与 worker 互相覆盖）。

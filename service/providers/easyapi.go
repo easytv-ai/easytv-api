@@ -342,23 +342,6 @@ func VideoRoleType(role string) (string, string, bool) {
 	return "", "", false
 }
 
-// taskInputAsset 取任务输入素材：自己的资产，或任务所在团队空间里的资产 / 该团队成员的资产
-// （团队主体库的参考图属于创建主体的队友，可能是他个人空间上传的，API.md 20）。
-// 用户直接提交的 inputs 已在创建接口按任务空间校验过，这里放宽只影响服务端并入的主体参考图。个人空间任务不放宽。
-func taskInputAsset(task *model.GenerationTask, assetId int) (*model.Asset, error) {
-	if a, err := model.GetUserAsset(task.UserId, assetId); err == nil {
-		return a, nil
-	}
-	a, err := model.GetAssetByIdUnscoped(assetId)
-	if err != nil || a.DeletedAt.Valid {
-		return nil, fmt.Errorf("输入素材不存在：%d", assetId)
-	}
-	if task.TeamId <= 0 || (a.TeamId != task.TeamId && service.TeamIdOf(a.UserId) != task.TeamId) {
-		return nil, fmt.Errorf("输入素材不存在：%d", assetId)
-	}
-	return a, nil
-}
-
 // ExtractInputReferences 从任务 inputs（[{asset_id, role}]）构建参考素材列表：
 // 校验素材归属当前用户、资产类型与角色匹配，并按角色推导 input_references.type。
 // 网关拉不到的图片（本地磁盘存储）内联成 data URL，见 gatewayAssetUrl。
@@ -379,7 +362,7 @@ func ExtractInputReferences(task *model.GenerationTask) ([]InputReference, error
 		if !ok {
 			return nil, fmt.Errorf("不支持的素材角色：%s", in.Role)
 		}
-		asset, err := taskInputAsset(task, in.AssetId)
+		asset, err := service.ResolveTaskInputAsset(task, in.AssetId)
 		if err != nil {
 			return nil, err
 		}
@@ -520,6 +503,10 @@ func (p *EasyAPIProvider) ChatStreamContext(ctx context.Context, modelName, prom
 		body["messages"] = []map[string]any{{"role": "user", "content": content}}
 	}
 	body["stream"] = true
+	return p.requestChatStream(ctx, body, onDelta)
+}
+
+func (p *EasyAPIProvider) requestChatStream(ctx context.Context, body map[string]any, onDelta func(string, string)) (string, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return "", err
@@ -537,7 +524,16 @@ func (p *EasyAPIProvider) ChatStreamContext(ctx context.Context, modelName, prom
 	defer res.Body.Close()
 	if res.StatusCode >= 400 {
 		data, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return "", gatewayCallError(res.StatusCode, "/v1/chat/completions", gatewayErrorMessage(data))
+		msg := gatewayErrorMessage(data)
+		// 只在上游明确拒绝 stream 参数时回退，并沿用同一上下文和图片。
+		if body["stream"] == true && (res.StatusCode == 400 || res.StatusCode == 422) && ctx.Err() == nil {
+			low := strings.ToLower(msg)
+			if strings.Contains(low, "stream") && (strings.Contains(low, "unsupported") || strings.Contains(low, "not support") || strings.Contains(low, "不支持")) {
+				delete(body, "stream")
+				return p.requestChatStream(ctx, body, onDelta)
+			}
+		}
+		return "", gatewayCallError(res.StatusCode, "/v1/chat/completions", msg)
 	}
 	reader := bufio.NewReader(res.Body)
 	for {
@@ -565,10 +561,21 @@ func (p *EasyAPIProvider) ChatStreamContext(ctx context.Context, modelName, prom
 	return readChatSSE(reader, onDelta)
 }
 
+func chatFinishError(reason string) error {
+	switch reason {
+	case "length", "max_tokens":
+		return service.ErrChatTruncated
+	case "content_filter":
+		return service.ErrChatFiltered
+	}
+	return nil
+}
+
 func finishChatJSON(data []byte, onDelta func(string, string)) (string, error) {
 	var resp struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content          string `json:"content"`
 				ReasoningContent string `json:"reasoning_content"`
 				Reasoning        string `json:"reasoning"`
@@ -580,6 +587,9 @@ func finishChatJSON(data []byte, onDelta func(string, string)) (string, error) {
 	}
 	if len(resp.Choices) == 0 {
 		return "", errors.New("网关未返回内容")
+	}
+	if err := chatFinishError(resp.Choices[0].FinishReason); err != nil {
+		return "", err
 	}
 	msg := resp.Choices[0].Message
 	reason := msg.ReasoningContent
@@ -613,16 +623,27 @@ func readChatSSE(r io.Reader, onDelta func(string, string)) (string, error) {
 			continue
 		}
 		var chunk struct {
+			Error   json.RawMessage `json:"error"`
 			Choices []struct {
-				Delta struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
 					Reasoning        string `json:"reasoning"`
 				} `json:"delta"`
 			} `json:"choices"`
 		}
-		if json.Unmarshal([]byte(payload), &chunk) != nil || len(chunk.Choices) == 0 {
+		if json.Unmarshal([]byte(payload), &chunk) != nil {
+			return "", errors.New("模型服务返回了无效的数据流")
+		}
+		if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+			return "", errors.New("模型服务返回流式错误")
+		}
+		if len(chunk.Choices) == 0 {
 			continue
+		}
+		if err := chatFinishError(chunk.Choices[0].FinishReason); err != nil {
+			return "", err
 		}
 		d := chunk.Choices[0].Delta
 		reason := d.ReasoningContent
@@ -633,11 +654,11 @@ func readChatSSE(r io.Reader, onDelta func(string, string)) (string, error) {
 			onDelta(reason, d.Content)
 		}
 		content.WriteString(d.Content)
+		if chunk.Choices[0].FinishReason == "stop" {
+			break
+		}
 	}
 	if err := sc.Err(); err != nil {
-		if content.Len() > 0 {
-			return content.String(), nil
-		}
 		return "", err
 	}
 	return strings.TrimSpace(content.String()), nil
@@ -972,7 +993,7 @@ func imageTaskRefs(task *model.GenerationTask) (refs []*model.Asset, mask *model
 			continue
 		}
 		seen[in.AssetId] = true
-		asset, err := taskInputAsset(task, in.AssetId)
+		asset, err := service.ResolveTaskInputAsset(task, in.AssetId)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1538,6 +1559,23 @@ func (p *EasyAPIProvider) CreateVideosAPITask(modelName, prompt string, inputRef
 			continue
 		}
 		body[key] = value
+	}
+	// 旧画布、重试和批量入口都可能带上其他模型的参数。只向网关传当前模型声明的开关和规格。
+	if keys, known := gatewayDeclaredKeys(modelName); known {
+		for _, key := range []string{"size", "resolution", "aspect_ratio", "generate_audio", "prompt_extend", "seed", "watermark"} {
+			if keys[key] || (key == "aspect_ratio" && keys["ratio"]) || (key == "generate_audio" && keys["audio"]) {
+				continue
+			}
+			delete(body, key)
+		}
+		for key := range meta {
+			if !keys[key] {
+				delete(meta, key)
+			}
+		}
+		if len(meta) == 0 {
+			delete(body, "metadata")
+		}
 	}
 	raw, err := p.callRaw(http.MethodPost, "/v1/videos", body)
 	if err != nil && body["generate_audio"] != nil && strings.Contains(err.Error(), "generate_audio") {

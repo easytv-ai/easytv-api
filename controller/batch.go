@@ -73,9 +73,24 @@ func BatchAction(c *gin.Context) {
 	case "pause":
 		err = service.PauseBatch(b)
 	case "resume":
+		if b.RemakeStage != "" && c.Request.ContentLength > 0 {
+			var body struct {
+				ApprovedPoints *int `json:"approved_points"`
+			}
+			if common.DecodeJson(c.Request.Body, &body) != nil {
+				common.ApiErrorMsg(c, "无效的预算")
+				return
+			}
+			if body.ApprovedPoints != nil {
+				err = service.ApproveRemakeBudget(b, *body.ApprovedPoints)
+				break
+			}
+		}
 		err = service.ResumeBatch(b)
 	case "cancel":
 		err = service.CancelBatch(b)
+	case "stop-pending":
+		err = model.StopPendingBatch(b.Id)
 	case "retry-failed":
 		_, err = service.RetryFailedBatch(b)
 	default:

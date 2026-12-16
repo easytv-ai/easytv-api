@@ -59,6 +59,9 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 		}
 		return nil, err
 	}
+	if task.MaxCharge != nil && points > *task.MaxCharge {
+		return nil, &remakePriceIncrease{points: points}
+	}
 	// 模型声明了支持的时长 / 分辨率就先挡下来，别让网关回 400 再退款
 	if err := CheckModelParams(price, task.Params); err != nil {
 		return nil, err
@@ -73,6 +76,10 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 	}
 	// sora 系要求首帧图与输出尺寸完全一致，提交前裁一张同尺寸的副本
 	task.Inputs = FitTaskFirstFrame(task.UserId, price, task.Inputs, task.Params)
+	// 用实际提交的首尾帧校验，抽帧和尺寸适配都可能改变输入。
+	if err := checkVideoRequest(task, false); err != nil {
+		return nil, err
+	}
 	if err := task.Insert(); err != nil {
 		return nil, &ErrTaskModel{Err: err, Msg: "创建任务失败"}
 	}

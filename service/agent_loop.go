@@ -21,8 +21,6 @@ const (
 	AgentMaxRoundsHardLimit = 8
 	// agentNoProgressLimit 连续这么多轮校验错误集合完全不变就停。
 	agentNoProgressLimit = 2
-	// agentMaxParseRetry 同一轮内解析失败后的重试次数（重试不额外计轮、不额外计费）。
-	agentMaxParseRetry = 1
 	// agentMaxSteps 单任务最多落多少条 canvas_agent_step（防止模型无限调工具把表写爆）。
 	agentMaxSteps = 40
 	// agentToolFeedMax 回灌给模型的工具结果最多留几条（避免提示词无限膨胀）。
@@ -96,6 +94,7 @@ type AgentLoopInput struct {
 	Nodes     []AssistNode                // 前端给的画布上下文
 	LastTasks map[string]*AgentNodeRecord // 服务端补的真实任务记录（键 = 节点 id）
 	History   []AssistTurn
+	Memory    *AgentMemory
 	Canvas    *model.Canvas     // 只读；nil 表示画布不可读（get_canvas 工具据此回话）
 	Catalog   AgentModelCatalog // 必填
 	Pricer    AgentPricer       // 必填（regenerate 估价）
@@ -124,6 +123,34 @@ type AgentLoopResult struct {
 	Repaired   bool     // 是否靠修复轮才通过（首轮 ok=false 且最终 ok=true）
 	Raw        []string // 每轮的原始模型输出（评测落盘用）
 	Err        error    // 硬错误：一次都没解析出 JSON / 网关一直报错
+}
+
+var (
+	ErrChatTruncated = errors.New("模型输出达到长度限制")
+	ErrChatFiltered  = errors.New("模型未通过内容审核")
+	errAgentFormat   = errors.New("模型回复格式无效")
+	errAgentEmpty    = errors.New("模型未返回正文")
+	errAgentNoPlan   = errors.New("未取得最终方案")
+)
+
+// 仅向用户展示确定的错误类别，不透传上游响应、请求地址或模型原文。
+func agentFailureMessage(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "模型响应超时，本次未修改画布。请稍后重试或切换模型。"
+	case errors.Is(err, ErrChatTruncated):
+		return "模型回复过长，方案被截断。可以先生成分镜，再逐镜制作。"
+	case errors.Is(err, ErrChatFiltered):
+		return "模型未通过内容审核，请调整描述或参考素材。"
+	case errors.Is(err, errAgentEmpty):
+		return "模型没有返回正文，请重试或切换模型。"
+	case errors.Is(err, errAgentFormat):
+		return "未能读取完整的创作方案，本次未修改画布。请重试或切换模型。"
+	case errors.Is(err, errAgentNoPlan):
+		return "已达到规划轮数上限，尚未得到最终方案。请缩小本次任务范围。"
+	default:
+		return "模型服务请求失败，本次未修改画布。请稍后重试或切换模型。"
+	}
 }
 
 // RunAgentRounds 纯循环：不碰数据库、不碰积分、不碰任务状态。
@@ -177,6 +204,7 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 	}
 
 	start := now()
+	var models map[string][]AgentModelHint
 	var lastPlan *AgentPlan
 	var lastErr error
 	var issues []AgentIssue
@@ -185,6 +213,7 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 	noProgress := 0
 	sawFailedPlan := false
 
+rounds:
 	for round := 1; round <= maxRounds; round++ {
 		// 任务被取消：立即停（不再改任务状态、不再动积分，CancelTask 已经退过分）
 		if in.Cancelled != nil && in.Cancelled() {
@@ -192,39 +221,67 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 			return res
 		}
 		// 总超时
-		if now().Sub(start) >= in.TotalTimeout {
+		remaining := in.TotalTimeout - now().Sub(start)
+		if remaining <= 0 {
+			lastErr = context.DeadlineExceeded
 			break
 		}
 		res.RoundsUsed = round
-		// parseRetry 每轮开头归零：重试额度是「每轮 1 次」，不是「每任务 1 次」
-		parseRetry := 0
-		for {
-			seeImages := round == 1 && len(issues) == 0 && len(toolFeed) == 0 && len(in.Images) > 0
+		if round == 1 {
+			models = agentCatalogHints(in.Catalog)
+		}
+		// 本轮和格式修复共享同一超时额度。只有工具结果或校验反馈才能推进到下一轮。
+		deadline := time.Now().Add(min(in.RoundTimeout, remaining))
+		for attempt := 0; ; attempt++ {
+			// 工具和修复轮都是独立请求，不能假定网关会记住前一轮的图片。
 			prompt := BuildAgentPrompt(AgentPromptInput{
-				Mode: in.Mode, Kinds: AgentKindSchemas(), Models: agentCatalogHints(in.Catalog),
+				Mode: in.Mode, Kinds: AgentKindSchemas(), Models: models,
 				Templates: templates, Canvas: AgentCanvasText(in.Nodes, in.LastTasks), History: in.History,
 				Question: in.Question, WorkCategory: in.WorkCategory, SkillTitle: in.SkillTitle, SkillGuide: in.SkillGuide,
-				HasImages: seeImages,
-				Issues:    issues, ToolFeed: toolFeed, Round: round, MaxRounds: maxRounds,
+				HasImages: len(in.Images) > 0, Memory: in.Memory,
+				Issues: issues, ToolFeed: toolFeed, Round: round, MaxRounds: maxRounds,
 				Knowledge: chatKnowledgeFromSetting(), Facts: in.Facts,
 				ImageModel: in.ImageModel, VideoModel: in.VideoModel,
 			})
-			var roundImages []*model.Asset
-			if seeImages {
-				roundImages = in.Images
+			if attempt > 0 {
+				if in.Cancelled != nil && in.Cancelled() {
+					res.Plan = lastPlan
+					return res
+				}
+				prompt += "\n【格式修复】上次回复未能完整读取。请按本次要求重新输出精简的最终方案，只写一个 JSON 对象，省略 memory、direction、工具和解释。reply 为字符串，changes 为数组。确实缺少关键素材时给出对应的 ask，changes 用 []。"
 			}
-			raw, err := agentChat(ctx, chatter, in.Model, prompt, in.RoundTimeout, roundImages, in.ThoughtDelta)
+			timeout := time.Until(deadline)
+			if timeout <= 0 {
+				lastErr = context.DeadlineExceeded
+				break rounds
+			}
+			raw, err := agentChat(ctx, chatter, in.Model, prompt, timeout, in.Images, in.ThoughtDelta)
 			if in.ThoughtFlush != nil {
 				in.ThoughtFlush()
 			}
-			if err != nil {
-				// 网络错不消耗「无进展」计数
+			if err != nil && !errors.Is(err, ErrChatTruncated) {
 				lastErr = err
-				sink.Step(AgentStepRecord{Round: round, Tool: "chat", Result: "网关调用失败", OK: false, Err: clipRunes(err.Error(), 300)})
-				break
+				sink.Step(AgentStepRecord{Round: round, Tool: "chat", Result: "模型调用未完成", OK: false, Err: agentFailureMessage(err)})
+				break rounds
 			}
 			res.Raw = append(res.Raw, raw)
 			parsed := ParseAgentReply(raw, byId, AgentParseOptions{})
+			if err != nil || parsed.Kind == "text" {
+				switch {
+				case err != nil:
+					lastErr = err
+				case strings.TrimSpace(raw) == "":
+					lastErr = errAgentEmpty
+				default:
+					lastErr = errAgentFormat
+				}
+				sink.Step(AgentStepRecord{Round: round, Tool: "parse", Result: lastErr.Error(), OK: false, Err: lastErr.Error()})
+				if attempt == 0 {
+					continue
+				}
+				break rounds
+			}
+			lastErr = nil
 			if parsed.Kind == "tool" {
 				summary, ok := runAgentTool(parsed.Tool, parsed.Args, in)
 				line := fmt.Sprintf("[工具 %s] %s", parsed.Tool, summary)
@@ -238,15 +295,6 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 					in.ToolNote(summary)
 				}
 				break // 工具轮消耗一轮
-			}
-			if parsed.Kind != "plan" {
-				if parseRetry < agentMaxParseRetry {
-					parseRetry++ // 同一轮内重试：round 不前进 → 不额外计轮、不额外计费
-					continue
-				}
-				sink.Step(AgentStepRecord{Round: round, Tool: "parse", Result: "模型没有返回 JSON", OK: false, Err: "模型没有返回 JSON"})
-				lastErr = errors.New("模型没有返回 JSON")
-				break
 			}
 			plan := BuildAgentPlan(parsed, opts, in.Pricer, round, maxRounds, in.Mode)
 			plan.Question = in.Question
@@ -280,7 +328,7 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 		return res
 	}
 	if lastErr == nil {
-		lastErr = errors.New("模型没有返回可用的计划")
+		lastErr = errAgentNoPlan
 	}
 	res.Err = lastErr
 	return res
@@ -311,7 +359,7 @@ func appendAgentToolFeed(feed []string, line string) []string {
 }
 
 // agentChat 在 goroutine 里跑一轮模型调用，超时/取消都不阻塞循环。
-// delta 非空且网关实现了 ChatStream 时，思考文字会边生成边交出来；流式失败且一个字都没有，再退回一次性调用。
+// 支持流式的网关可以直接处理非流式响应。调用已经发出后，不因空结果或报错再暗中发起一次请求。
 func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt string, timeout time.Duration, images []*model.Asset, delta func(reason, content string)) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -342,15 +390,15 @@ func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt stri
 				ChatStreamContext(ctx context.Context, modelName, prompt string, opts ChatParams, images []*model.Asset, onDelta func(reasonDelta, contentDelta string)) (string, error)
 			}); ok {
 				text, err = streamer.ChatStreamContext(callCtx, modelName, prompt, opts, images, delta)
-				streamed = err == nil || text != ""
+				streamed = true
 			} else if streamer, ok := chatter.(interface {
 				ChatStream(modelName, prompt string, opts ChatParams, images []*model.Asset, onDelta func(reasonDelta, contentDelta string)) (string, error)
 			}); ok {
 				text, err = streamer.ChatStream(modelName, prompt, opts, images, delta)
-				streamed = err == nil || text != ""
+				streamed = true
 			}
 		}
-		// 已经超时或取消就不再退回一次性调用：结果没人要了，白花一次上游费用
+		// 未实现流式接口的网关走原来的普通请求。
 		if !streamed && callCtx.Err() == nil {
 			if vision, ok := chatter.(interface {
 				ChatWithImages(modelName, prompt string, images []*model.Asset) (string, error)
@@ -368,7 +416,7 @@ func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt stri
 	case o := <-ch:
 		return o.text, o.err
 	case <-timer.C:
-		return "", fmt.Errorf("本轮模型调用超时（%s）", timeout)
+		return "", fmt.Errorf("本轮模型调用超时（%s）: %w", timeout, context.DeadlineExceeded)
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
@@ -450,6 +498,7 @@ type AgentParams struct {
 	RetryOf      int            `json:"retry_of,omitempty"`
 	Nodes        []agentNodeRef `json:"nodes"`
 	History      []AssistTurn   `json:"history"`
+	Memory       *AgentMemory   `json:"memory,omitempty"`
 	PlanBytes    int            `json:"plan_bytes"`
 	RoundsUsed   int            `json:"rounds_used"`
 	// Free 创建时是否命中免积分对话开关（契约第 7 条）：一次落库，之后运营翻转开关不影响在途任务。
@@ -458,7 +507,7 @@ type AgentParams struct {
 	// 老任务没有这两字段，按空读，回放时提示词与当时没选技能一样。
 	SkillTitle string `json:"skill_title,omitempty"`
 	SkillGuide string `json:"skill_guide,omitempty"`
-	// ImageIds 本轮用户附带的图片，最多 4 张。只在第一轮送给模型看。
+	// ImageIds 本轮用户附带的图片，最多 4 张。
 	ImageIds []int `json:"image_ids,omitempty"`
 	// ImageModel / VideoModel 这一轮实际用的向导默认图片、视频模型。
 	ImageModel string `json:"image_model,omitempty"`
@@ -477,6 +526,7 @@ type AgentRequest struct {
 	Model        string       `json:"model"`
 	Nodes        []AssistNode `json:"nodes"`
 	History      []AssistTurn `json:"history"`
+	Memory       *AgentMemory `json:"memory,omitempty"`
 	MaxRounds    int          `json:"max_rounds"`
 	// SkillId 选中的一个技能。SkillIds 可带多个，选一个加一个。都空表示没选。
 	SkillId  int   `json:"skill_id"`
@@ -793,7 +843,7 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	}
 	prompt := BuildAgentPrompt(AgentPromptInput{
 		Mode: mode, Kinds: AgentKindSchemas(), Models: agentCatalogHints(DBModelCatalog{}),
-		Canvas: AgentCanvasText(nodes, agentNodeRecords(last)), History: history,
+		Canvas: AgentCanvasText(nodes, agentNodeRecords(last)), History: history, Memory: req.Memory,
 		Question: question, WorkCategory: category, SkillTitle: skillTitle, SkillGuide: skillGuide,
 		HasImages: len(imageIds) > 0,
 		Round:     1, MaxRounds: maxRounds,
@@ -804,7 +854,7 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	})
 	params := agentTaskParams{Agent: &AgentParams{
 		Question: question, WorkCategory: category, Mode: mode, MaxRounds: maxRounds,
-		Nodes: agentNodeRefs(nodes, last), History: history,
+		Nodes: agentNodeRefs(nodes, last), History: history, Memory: req.Memory.trimmed(),
 		Free: freeChat, SkillTitle: skillTitle, SkillGuide: skillGuide, ImageIds: imageIds,
 		ImageModel: imageModel, VideoModel: videoModel,
 	}}
@@ -899,7 +949,7 @@ func NewAgentRetryTask(userId int, cv *model.Canvas, src *model.GenerationTask, 
 	params := agentTaskParams{Agent: &AgentParams{
 		WorkCategory: srcParams.Agent.WorkCategory,
 		Question:     srcParams.Agent.Question, Mode: mode, MaxRounds: rounds, RetryOf: src.Id,
-		Nodes: srcParams.Agent.Nodes, History: history,
+		Nodes: srcParams.Agent.Nodes, History: history, Memory: srcParams.Agent.Memory,
 		Free:       setting.IsChatFreeEnabled(),
 		SkillTitle: srcParams.Agent.SkillTitle,
 		SkillGuide: srcParams.Agent.SkillGuide,
@@ -1005,7 +1055,7 @@ func RunAgentLoop(task *model.GenerationTask, chatter AgentChatter) {
 		Images: agentImageAssets(task.UserId, ap.ImageIds), Mode: mode,
 		MaxRounds: maxRounds, RoundTimeout: setting.GetAgentRoundTimeout(), TotalTimeout: setting.GetAgentTotalTimeout(),
 		MaxNodes: setting.GetAgentMaxNodes(), MaxPoints: setting.GetAgentMaxPoints(),
-		Nodes: nodes, LastTasks: last, History: ap.History, Canvas: cv,
+		Nodes: nodes, LastTasks: last, History: ap.History, Memory: ap.Memory, Canvas: cv,
 		Catalog: DBModelCatalog{}, Pricer: dbAssistPricer{isMember: isMember}, IsMember: isMember,
 		// 事实按任务创建时落库的 free 标记渲染：开关翻转后仍在跑的免费任务，提示词口径也不能变
 		Facts: agentFactsFor(task.UserId, task.TeamId, IsFreeChatTask(task)),
@@ -1027,8 +1077,9 @@ func RunAgentLoop(task *model.GenerationTask, chatter AgentChatter) {
 	}
 	plan := result.Plan
 	if plan == nil {
+		common.SysLog(fmt.Sprintf("agent: task=%d rounds=%d failed: %s", task.Id, result.RoundsUsed, agentFailureMessage(result.Err)))
 		Track(task.UserId, "agent_plan_failed", map[string]any{"task_id": task.Id, "rounds": result.RoundsUsed})
-		_ = FailTask(task.Id, "模型没有按要求返回 JSON，请重试")
+		_ = FailTask(task.Id, agentFailureMessage(result.Err))
 		return
 	}
 	used := result.RoundsUsed

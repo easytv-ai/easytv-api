@@ -3,7 +3,35 @@ package service
 import (
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestAgentLiveSlowStorageDoesNotBlockStream(t *testing.T) {
+	live := newAgentLive(42)
+	started, release, done := make(chan struct{}, 2), make(chan struct{}), make(chan struct{})
+	defer close(release)
+	live.save = func(_ int, _ string) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	}
+	go func() {
+		live.deltas("第一段", "")
+		<-started
+		live.deltas("第二段", "")
+		live.endRound()
+		live.stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+		if got := live.text(); got != "第一段第二段" || len(started) != 0 {
+			t.Fatalf("进度写入阻塞或丢失了结果: %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("写进度阻塞了模型输出")
+	}
+}
 
 func TestPartialThoughtStreamsBeforeJSONCloses(t *testing.T) {
 	if got := partialThought(""); got != "" {

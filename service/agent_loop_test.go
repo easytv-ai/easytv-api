@@ -24,6 +24,32 @@ type agentScriptChatter struct {
 	opts    []ChatParams
 }
 
+type visualAgentChatter struct {
+	*agentScriptChatter
+	seen [][]*model.Asset
+}
+
+func (c *visualAgentChatter) ChatWithImages(name, prompt string, images []*model.Asset) (string, error) {
+	c.seen = append(c.seen, images)
+	return c.Chat(name, prompt)
+}
+
+func TestAgentImageAndMemoryAfterTool(t *testing.T) {
+	c := &visualAgentChatter{agentScriptChatter: &agentScriptChatter{replies: []string{
+		agentToolReply, `{"reply":"已沿用产品图","memory":{"goal":"香水广告","stage":"分镜"},"reference_nodes":["n1"],"changes":[]}`,
+	}}}
+	in := agentLoopInput(c)
+	in.Images = []*model.Asset{{}}
+	in.Memory = &AgentMemory{Goal: "香水广告", Constraints: "保留金色瓶盖"}
+	out := agentRunLoop(t, c, in, NoopAgentStepSink{})
+	if len(c.seen) != 2 || !reflect.DeepEqual(c.seen[1], in.Images) || !strings.Contains(c.promptAt(1), "保留金色瓶盖") {
+		t.Fatal("查模型后丢失参考图或创作摘要")
+	}
+	if out.Plan == nil || out.Plan.Memory == nil || out.Plan.Memory.Stage != "分镜" || !reflect.DeepEqual(out.Plan.ReferenceNodes, []string{"n1"}) {
+		t.Fatalf("未保留模型更新的创作摘要或引用目标 %+v", out.Plan)
+	}
+}
+
 func (c *agentScriptChatter) Chat(modelName, prompt string) (string, error) {
 	c.mu.Lock()
 	c.prompts = append(c.prompts, prompt)
@@ -74,6 +100,50 @@ func (c *agentScriptChatter) optsAt(i int) ChatParams {
 }
 
 type recordingSink struct{ steps []AgentStepRecord }
+
+func TestAgentPerfumePlanRecovery(t *testing.T) {
+	const question = "帮我做一条15秒的高端香水广告，保持瓶身一致，电影质感。"
+	const answer = `{"reply":"先确认瓶身","changes":[],"ask":{"kind":"image","question":"请上传产品正面照"},"memory":{"goal":"15秒广告","constraints":["瓶身一致","电影质感"]}}`
+	encoded, _ := json.Marshal(answer)
+	for _, raw := range []string{answer, string(encoded), "<think>示例 {\"tool\":\"get_canvas\"}</think>\n" + answer} {
+		c := &agentScriptChatter{replies: []string{raw}}
+		in := agentLoopInput(c)
+		in.Question = question
+		res := agentRunLoop(t, c, in, NoopAgentStepSink{})
+		if c.calls() != 1 || res.Plan == nil || res.Plan.Ask == nil || res.Plan.Ask.Kind != "image" ||
+			res.Plan.Memory == nil || res.Plan.Memory.Constraints != "瓶身一致；电影质感" {
+			t.Fatalf("应当一轮保留素材卡和创作约束: %+v", res)
+		}
+	}
+	c := &agentScriptChatter{replies: []string{`{"reply":"未完`, answer}}
+	in := agentLoopInput(c)
+	in.Question = question
+	res := agentRunLoop(t, c, in, NoopAgentStepSink{})
+	if c.calls() != 2 || res.RoundsUsed != 1 || res.Plan == nil || !res.Plan.Validate.OK || !strings.Contains(c.promptAt(1), question) {
+		t.Fatalf("格式修复没有保留用户需求或额外计轮: %+v", res)
+	}
+}
+
+func TestAgentNoPlanAndGatewayFailures(t *testing.T) {
+	for _, tc := range []struct {
+		replies []string
+		message string
+		calls   int
+	}{
+		{nil, "模型服务请求失败", 1},
+		{[]string{""}, "正文", 2},
+		{[]string{"<think>{\"reply\":\"不可执行\"}"}, "未能读取", 2},
+		{[]string{agentToolReply}, "轮数上限", 1},
+	} {
+		c := &agentScriptChatter{replies: tc.replies}
+		in := agentLoopInput(c)
+		in.MaxRounds = 1
+		res := agentRunLoop(t, c, in, NoopAgentStepSink{})
+		if res.Plan != nil || res.Err == nil || c.calls() != tc.calls || !strings.Contains(agentFailureMessage(res.Err), tc.message) {
+			t.Fatalf("失败原因或调用数错误: %+v calls=%d", res, c.calls())
+		}
+	}
+}
 
 func (s *recordingSink) Step(r AgentStepRecord) { s.steps = append(s.steps, r) }
 
@@ -189,16 +259,16 @@ func TestAgentLoopStopsWhenCancelled(t *testing.T) {
 	}
 }
 
-// TestAgentLoopParseRetryPerRound 每一轮解析失败都能重试一次（重试不额外计轮、不额外计费）。
-func TestAgentLoopParseRetryPerRound(t *testing.T) {
+// 连续格式错误只修复一次，不跨轮重复相同请求。
+func TestAgentLoopParseRetryBounded(t *testing.T) {
 	chatter := &agentScriptChatter{replies: []string{"我觉得可以这样改", "再想想", "还是不给你 JSON"}}
 	in := agentLoopInput(chatter)
 	in.MaxRounds = 2
 	res := agentRunLoop(t, chatter, in, NoopAgentStepSink{})
-	if chatter.calls() != 4 {
-		t.Fatalf("两轮各重试一次 → 应调 4 次，实际 %d", chatter.calls())
+	if chatter.calls() != 2 || !strings.Contains(chatter.promptAt(1), "【格式修复】") {
+		t.Fatalf("应且只应修复一次，实际调用 %d 次", chatter.calls())
 	}
-	if res.RoundsUsed != 2 {
+	if res.RoundsUsed != 1 {
 		t.Fatalf("重试不额外计轮：RoundsUsed=%d", res.RoundsUsed)
 	}
 	if res.Err == nil || res.Plan != nil {
@@ -254,7 +324,7 @@ func TestAgentLoopRepaired(t *testing.T) {
 	}
 }
 
-// TestAgentLoopRoundTimeout 单轮超时：本轮记失败、进下一轮（上限仍受 MaxRounds 约束）。
+// TestAgentLoopRoundTimeout 超时立即收尾，不按最大轮数重复等待。
 func TestAgentLoopRoundTimeout(t *testing.T) {
 	chatter := &agentScriptChatter{replies: []string{agentGoodPlanReply}, delay: 300 * time.Millisecond}
 	in := agentLoopInput(chatter)
@@ -262,11 +332,11 @@ func TestAgentLoopRoundTimeout(t *testing.T) {
 	in.RoundTimeout = 20 * time.Millisecond
 	sink := &recordingSink{}
 	res := agentRunLoop(t, chatter, in, sink)
-	if res.RoundsUsed != 2 || chatter.calls() != 2 {
-		t.Fatalf("超时也要走完轮数：calls=%d RoundsUsed=%d", chatter.calls(), res.RoundsUsed)
+	if res.RoundsUsed != 1 || chatter.calls() != 1 {
+		t.Fatalf("超时后不应原样重跑：calls=%d RoundsUsed=%d", chatter.calls(), res.RoundsUsed)
 	}
-	if res.Plan != nil || res.Err == nil {
-		t.Fatalf("两轮都超时 → 硬错误：plan=%v err=%v", res.Plan, res.Err)
+	if res.Plan != nil || !errors.Is(res.Err, context.DeadlineExceeded) || !strings.Contains(agentFailureMessage(res.Err), "超时") {
+		t.Fatalf("应显示超时原因：plan=%v err=%v", res.Plan, res.Err)
 	}
 	if step := sink.findByTool("chat"); step == nil || step.OK {
 		t.Fatalf("超时必须留下失败步：%+v", step)

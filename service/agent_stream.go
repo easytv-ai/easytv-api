@@ -71,11 +71,13 @@ type agentLive struct {
 	history strings.Builder
 	saved   string
 	savedAt time.Time
+	writing bool
+	save    func(int, string) error
 	stopped bool
 }
 
 func newAgentLive(taskId int) *agentLive {
-	return &agentLive{taskId: taskId}
+	return &agentLive{taskId: taskId, save: setRunningTaskText}
 }
 
 func (a *agentLive) deltas(reason, content string) {
@@ -196,23 +198,30 @@ func clipRunesTail(text string, max int) string {
 	return string(r[len(r)-max:])
 }
 
-// flush 必须在持有 a.mu 时调用。
+// flush 必须在持有 a.mu 时调用。接收模型输出不能等待数据库，每个任务至多一个在途更新。
+// 进度只保留最新快照，最终文本由 CompleteTask 一次写入。
 func (a *agentLive) flush(force bool) {
-	if a.stopped || a.taskId <= 0 {
+	if a.stopped || a.taskId <= 0 || a.writing {
 		return
 	}
+	if !force && time.Since(a.savedAt) < 500*time.Millisecond {
+		return
+	}
+	a.savedAt = time.Now()
 	text := a.visible()
 	if text == "" || text == a.saved {
 		return
 	}
-	if !force && !a.savedAt.IsZero() && time.Since(a.savedAt) < 200*time.Millisecond {
-		return
-	}
-	if err := setRunningTaskText(a.taskId, text); err != nil {
-		return
-	}
-	a.saved = text
-	a.savedAt = time.Now()
+	a.writing = true
+	go func() {
+		err := a.save(a.taskId, text)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.writing = false
+		if err == nil {
+			a.saved = text
+		}
+	}()
 }
 
 // setRunningTaskText 只在任务还在跑时更新文本。已经写完计划的任务不会被后到的刷新盖掉。

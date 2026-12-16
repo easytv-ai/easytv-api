@@ -80,8 +80,8 @@ func createTranscribeJob(job *model.MediaJob, action *MediaAction, src *model.As
 	if prepared && src.Type != model.AssetTypeAudio {
 		return nil, errors.New("请先抽出音轨再转写")
 	}
-	if !prepared && !FFmpegAvailable() {
-		return nil, errors.New("服务器未安装 ffmpeg，暂不能转写")
+	if (!prepared || common.ProcessRole() == common.RoleAPIOnly) && !MediaProcessingAvailable() {
+		return nil, errors.New("媒体处理服务暂不可用，无法转写")
 	}
 	if DefaultStorage == nil {
 		return nil, errors.New("存储未配置，暂不能处理")
@@ -265,14 +265,11 @@ func transcriptSeconds(result TranscribeResult) float64 {
 	return d
 }
 
-// claimTranscribeJob worker 领取转写作业：计费任务还在进行中才领；被取消 / 超时判失败的作业直接标失败（积分已由任务侧退回）。
-func claimTranscribeJob(j *model.MediaJob, t *model.GenerationTask) bool {
+// 已领取的转写作业仅在计费任务仍有效时执行。
+func transcribeTaskReady(j *model.MediaJob, t *model.GenerationTask) bool {
 	switch t.Status {
 	case model.TaskStatusPending, model.TaskStatusRunning:
-		if model.ClaimMediaJobById(j.Id) {
-			j.Status = model.MediaStatusRunning
-			return true
-		}
+		return true
 	case model.TaskStatusCancelled:
 		finishMediaFail(j, "转写已取消")
 	default:

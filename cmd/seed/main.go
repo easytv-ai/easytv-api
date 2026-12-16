@@ -433,7 +433,8 @@ func seedAssets(userId int) {
 	fmt.Printf("assets: +%d (total %d)\n", created, len(items))
 }
 
-// seedBilling 会员计划 / 积分包 / 促销 / 模型定价（与 easytv-web pricing-plans.ts 一致）+ 演示账号赠送积分。
+// seedBilling 初始化会员计划、积分包、促销和演示账号赠送积分。
+// 模型定价由管理后台维护，避免重跑演示脚本时恢复已下架的模型。
 func seedBilling(userId int) {
 	plans := []model.MembershipPlan{
 		{Code: "starter", Name: "入门", MonthlyOrigin: 199, MonthlyPrice: 129, MonthlyPoints: 800, AddOnPoints: 400, AddOnPrice: 36, Concurrent: 6, StorageGb: 50, SortOrder: 0},
@@ -480,30 +481,6 @@ func seedBilling(userId int) {
 		}
 		fmt.Println("promo: saved")
 	}
-
-	// 模型定价：模型标识需与 EASYAPI_*_MODELS 一致，这里用 .env 示例值
-	prices := []model.ModelPrice{
-		{Model: "kling-v1", Type: model.TaskTypeVideo, Label: "可灵 1.0 · 720P", Unit: model.PriceUnitSecond, PointsPerUnit: 8, MemberPointsPerUnit: 6},
-		{Model: "jimeng_vgfm_t2v_l20", Type: model.TaskTypeVideo, Label: "即梦 T2V", Unit: model.PriceUnitSecond, PointsPerUnit: 5, MemberPointsPerUnit: 4},
-		{Model: "gpt-image-1", Type: model.TaskTypeImage, Label: "GPT Image 1", Unit: model.PriceUnitImage, PointsPerUnit: 2},
-		{Model: "flux-schnell", Type: model.TaskTypeImage, Label: "Flux Schnell", Unit: model.PriceUnitImage, PointsPerUnit: 1},
-		{Model: "gpt-4o-mini", Type: model.TaskTypeText, Label: "GPT-4o mini", Unit: model.PriceUnitCall, PointsPerUnit: 1},
-		{Model: "deepseek-chat", Type: model.TaskTypeText, Label: "DeepSeek V3", Unit: model.PriceUnitCall, PointsPerUnit: 1},
-		{Model: "tts-1", Type: model.TaskTypeAudio, Label: "TTS 1", Unit: model.PriceUnitCall, PointsPerUnit: 2},
-	}
-	created = 0
-	for i := range prices {
-		var count int64
-		model.DB.Model(&model.ModelPrice{}).Where("model = ?", prices[i].Model).Count(&count)
-		if count > 0 {
-			continue
-		}
-		if err := prices[i].Insert(); err != nil {
-			panic(err)
-		}
-		created++
-	}
-	fmt.Printf("model prices: +%d (total %d)\n", created, len(prices))
 
 	// 演示账号赠送 1000 积分（有效期 365 天），已赠过不重复
 	var giftCount int64

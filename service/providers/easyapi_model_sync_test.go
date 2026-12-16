@@ -88,6 +88,30 @@ func TestParseGatewayVideoReference(t *testing.T) {
 	}
 }
 
+func TestVideoRequestSpec(t *testing.T) {
+	spec := videoRequestSpec(json.RawMessage(`{"video":{"input":["text","image","video"],"properties":{
+		"duration":{"enum":[-1,2,10,30],"description":"total input video duration plus output duration must not exceed 30 seconds"},
+		"input_references":{"media_constraints":{
+			"reference_image":{"min_side_length":240,"max_side_length":8000,"max_aspect_ratio":8},
+			"reference_video":{"min_duration_seconds":1,"max_duration_seconds":15,"max_total_duration_seconds":15,"max_count":5}}}
+	}}}`))
+	img := spec.Media["reference_image"]
+	if img.MinSide != 240 || img.MaxSide != 8000 || img.MaxAspectRatio != 8 {
+		t.Fatalf("missing reference image limits: %+v", img)
+	}
+	rule := spec.Media["reference_video"]
+	if rule.MinSeconds != 1 || rule.MaxSeconds != 15 || rule.MaxTotalSeconds != 15 || *rule.MaxCount != 5 || spec.CombinedLimit != 30 {
+		t.Fatalf("missing video limits: %+v", spec)
+	}
+	spec = videoRequestSpec(json.RawMessage(`{"video":{"input":["text","image"],"properties":{
+		"duration":{"description":"支持 4–30 或 -1"},
+		"input_references":{"items":{"properties":{"role":{"enum":["reference_video","first_frame"]}}}}
+	}}}`))
+	if !spec.NoVideo || spec.MinDuration != 4 || spec.MaxDuration != 30 {
+		t.Fatalf("wrong model input or output: %+v", spec)
+	}
+}
+
 func TestInputRolesFromParams(t *testing.T) {
 	wan := json.RawMessage(`{"video":{"properties":{"input_references":{"type":"array","items":{"type":"object","properties":{
 		"role":{"type":"string","enum":["first_frame","last_frame","reference_image","reference_video","reference_audio"]}}}}}}}`)

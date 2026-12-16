@@ -50,12 +50,41 @@ type retakeSegmentSpec struct {
 	Retried     bool    `json:"retried"`     // 已经去掉末帧重提过一次
 }
 
+// 对已提交的参考视频重拍任务只追加回拼，不再次调用生成模型。
+func queueRetakeStitch(j *model.MediaJob, src *model.Asset, params map[string]any) (*model.MediaJob, error) {
+	id := paramInt(params, "clip_task_id", 0)
+	task, err := model.GetUserTask(j.UserId, id)
+	if id <= 0 || err != nil || task.Type != model.TaskTypeVideo || task.TeamId != j.TeamId || task.CanvasId != j.CanvasId || task.NodeId != j.NodeId || j.NodeId == "" {
+		return nil, errors.New("重拍任务与画布节点不匹配")
+	}
+	spec := retakeSegmentSpec{Start: mediaParamFloat(params, "start", -1), End: mediaParamFloat(params, "end", -1), SrcDuration: src.Duration}
+	if spec.SrcDuration <= 0 {
+		spec.SrcDuration = mediaParamFloat(params, "duration", 0)
+	}
+	if spec.Start < 0 || spec.SrcDuration <= 0 || spec.End > 7200 {
+		return nil, errors.New("重拍区间无效")
+	}
+	if err := checkRetakeRange(&spec); err != nil {
+		return nil, err
+	}
+	if err := checkMediaQueue(j.UserId, j.TeamId); err != nil {
+		return nil, err
+	}
+	raw, _ := json.Marshal(spec)
+	j.Params, j.TaskId = string(raw), id
+	if err := j.Insert(); err != nil {
+		return nil, err
+	}
+	j.FillView()
+	return j, nil
+}
+
 // createRetakeSegmentJob 片段重拍：校验区间 → 取帧 → 建任务 → 落壳。
 func createRetakeSegmentJob(job *model.MediaJob, action *MediaAction, src *model.Asset, req MediaJobRequest) (*model.MediaJob, error) {
 	if src.Type != model.AssetTypeVideo {
 		return nil, errors.New("只能对视频做片段重拍")
 	}
-	if !FFmpegAvailable() {
+	if !FFmpegAvailable() || !MediaProcessingAvailable() {
 		return nil, errors.New("服务器未安装 ffmpeg，暂不能重拍")
 	}
 	if DefaultStorage == nil {
@@ -303,7 +332,7 @@ func retakeRetryWithoutLastFrame(j *model.MediaJob, failed *model.GenerationTask
 	}
 	spec.LastFrame, spec.Retried = 0, true
 	specJSON, _ := json.Marshal(spec)
-	if err := model.UpdateMediaJob(j.Id, map[string]any{"task_id": task.Id, "params": string(specJSON)}); err != nil {
+	if err := model.UpdateMediaJob(j.Id, map[string]any{"task_id": task.Id, "params": string(specJSON), "status": model.MediaStatusQueued, "started_at": 0}); err != nil {
 		_ = FailTask(task.Id, "更新重拍作业失败")
 		return false
 	}
@@ -464,22 +493,29 @@ func claimReadyPipelineJob() *model.MediaJob {
 	for _, j := range model.ListQueuedPipelineJobs(20) {
 		t, err := model.GetTaskById(j.TaskId)
 		if err != nil {
-			finishMediaFail(j, "生成任务不存在")
+			if errors.Is(err, model.ErrNotFound) && model.ClaimPipelineJob(j.Id, j.TaskId) {
+				finishMediaFail(j, "生成任务不存在")
+			}
 			continue
 		}
+		if j.Action != "transcribe" && t.Status != model.TaskStatusSucceeded && t.Status != model.TaskStatusFailed && t.Status != model.TaskStatusCancelled {
+			continue
+		}
+		// 领取后再处理终态或发起计费重试，避免多实例同时处理同一快照。
+		if !model.ClaimPipelineJob(j.Id, j.TaskId) {
+			continue
+		}
+		j.Status = model.MediaStatusRunning
 		if j.Action == "transcribe" {
 			// 转写的计费任务没有提交网关，一直停在 running：只要没被取消 / 超时判失败就能领
-			if claimTranscribeJob(j, t) {
+			if transcribeTaskReady(j, t) {
 				return j
 			}
 			continue
 		}
 		switch t.Status {
 		case model.TaskStatusSucceeded:
-			if model.ClaimMediaJobById(j.Id) {
-				j.Status = model.MediaStatusRunning
-				return j
-			}
+			return j
 		case model.TaskStatusFailed:
 			if retakeRetryWithoutLastFrame(j, t) {
 				continue
@@ -499,7 +535,7 @@ func claimReadyPipelineJob() *model.MediaJob {
 // runPipelineJob 复合作业的第二阶段（目前只有片段重拍）。
 func runPipelineJob(j *model.MediaJob) {
 	switch j.Action {
-	case "retake_segment":
+	case "retake_segment", "retake_stitch":
 		runRetakeStitch(j)
 	case "transcribe":
 		runTranscribeJob(j)

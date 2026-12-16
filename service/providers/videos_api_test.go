@@ -129,6 +129,32 @@ func TestVideosAPIRequestAndContentFallback(t *testing.T) {
 	}
 }
 
+func TestVideosAPIFiltersStaleParams(t *testing.T) {
+	previous := gatewayDeclaredKeys
+	defer func() { gatewayDeclaredKeys = previous }()
+	gatewayDeclaredKeys = func(string) (map[string]bool, bool) {
+		return map[string]bool{"duration": true, "resolution": true}, true
+	}
+	var created map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&created)
+		_, _ = w.Write([]byte(`{"id":"test","status":"queued"}`))
+	}))
+	defer srv.Close()
+	p := NewEasyAPIProvider(srv.URL, "test", nil)
+	_, err := p.CreateVideosAPITask("video-test", "夜景", nil, taskParams{
+		"duration": float64(5), "resolution": "720P", "ratio": "16:9", "audio": true, "watermark": false, "camera_fixed": true,
+	})
+	if err != nil || created["duration"] != float64(5) || created["resolution"] == nil {
+		t.Fatalf("%v: %v", err, created)
+	}
+	for _, key := range []string{"aspect_ratio", "generate_audio", "watermark", "metadata"} {
+		if _, ok := created[key]; ok {
+			t.Errorf("leaked %s: %v", key, created)
+		}
+	}
+}
+
 func TestVideosAPISmartDurationAndModelFields(t *testing.T) {
 	var created map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

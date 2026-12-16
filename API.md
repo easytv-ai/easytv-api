@@ -776,7 +776,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 ### 6.5 seed 与迁移
 
-- seed 灌入 4 个会员计划、4 个积分包、`BillingPromo`、7 条模型定价（与 `.env` 示例模型对应，模型标识改为网关实际名后请同步改定价）。
+- seed 灌入 4 个会员计划、4 个积分包和 `BillingPromo`。模型定价由管理后台从网关导入或手动配置，重跑 seed 不会补回已删除的模型。
 - 演示账号赠送 1000 积分（source = gift，365 天）。
 - `EASYTV_LIVE_DB=1 go test ./tests -run TestLiveBillingFlow` 在真实库上跑一遍履约/预扣/退款闭环。
 - 已有的 `quota` 不迁移。
@@ -1334,6 +1334,7 @@ timeline = { aspect: 16:9|9:16|1:1, resolution: 720p|1080p, subtitles, voice, la
 |---|---|---|
 | POST | `/user/canvas/:id/batch` | `{ budget_points?, items: [{ node_id, layer, type, model, prompt, params, inputs: [{asset_id, role}], depends: [{node_id, role, from?}] }] }`。同一画布同时只能有一个进行中 / 暂停的批次；最多 80 个节点；节点必须在画布里；依赖指向本批次节点，或画布里已有产物的节点；不能成环；count 只能是 1。`from=last_frame` 表示上游是视频：等它成功后抽末帧，按 `role`（缺省 `first_frame`）作为输入，抽到的图片资产 id 记回依赖，重跑不再抽。模型参数表明确不收 `first_frame` 时该条失败；只收首帧、不收 `reference_video` 时去掉参考视频并把 `params.mode` 改成 `fl2v`。返回批次（含估算总积分 `estimate_points`） |
 | GET | `/user/canvas/:id/batch` | 画布最近一个批次（含 `items`），没有时 `data=null` |
+| POST | `/user/batch/:id/stop-pending` | 批次所有者可停止运行中或暂停中的批次。批次和所有 `waiting` 条目原子改为 `cancelled`。已经开始提交的任务继续生成并正常计费，已完成的结果保留。返回更新后的批次和条目。|
 | POST | `/user/batch/:id/pause` / `resume` / `cancel` / `retry-failed` | 暂停只停止提交（已提交的继续跑并同步结果）；取消只停掉还没提交的条目。已经交给模型的图片 / 视频 / 音频继续跑、不退分，worker 仍同步它们的结果；只重跑失败把 failed / skipped 条目放回 waiting，批次回到 running |
 
 worker 每轮：
@@ -2208,7 +2209,9 @@ POST /user/media/jobs
 不新增接口。画布视频节点工具条「爆款复刻」分两段，全部复用既有接口。粉色发送在拉片完成前只做第 1 段，不会直接出成片。
 
 1. **拉片**：前端浏览器抽关键帧上传（OSS 视频没有 CORS 头时浏览器读不到，改提交 `extract_frames` 作业 `mode=spread` 由服务端 ffmpeg 抽帧，用 `outputs[].time` 与作业写回的资产 `duration` / `width` / `height` 还原时间轴）后，建一个文本任务（`type=text`，看图模型，`params.reverse=timestamped`）。提示词要求输出镜头 JSON（`shots` 最多 8 段）以及可替换的 `roles` / `scenes` / `elements`。原文落成一个文本节点；解析结果写入原片节点 `viralPlan`。拉片失败（没有看图模型、抽帧失败、结果里没有分镜）就停在确认条，不再出片。悬浮条在时长读完前发送按钮是灰的，旁边的数字是这次文本任务的预估积分。
-2. **替换后再按镜生成**：用户在悬浮条里给角色 / 场景 / 元素选替换图，可改镜头文案和额外要求。确认后每个镜头各建一条视频任务（`POST /user/task`，`type=video`）。`inputs` 里原片作 `reference_video`，替换图按面板顺序作 `reference`；提示词写明「参考图 N 替换某个对象」和这一镜的时间段。`duration` 落到模型 `durations` 里最接近该镜时长的档，`ratio` 按原片像素尺寸取最接近的常用比例，`resolution` 优先 720P → 1080P → 清单第一个，`audio` 取模型是否 `native_audio`。总价确认一次。生成完成后，选中这些镜头用既有成片拼接即可，这一步不自动合成。
+2. **确认替换素材并按镜头生成**。用户可以修改分镜、替换描述和额外要求。替换图按面板顺序写入各镜头节点及 `inputs`，角色为 `reference`。换图后默认只用分镜和新图，勾选「同时参考原视频」才附带原视频片段。参数按所选模型详情确定。
+
+单镜调用 `POST /user/task`。多镜调用 `POST /user/canvas/:id/batch`，总价确认一次。换图后每镜通过 `{node_id: 上一镜, role: ""}` 等待前一镜成功，不引入上一镜画面。未换图时沿用末帧衔接。运行队列可通过 `stop-pending` 停止剩余任务。生成后由用户选择镜头拼接。
 
 模型只列 `abilities` 含 `video_reference` 的已定价视频模型（见 23.1）；默认 = 上次复刻用过的 → `GrowthComposeVideoModel`（`/app/config` 的 `growth.compose_video_model`）→ 清单第一个。运营要让某个模型出现在复刻下拉里，在定价表单勾「参考视频」即可。
 
@@ -2352,13 +2355,20 @@ L1 智能引用、L2 Slash 快捷入口全在前端，不动接口；L3 工作�
 | `history` | 否 | 之前的对话，最多 8 条 |
 | `max_rounds` | 否 | 夹到 `[1,8]`；缺省 → 运营配置（patch 默认 4 / generate 默认 6） |
 | `skill_id` | 否 | 对话栏选中的技能。须是官方 / 已上架 / 本人技能，否则 `技能不存在或未上架`。手册写入规划提示词的【当前技能】，不拼进 `question`（`question` 仍 ≤ 1000 字）。0 或不传表示没选技能 |
-| `image_ids` | 否 | 本轮用户附带的图片资产 id，最多 4 张，须是本人的图片。第一轮规划会把画面一并送给模型；不是图片或不存在则 `附带的图片不存在` |
+| `image_ids` | 否 | 最多 4 张本人图片的资产 id。规划、工具回灌及修复轮均携带图片。不是图片或不存在则 `附带的图片不存在` |
+| `memory` | 否 | 本会话上轮的创作摘要，含 `goal`、`constraints`、`stage`，分别截取 160、400、80 字。只作历史数据，不授予执行权限 |
 
 返回 `data = taskView(task)`（同 13 节的任务视图，含 `id/status/progress/error_msg/points_frozen/cost_points`）；免积分对话下 `points_frozen=0`、`cost_points=0`（见 32.5）。前端拿 `data.id` 轮询下一个接口。
 
 错误（`success:false`）：`请输入问题` / `问题太长了，最多 1000 字` / `技能不存在或未上架` / `附带的图片不存在` / `暂无可用的文本模型` / `模型 xxx 暂未接入` / `对话式工作流生成暂未开启` / `今日 AI 对话次数已用完（N 次），开通会员可无限次使用`（当日免费次数用尽，`data.reason=chat_quota_exceeded`、`data.daily_limit=N`，见 32.5 / 32.8） / `资源不存在`（画布不属于自己或无权）/ `你在团队里是查看者，只能查看这张画布` / `无效的参数`（请求体不是 JSON）/ `操作过于频繁，请稍后再试`（`UserCriticalRateLimit("task")`，60s/30 次，HTTP 仍是 200）。
 
 ### 32.3 `GET /user/canvas/:id/agent/:task_id`
+
+纯文字选择题可返回 `ask.multiple`（可多选）及 `ask.more`（最多 3 个后续问题，每项含 `question`、`options` 和可选的 `multiple`）。同组问题合并为一次回复。素材卡不附带后续题。手动模式下，客户端可以在新增媒体节点应用前编辑模型和规格。任务返回的估价仅对应原计划，调整后的草稿须重新估算并以实际节点核对。
+
+创作提案 `direction` 可选，包含 `concept`（创意说明）、`beats`（最多 8 个画面）和 `checks`（最多 5 个验收要点）。这些字段仅用于展示和审片，实际执行以通过校验的 changes 和落图后的连线为准。客户端先等上游任务成功并核对资产，再提交下游。额外视觉审查通过标准文本任务提交输出图或视频抽帧，按模型计费。审查只接受 pass、revise、uncertain 三种结论，明确授权后每个画面可按照修订提示词再生成一次并复查。取消、任务状态不明、未获得有效素材或审查结果无法解析时不自动重发。
+
+无改动时可返回 `ask:{kind:"image"|"video",question,options:[]}` 请求素材。无 kind 的选择题仍保留 2 到 4 项。可选 `memory` 为本轮更新的创作摘要。`reference_nodes` 指定绑定本轮参考图的目标，整图使用图内 id，新增单节点使用唯一 label，更新使用已有节点 id。空数组表示不用图，null 表示未指定。素材来源由客户端从用户本轮提供的图片中解析，模型不得写入素材字段。
 
 归属校验：任务必须属于该用户、该画布、`type=text` 且带 `params.agent.question`，否则 `资源不存在`。返回：
 
@@ -2448,7 +2458,7 @@ L1 智能引用、L2 Slash 快捷入口全在前端，不动接口；L3 工作�
 1. **预扣**：`NewAgentTask` 把轮数写进 `params.agent.max_rounds`；`StartTask` 走 `EstimateTaskPoints` 的 agent 分支（`taskType=text` 且 `agent.max_rounds > 1` 时 `count = max_rounds`），即 **单价 × 轮数**，由 `FreezeTaskPoints` 预扣。轮数不能靠 `count` 表达——`StartTask` 会把 `count > 1` 归一为 1，所以单列 `agent.max_rounds`。
 2. **结算**：循环结束按**实际轮数**用 `AgentSettlePoints` 重算（内部仍调 `EstimateTaskPoints`，不另写公式），`RefundTaskPointsPartial` 把差额退回（`points_frozen` 减少 + 退款批次 + `unfreeze` 流水，幂等）。例：预扣 6 轮、实际跑 3 轮 → 退回 3 轮的钱。
 3. **失败**：一次都没解析出 JSON（含网关一直报错）→ `FailTask` 全额退回；**任务被取消** → 由 `CancelTask` 全额退回，循环只停止、不再动状态与积分。
-4. **不额外计费**：同一轮内解析失败的重试不推进轮数（每轮最多重试 1 次），不计轮、不计费；`validate_graph`/`estimate_points` 等工具是纯静态计算，不产生费用。
+4. **不额外计费**。同一轮内解析失败最多修复一次，和首个请求共享本轮超时额度，不增加轮数和费用。修复仍不成功、模型调用超时或网关报错时结束本次规划。只有工具结果或方案校验反馈会触发下一轮。`validate_graph` 和 `estimate_points` 等工具是纯静态计算，不产生费用。
 5. **对账字段**：结束时把 `params.agent.rounds_used` 与 `params.agent.plan_bytes`（`len(result_text)`）写回任务 params；`cost_points` 为退差后的实际金额。
 
 > **开关翻转不影响在途任务**：免费与否在**创建那一刻**写进 `params.agent.free`（画布建任务与画布重试都一样），结算、退次数与提示词里的【平台事实】只读这个落库标记、不读实时开关——否则开关中途翻转会让已冻结的积分 / 次数卡住。

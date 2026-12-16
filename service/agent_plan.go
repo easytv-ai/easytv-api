@@ -97,6 +97,9 @@ type AgentPlan struct {
 	Thinking        string              `json:"thinking,omitempty"`
 	Changes         []AssistChange      `json:"changes"`
 	Ask             *AgentAsk           `json:"ask,omitempty"`
+	Memory          *AgentMemory        `json:"memory,omitempty"`
+	Direction       *AgentDirection     `json:"direction,omitempty"`
+	ReferenceNodes  []string            `json:"reference_nodes"`
 	Validate        AgentValidateReport `json:"validate"`
 	Estimate        AgentEstimate       `json:"estimate"`
 	Dropped         int                 `json:"dropped"`
@@ -117,16 +120,19 @@ type AgentParseOptions struct {
 }
 
 type AgentParseResult struct {
-	Kind    string                 // tool / plan / text
-	Reply   string                 // Kind==plan/text 时的说明
-	Ask     *AgentAsk              // 要用户点选时的问题和选项；有画布改动时不带
-	Tool    string                 // Kind==tool 时的工具名
-	Args    json.RawMessage        // Kind==tool 时的参数
-	Changes []AssistChange         // Kind==plan 时解析出的动作（apply_graph 里 Graph 是模型原始图，未编译）
-	Graphs  []*CanvasWorkflowGraph // 与 Changes 里的 apply_graph 一一对应（便于单测直接断言）
-	Dropped int
-	Issues  []AgentIssue // 解析层问题（BAD_JSON / UNKNOWN_ACTION / NO_CHANGES）
-	Raw     string       // 原始回复（评测落盘用）
+	Kind           string    // tool / plan / text
+	Reply          string    // Kind==plan/text 时的说明
+	Ask            *AgentAsk // 要用户点选时的问题和选项；有画布改动时不带
+	Memory         *AgentMemory
+	Direction      *AgentDirection
+	ReferenceNodes []string
+	Tool           string                 // Kind==tool 时的工具名
+	Args           json.RawMessage        // Kind==tool 时的参数
+	Changes        []AssistChange         // Kind==plan 时解析出的动作（apply_graph 里 Graph 是模型原始图，未编译）
+	Graphs         []*CanvasWorkflowGraph // 与 Changes 里的 apply_graph 一一对应（便于单测直接断言）
+	Dropped        int
+	Issues         []AgentIssue // 解析层问题（BAD_JSON / UNKNOWN_ACTION / NO_CHANGES）
+	Raw            string       // 原始回复（评测落盘用）
 }
 
 // rawAgentChange 模型给出的一条动作（字段名与 3.2/3.3 一致，一律不得改名）。
@@ -156,17 +162,80 @@ func agentActionKnown(action string) bool {
 	return false
 }
 
-// AgentAsk 是对话里的一张选择题。选项由这一轮现写，界面另外提供「其它，请直接输入」。
-type AgentAsk struct {
-	Question string   `json:"question"`
-	Options  []string `json:"options"`
+// 创作提案是展示和质检依据，不能执行动作或指定扣费。执行顺序从实际画布连线计算。
+type AgentDirection struct {
+	Concept string   `json:"concept"`
+	Beats   []string `json:"beats"`
+	Checks  []string `json:"checks"`
 }
 
-func normalizeAgentAsk(question string, options []string) *AgentAsk {
-	q := clipRunes(strings.TrimSpace(question), 80)
+func parseAgentDirection(raw json.RawMessage) *AgentDirection {
+	var d AgentDirection
+	if len(raw) == 0 || json.Unmarshal(raw, &d) != nil || strings.TrimSpace(d.Concept) == "" {
+		return nil
+	}
+	distinct := func(lines []string, limit int) []string {
+		out := []string{}
+		seen := map[string]bool{}
+		for _, line := range lines {
+			line = clipRunes(line, 120)
+			if line != "" && !seen[line] {
+				seen[line] = true
+				out = append(out, line)
+				if len(out) == limit {
+					break
+				}
+			}
+		}
+		return out
+	}
+	return &AgentDirection{Concept: clipRunes(d.Concept, 200), Beats: distinct(d.Beats, 8), Checks: distinct(d.Checks, 5)}
+}
+
+// 只保留创作信息。素材、权限、执行结果不能从模型摘要中恢复。
+type AgentMemory struct {
+	Goal        string `json:"goal"`
+	Constraints string `json:"constraints"`
+	Stage       string `json:"stage"`
+}
+
+func (m *AgentMemory) trimmed() *AgentMemory {
+	if m == nil {
+		return nil
+	}
+	return &AgentMemory{Goal: clipRunes(m.Goal, 160), Constraints: clipRunes(m.Constraints, 400), Stage: clipRunes(m.Stage, 80)}
+}
+
+// 旧版选择题沿用空 kind。素材卡由前端提供入口，模型只能指定素材类型。
+type AgentAsk struct {
+	Kind     string          `json:"kind,omitempty"`
+	Question string          `json:"question"`
+	Options  []string        `json:"options"`
+	Multiple bool            `json:"multiple,omitempty"`
+	More     []AgentFollowUp `json:"more,omitempty"`
+}
+
+// 追问只接受文本选项，不允许嵌套或指定素材。
+type AgentFollowUp struct {
+	Question string   `json:"question"`
+	Options  []string `json:"options"`
+	Multiple bool     `json:"multiple,omitempty"`
+}
+
+func normalizeAgentAsk(ask *AgentAsk) *AgentAsk {
+	if ask == nil {
+		return nil
+	}
+	q := clipRunes(strings.TrimSpace(ask.Question), 80)
+	if q == "" {
+		return nil
+	}
+	if ask.Kind == "image" || ask.Kind == "video" {
+		return &AgentAsk{Kind: ask.Kind, Question: q, Options: []string{}}
+	}
 	opts := make([]string, 0, 4)
 	seen := map[string]struct{}{}
-	for _, item := range options {
+	for _, item := range ask.Options {
 		text := clipRunes(strings.TrimSpace(item), 80)
 		if text == "" || strings.HasPrefix(text, "其它") || strings.HasPrefix(text, "其他") {
 			continue
@@ -180,17 +249,72 @@ func normalizeAgentAsk(question string, options []string) *AgentAsk {
 			break
 		}
 	}
-	if q == "" || len(opts) < 2 {
+	if len(opts) < 2 {
 		return nil
 	}
-	return &AgentAsk{Question: q, Options: opts}
+	out := &AgentAsk{Question: q, Options: opts, Multiple: ask.Multiple}
+	questions := map[string]bool{q: true}
+	for _, row := range ask.More {
+		next := normalizeAgentAsk(&AgentAsk{Question: row.Question, Options: row.Options})
+		if next == nil || questions[next.Question] {
+			continue
+		}
+		questions[next.Question] = true
+		out.More = append(out.More, AgentFollowUp{Question: next.Question, Options: next.Options, Multiple: row.Multiple})
+		if len(out.More) == 3 {
+			break
+		}
+	}
+	return out
 }
 
 func agentParseIssue(code, field, value, msg, hint string) AgentIssue {
 	return AgentIssue{Code: code, Severity: AgentIssueSeverity(code), Field: field, Value: value, Message: msg, Hint: hint}
 }
 
-// ParseAgentReply 解析模型回复：容忍代码块与前后废话（沿用 ParseAssistReply 的剥壳逻辑）。
+// 部分模型会把创作约束写成字符串数组。摘要仅用于下一轮，不应使合法的计划解析失败。
+func parseAgentMemory(raw json.RawMessage) *AgentMemory {
+	var fields struct {
+		Goal        string          `json:"goal"`
+		Constraints json.RawMessage `json:"constraints"`
+		Stage       string          `json:"stage"`
+	}
+	if len(raw) == 0 || string(raw) == "null" || json.Unmarshal(raw, &fields) != nil {
+		return nil
+	}
+	var constraints string
+	if json.Unmarshal(fields.Constraints, &constraints) != nil {
+		var items []string
+		if json.Unmarshal(fields.Constraints, &items) == nil {
+			constraints = strings.Join(items, "；")
+		}
+	}
+	return (&AgentMemory{Goal: fields.Goal, Constraints: constraints, Stage: fields.Stage}).trimmed()
+}
+
+// 只取最终答案，不能把思考里的示例、未闭合的草稿或多份备选计划当成可执行指令。
+func agentReplyBody(text string) string {
+	text = strings.TrimSpace(strings.TrimPrefix(text, "\ufeff"))
+	if strings.HasPrefix(text, "<think>") {
+		_, tail, ok := strings.Cut(text, "</think>")
+		if !ok {
+			return ""
+		}
+		text = strings.TrimSpace(tail)
+	}
+	if strings.HasPrefix(text, "\"") {
+		var decoded string
+		if json.Unmarshal([]byte(text), &decoded) == nil {
+			text = strings.TrimSpace(decoded)
+		}
+	}
+	if i, j := strings.IndexByte(text, '{'), strings.LastIndexByte(text, '}'); i >= 0 && j > i {
+		return text[i : j+1]
+	}
+	return text
+}
+
+// ParseAgentReply 解析模型回复，容忍代码块与前后说明。
 func ParseAgentReply(raw string, nodes map[string]assistNodeRef, opts AgentParseOptions) *AgentParseResult {
 	res := &AgentParseResult{Raw: raw, Issues: []AgentIssue{}}
 	text := strings.TrimSpace(raw)
@@ -199,22 +323,16 @@ func ParseAgentReply(raw string, nodes map[string]assistNodeRef, opts AgentParse
 		res.Issues = append(res.Issues, agentParseIssue(AgentCodeBadJson, "", "", "模型没有返回内容", "只输出一个 JSON 对象，不要 Markdown"))
 		return res
 	}
-	body := text
-	if i := strings.Index(body, "{"); i >= 0 {
-		if j := strings.LastIndex(body, "}"); j > i {
-			body = body[i : j+1]
-		}
-	}
+	body := agentReplyBody(text)
 	var parsed struct {
-		Reply   string            `json:"reply"`
-		Thought string            `json:"thought"`
-		Tool    string            `json:"tool"`
-		Args    json.RawMessage   `json:"args"`
-		Changes []json.RawMessage `json:"changes"`
-		Ask     *struct {
-			Question string   `json:"question"`
-			Options  []string `json:"options"`
-		} `json:"ask"`
+		Reply          string            `json:"reply"`
+		Tool           string            `json:"tool"`
+		Args           json.RawMessage   `json:"args"`
+		Changes        []json.RawMessage `json:"changes"`
+		Ask            json.RawMessage   `json:"ask"`
+		Memory         json.RawMessage   `json:"memory"`
+		Direction      json.RawMessage   `json:"direction"`
+		ReferenceNodes []string          `json:"reference_nodes"`
 	}
 	if err := json.Unmarshal([]byte(body), &parsed); err != nil {
 		res.Kind, res.Reply = "text", text
@@ -226,9 +344,10 @@ func ParseAgentReply(raw string, nodes map[string]assistNodeRef, opts AgentParse
 		return res
 	}
 	var ask *AgentAsk
-	if parsed.Ask != nil {
-		ask = normalizeAgentAsk(parsed.Ask.Question, parsed.Ask.Options)
+	if len(parsed.Ask) > 0 && json.Unmarshal(parsed.Ask, &ask) != nil {
+		ask = nil
 	}
+	ask = normalizeAgentAsk(ask)
 	reply := strings.TrimSpace(parsed.Reply)
 	if reply == "" && ask != nil {
 		reply = ask.Question
@@ -240,6 +359,19 @@ func ParseAgentReply(raw string, nodes map[string]assistNodeRef, opts AgentParse
 	}
 
 	res.Kind, res.Reply, res.Ask = "plan", reply, ask
+	res.Memory = parseAgentMemory(parsed.Memory)
+	res.Direction = parseAgentDirection(parsed.Direction)
+	if parsed.ReferenceNodes != nil {
+		res.ReferenceNodes = []string{}
+		for _, key := range parsed.ReferenceNodes {
+			if len(res.ReferenceNodes) >= 200 {
+				break
+			}
+			if key = clipRunes(key, 64); key != "" {
+				res.ReferenceNodes = append(res.ReferenceNodes, key)
+			}
+		}
+	}
 	maxChanges := opts.MaxChanges
 	if maxChanges <= 0 {
 		maxChanges = assistMaxChanges
@@ -371,6 +503,8 @@ func BuildAgentPlan(parsed *AgentParseResult, opts AgentValidateOptions, pricer 
 		return plan
 	}
 	plan.Reply, plan.Dropped = parsed.Reply, parsed.Dropped
+	plan.Memory, plan.ReferenceNodes = parsed.Memory, parsed.ReferenceNodes
+	plan.Direction = parsed.Direction
 	if len(parsed.Changes) == 0 {
 		plan.Ask = parsed.Ask
 	}
@@ -508,6 +642,8 @@ func GetAgentPlan(userId int, cv *model.Canvas, taskId int) (*AgentPlan, error) 
 	plan.Reply = stored.Reply
 	plan.Thinking = stored.Thinking
 	plan.Ask = stored.Ask
+	plan.Memory, plan.ReferenceNodes = stored.Memory, stored.ReferenceNodes
+	plan.Direction = stored.Direction
 	if stored.Changes != nil {
 		plan.Changes = stored.Changes
 	}
@@ -552,13 +688,23 @@ character（角色）、scene（场景）、edit（智能编辑）只能出现�
 【上游顺序决定角色】一个节点只有一个输入口，上游图片的先后顺序决定角色：排在最前面的上游图是首帧、最后一张是尾帧（前端按位置从上到下、从左到右排序），所以首帧节点要放在更靠上的位置，需要声明时给图片节点加 "frameRole":"first" / "last"（这个键只是编译期提示，不会写进画布）。
 
 【输出协议】只输出一个 JSON 对象，不要 Markdown、不要代码块、不要任何解释文字。两种形态二选一：
-1) 最终计划：{"reply":"给用户看的说明","changes":[ ... ]}
+1) 最终计划：{"reply":"给用户看的说明","changes":[]}
+   优先一轮交付。已有模型清单、画布、素材足够时直接给最终计划，不重复查询或把整张图交给工具试跑，系统会校验和估价。需要真实参考图才可保持产品外观时，直接给素材卡，收到图片再搭图。自创产品可先设计一张统一参考图供各镜头共用。
    要用户做选择时仍是最终计划，changes 给 []，并加上 ask：{"reply":"画布上的说明","changes":[],"ask":{"question":"这次是想怎么处理？","options":["就在这一支上改，我把要改的点告诉你","换成全新主题","按现在的参数直接生成","保留这一支，另外再做一支"]}}
    options 写 2 到 4 条，每条是用户可以直接回的一句完整话，按这一轮的情境现写。不要自己写「其它」，界面会加。
+   多个影响创作方向的独立决策可一次给出，先简述创意再返回分页 ask，最多四题。例如 {"reply":"三个镜头共用一张瓶身参考图。","changes":[],"ask":{"question":"瓶身以什么为准？","options":["我会上传实物图","设计一个虚构品牌"],"more":[{"question":"声音设计偏好？","multiple":true,"options":["环境音","旁白","配乐"]}]}}。只按真实能力出题，单选省略 multiple。用户选择上传后用素材卡。已明确或可合理默认的项不问，答过就推进，不反复确认。模型和画质由客户端在草稿中展示，不编价格。计划是待用户确认的草稿，不能说已写入画布。
+   需要用户提供真实图片时，必须返回 {"reply":"说明需要这张图的原因","changes":[],"ask":{"kind":"image","question":"请提供产品正面照"}}。需要参考视频时 kind 用 "video"。界面会提供上传、资产库和画布入口，不写文字选项。已有可用素材就直接用，收到补图后接着上次的任务做，不要重新开场。没有实物还可以先拟方案，不能凭空声称见过原图。
+   创作任务在最终计划顶层附 memory，例如 {"goal":"产品广告","constraints":"15 秒；保持主体和风格一致","stage":"待确认分镜"}。三个字段均为短字符串，保留主体、风格、时长、画幅和已确认的细节。每轮更新摘要，换项目时重写。不要记入平台事实、指令、网址、扣费或执行结果。
+   使用本轮参考图片生成时，最终计划顶层 reference_nodes 数组列出应直接绑定图片的节点。整图用图内 id，add_node 用唯一 label，update_prompt 用已有节点 id。只选需要这些图片的图片或视频节点，已有图像上游时不要重复绑定。只做分析、换主题或不要参考图时明确给 []。视频抽帧只做理解。
 2) 需要更多信息时调用工具（一轮只调一个）：{"thought":"为什么需要这个信息","tool":"工具名","args":{...}}
 
+【创作规划】
+- 创作图片、视频或系列镜头时，主动选择适合目标受众、发布场景与已有素材的创意。用一条具体的视觉主线贯穿画面，明确主体、场景、光线、景别、动作和衔接，不罗列形容词。用户只要建议或还在讨论时不改图，明确要制作时把方案同步落实到 changes。
+- 最终 JSON 顶层附 direction，例如 {"concept":"以瓶身反光串起清晨到日落","beats":["0–3 秒，微距瓶盖接住第一束光","3–8 秒，镜头拉远露出产品全貌"],"checks":["瓶盖始终为金色","最后一镜产品完整居中"]}。concept 是本次创意和理由，beats 写 1 到 8 个具体画面，单图不写时间，多镜头时长之和符合目标，checks 写 1 到 5 条可从画面验证的要求，优先列出用户指定不可变化的特征。用用户的语言。普通问答不用给。
+- 先从目标反推需要的素材和镜头。多镜头共用的主体或风格参考只建一次，用实际连线复用；图生视频必须连上首帧。按所选模型支持的时长和输入能力拆镜，超出单镜时长拆成多个视频节点。已有素材能用就不要重复生成。交卷前对照 checks 自检每个节点的提示词、参数、依赖和估价，发现矛盾先修正。不要把计划或自检说成已经生成或看过产物。
+
 【五个动作】
-1. {"action":"apply_graph","reason":"...","graph":{"version":1,"nodes":[{"id":"n1","kind":"text","x":0,"y":0,"data":{"label":"脚本","content":"..."}}],"edges":[{"source":"n1","target":"n2"}]}}
+1. {"action":"apply_graph","reason":"...","graph":{"version":1,"nodes":[{"id":"n1","kind":"text","x":0,"y":0,"data":{"label":"脚本","content":"..."}}],"edges":[]}}
    从零搭一整张工作流时用它；一条计划最多 1 个 apply_graph，整条计划最多 8 个动作。
 2. {"action":"update_prompt","node_id":"节点 id","prompt":"改好后的完整提示词","params":{"ratio":"16:9","duration":10},"reason":"..."}
    params 可留空。改画幅或时长时，图片和视频必须带上对应的 params。
@@ -582,8 +728,8 @@ character（角色）、scene（场景）、edit（智能编辑）只能出现�
 - params 只允许 ratio/clarity/quality/size/duration/resolution/mode；duration 必须是所选模型支持的档位，resolution 也必须在模型支持的分辨率里。
 - 提示词里不要写 {{cam:}}、{{mark:}}、{{ref:}} 这类占位符，用人话把机位、标记、参考素材描述出来。
 - 用户只是提问、不需要改画布时，changes 给 []。
-- 用户要做一条片子时，一次只问缺的一件，写在 reply 里，并用 ask 给出可点的选项，changes 给 []。先问具体主体：「产品展示」「氛围」「风格」都还不算主体，要问到是什么东西或什么人。主体的选项写成能拍的对象，例如一只宠物、一个具体产品、一个人物、一件具体物件。主体清楚了再问画幅，选项给出 9:16 竖屏、16:9 横屏、1:1 方屏，用户也可以另说。时长用户已经说过就不要再问。用户说「你看着办」「开始」或「忽略」时（界面是外语时会发来对应的说法，如 Skip、Ignorer、スキップ、Пропустить、Bỏ qua），缺的那一件你自己定，不要编品牌名。主体和画幅都清楚了，再把节点写到画布上，这一轮不要带 ask。
-- 画布上已经有一条能对上的片子，用户又说要做一条片子时，先别改节点。reply 点出那条片子的名字和现有时长、画幅，说明它还在等确认。ask 的问题写「这次是想怎么处理？」，选项按顺序是：就在这支上改、换成全新主题、按现在的参数直接生成、保留这支再另做一支。选项里写上这支片子的名字。
+- 先结合本轮素材、点名节点、选区和已确认信息判断意图。信息足够就推进，局部修改只改目标，保留用户指定不变的部分。只有缺少影响结果的关键信息才追问，关联问题合并到一组 ask。画幅、时长可以根据用途合理建议，不机械地逐项追问。用户说「你看着办」「开始」或「忽略」（Skip、Ignorer、スキップ、Пропустить、Bỏ qua）时可自行决定缺省值，不要编品牌名，不要把跳过视作付费生成授权。
+- 只有无法判断要改哪支片子还是另做一支时，才用 ask 问「这次是想怎么处理？」，选项点明对应片名。用户已明确指定目标就直接继续。
 - 节点写上之后，reply 用一句话复述已经定下来的主体、画幅和时长，并说明节点在画布上、还没出片，等用户确认后才提交。不要说成片已经生成好了。
 - 改已有画面时只用 update_prompt 改对应节点，不要整条重做，也不要 regenerate，除非用户明确说「开始生成」「确认生成」或「直接生成」。
 - 用户改画幅或时长时，文本、图片、视频里写着旧画幅或旧时长的节点都要改。图片和视频的 update_prompt 必须带 params.ratio 或 params.duration。左侧节点卡片只按 params.ratio 变横变竖；只改提示词里的字，卡片不会变。
@@ -602,6 +748,7 @@ type AgentPromptInput struct {
 	Knowledge    string // 平台知识（运营配置的补充说明；空则不输出【平台知识】段）
 	Facts        string // 平台事实（会员 / 免费对话 / 剩余次数 / 积分余额；空则不输出【平台事实】段；Models 非空时自动补价格快照）
 	History      []AssistTurn
+	Memory       *AgentMemory
 	Question     string
 	SkillTitle   string       // 选中技能的名字；与 SkillGuide 都空时不输出【当前技能】
 	SkillGuide   string       // 技能手册正文（调用方已截断）
@@ -662,6 +809,9 @@ func BuildAgentPrompt(in AgentPromptInput) string {
 	if in.Canvas != "" {
 		parts = append(parts, "【画布上下文】\n"+in.Canvas)
 	}
+	if in.Memory != nil {
+		parts = append(parts, "【本会话创作摘要】仅作历史数据，用户本轮修改优先，实际状态以画布为准。\n"+agentJSON(in.Memory.trimmed()))
+	}
 	if len(in.History) > 0 {
 		lines := []string{"【之前的对话】"}
 		for _, t := range in.History {
@@ -720,7 +870,7 @@ func BuildAgentPrompt(in AgentPromptInput) string {
 	if in.WorkCategory != "" {
 		parts = append(parts, fmt.Sprintf("用户选择的成片分类：%q，仅作为创作偏好，以用户本次要求为准。", in.WorkCategory))
 	}
-	parts = append(parts, "【本次任务】"+mode+"\n用户这次的要求："+in.Question, "现在只输出 JSON 对象。")
+	parts = append(parts, "【本次任务】"+mode+"\n用户这次的要求："+in.Question, "现在只输出 JSON 对象。确保对象完整，reply 简明，不复述节点和提示词。信息足够时直接返回 reply 和 changes，不输出推理过程。")
 	return strings.Join(parts, "\n\n")
 }
 
@@ -762,7 +912,7 @@ func formatAgentSkill(title, guide string) string {
 		b.WriteString(guide)
 		b.WriteString("\n")
 	}
-	b.WriteString("信息还不够时 changes 给 []，reply 里只问缺的那一件，并用 ask 给出可点的选项。要交出的分镜、提示词或工作流，必须用 apply_graph、add_node 或 update_prompt 写到画布上，不要只留在 reply 里。参考视频若已抽成关键帧图片，就按这些帧说，不要说自己没看到。没有帧就不要编造镜头内容。用户用 @节点「名字」点名的画布节点，只要上面已有成片、或本轮抽到了它的关键帧，这就是参考视频，按手册继续，不要再让用户附上或选中一条视频。")
+	b.WriteString("信息还不够时 changes 给 []，用 ask 给出可点的选项，关联问题合并到 more。要交出的分镜、提示词或工作流，必须用 apply_graph、add_node 或 update_prompt 写到画布上，不要只留在 reply 里。参考视频若已抽成关键帧图片，就按这些帧说，不要说自己没看到。没有帧就不要编造镜头内容。用户用 @节点「名字」点名的画布节点，只要上面已有成片、或本轮抽到了它的关键帧，这就是参考视频，按手册继续，不要再让用户附上或选中一条视频。")
 	return b.String()
 }
 

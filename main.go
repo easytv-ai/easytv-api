@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"net/http"
@@ -41,7 +42,16 @@ func main() {
 	}
 
 	// ===== 基础设施 =====
-	if err := model.InitDB(); err != nil {
+	concurrency, err := common.MediaConcurrency()
+	if err != nil {
+		common.FatalLog(err.Error())
+	}
+	workerOnly := common.ProcessRole() == common.RoleMediaWorker
+	initDB := model.InitDB
+	if workerOnly {
+		initDB = model.InitWorkerDB
+	}
+	if err := initDB(); err != nil {
 		common.FatalLog("init db failed: " + err.Error())
 	}
 	defer closeDB()
@@ -53,6 +63,12 @@ func main() {
 
 	if err := model.InitSettingMap(); err != nil {
 		common.FatalLog("init setting map failed: " + err.Error())
+	}
+	if workerOnly {
+		if err := runStandaloneMedia(concurrency); err != nil {
+			common.FatalLog(err.Error())
+		}
+		return
 	}
 	setting.LoadSmsConfigFromDB()
 
@@ -82,6 +98,9 @@ func main() {
 	}
 
 	// ===== 后台任务 =====
+	if concurrency > 0 {
+		go service.ServeMediaQueue(context.Background(), concurrency)
+	}
 	go startBackgroundTasks()
 
 	// ===== HTTP 服务 =====
@@ -212,33 +231,11 @@ func startBackgroundTasks() {
 			}
 		}()
 	}
-	// 成片合成 worker（每 5 秒领取排队任务，并发 2）；每分钟回收超时仍停在合成中的任务
-	// （进程重启 / 协程崩溃留下的，只在启动时清一次会漏掉重启前 10 分钟内开始的任务）
-	go func() {
-		for i := 0; ; i++ {
-			if i%12 == 0 {
-				service.ResetStaleComposeJobs()
-			}
-			service.RunComposeWorker()
-			time.Sleep(5 * time.Second)
-		}
-	}()
 	// 服务端批量生成编排（API.md 13）：每 5 秒推进一轮
 	go func() {
 		time.Sleep(20 * time.Second)
 		for {
 			service.RunBatchWorker()
-			time.Sleep(5 * time.Second)
-		}
-	}()
-	// 媒体工具 worker（API.md 23）：每 5 秒领取排队作业，并发 4；每分钟回收超时未完成的
-	// （本地 ffmpeg 处理不走生成任务，进程重启后靠这里判失败）
-	go func() {
-		for i := 0; ; i++ {
-			if i%12 == 0 {
-				service.ResetStaleMediaJobs()
-			}
-			service.RunMediaWorker()
 			time.Sleep(5 * time.Second)
 		}
 	}()

@@ -49,7 +49,13 @@ func resolveLastFrameChain(b *model.GenerationBatch, items []*model.GenerationBa
 			continue
 		}
 		prevDepends, prevInputs, prevParams := it.Depends, it.Inputs, it.Params
-		fail, changed := settleLastFrameItem(b.UserId, it, func(nodeId string) (*model.Asset, bool) {
+		extract := lastFrameExtractor
+		if b.RemakeStage != "" {
+			extract = func(_ int, video *model.Asset) (*model.Asset, error) {
+				return remakeFrame(b, it, video)
+			}
+		}
+		fail, changed := settleLastFrameWith(b.UserId, it, extract, func(nodeId string) (*model.Asset, bool) {
 			return upstreamVideo(b, nodeId, byNode, graphNodes)
 		})
 		if fail != "" {
@@ -104,6 +110,10 @@ func upstreamVideo(b *model.GenerationBatch, nodeId string, byNode map[string]*m
 // settleLastFrameItem 补上已经就绪的末帧依赖。changed 表示 Depends / Inputs / Params 要落库。
 // 上游还没好时原样返回，调用方下轮再来。
 func settleLastFrameItem(userId int, it *model.GenerationBatchItem, upstream func(nodeId string) (*model.Asset, bool)) (fail string, changed bool) {
+	return settleLastFrameWith(userId, it, lastFrameExtractor, upstream)
+}
+
+func settleLastFrameWith(userId int, it *model.GenerationBatchItem, extract func(int, *model.Asset) (*model.Asset, error), upstream func(nodeId string) (*model.Asset, bool)) (fail string, changed bool) {
 	deps := it.ParseDepends()
 	var inputs []BatchInput
 	if it.Inputs != "" && it.Inputs != "null" {
@@ -140,7 +150,10 @@ func settleLastFrameItem(userId int, it *model.GenerationBatchItem, upstream fun
 		if known && !firstFrame {
 			return fmt.Sprintf("模型 %s 不收首帧，接不上一段的画面", it.Model), changed
 		}
-		frame, err := lastFrameExtractor(userId, video)
+		frame, err := extract(userId, video)
+		if err == errFramePending {
+			continue
+		}
 		if err != nil {
 			return err.Error(), changed
 		}

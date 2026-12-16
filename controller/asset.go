@@ -169,6 +169,11 @@ func UploadAsset(c *gin.Context) {
 		Size:       header.Size,
 		Source:     source,
 	}
+	if asset.Type == model.AssetTypeImage {
+		if _, err := src.Seek(0, 0); err == nil {
+			asset.Width, asset.Height = service.ReadImageDimensions(src)
+		}
+	}
 	if err := asset.Insert(); err != nil {
 		service.RemoveStored(key)
 		respondModelError(c, err, "写入资产记录失败")

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"easytv-api/common"
 	"easytv-api/model"
@@ -33,6 +34,7 @@ type BatchInput struct {
 
 // BatchRequest POST /user/canvas/:id/batch。
 type BatchRequest struct {
+	Remake       *RemakeRequest     `json:"remake,omitempty"`
 	BudgetPoints int                `json:"budget_points"`
 	Items        []BatchItemRequest `json:"items"`
 }
@@ -74,6 +76,10 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 			return nil, fmt.Errorf("节点 %s 重复", it.NodeId)
 		}
 		inBatch[it.NodeId] = it
+	}
+	trim, slots, err := prepareRemake(userId, teamId, cv, req, graphNodes)
+	if err != nil {
+		return nil, err
 	}
 	isMember := IsMemberForPricing(userId, teamId)
 	items := make([]*model.GenerationBatchItem, 0, len(req.Items))
@@ -132,17 +138,27 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 		if it.Type == model.TaskTypeAudio {
 			params = WithAudioDuration(params, it.Prompt)
 		}
-		points, _, err := EstimateTaskPointsWithInputs(it.Type, it.Model, params, string(inputsJSON), isMember)
+		if err := checkVideoRequest(&model.GenerationTask{
+			UserId: userId, TeamId: teamId, Type: it.Type, Model: it.Model, Params: params, Inputs: string(inputsJSON),
+		}, len(it.Depends) > 0 || slots[it.NodeId] > 0); err != nil {
+			return nil, fmt.Errorf("节点 %s：%w", it.NodeId, err)
+		}
+		points, price, err := EstimateTaskPointsWithInputs(it.Type, it.Model, params, string(inputsJSON), isMember)
 		if err != nil {
 			if errors.Is(err, model.ErrNotFound) {
 				return nil, fmt.Errorf("模型 %s 未定价，请联系运营", it.Model)
 			}
 			return nil, err
 		}
+		if it.Type == model.TaskTypeVideo {
+			if err := CheckModelParams(price, params); err != nil {
+				return nil, fmt.Errorf("节点 %s：%w", it.NodeId, err)
+			}
+		}
 		estimate += points
 		depends, _ := json.Marshal(it.Depends)
 		items = append(items, &model.GenerationBatchItem{
-			NodeId: it.NodeId, Layer: truncate(it.Layer, 20), Type: it.Type, Model: it.Model, Prompt: it.Prompt,
+			TrimSlot: slots[it.NodeId], NodeId: it.NodeId, Layer: truncate(it.Layer, 20), Type: it.Type, Model: it.Model, Prompt: it.Prompt,
 			Params: params, Inputs: string(inputsJSON), Depends: string(depends), Status: model.BatchItemWaiting, Estimate: points,
 		})
 	}
@@ -160,7 +176,17 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 	}
 	b := &model.GenerationBatch{UserId: userId, TeamId: teamId, CanvasId: cv.Id, ProjectId: cv.ProjectId, Status: model.BatchRunning, BudgetPoints: budget, EstimatePoints: estimate}
 	b.WorkerTag = common.WorkerTag()
-	if err := model.CreateBatch(b, items); err != nil {
+	if req.Remake != nil {
+		b.RemakeStage = remakeGenerate
+		b.MergeNodeId = req.Remake.MergeNodeId
+		if trim != nil {
+			b.RemakeStage = remakeTrim
+		} else if needsRemakeApproval(b) {
+			b.Status = model.BatchPaused
+			b.PauseReason = fmt.Sprintf("预计 %d 积分，超过确认的 %d 积分，请确认新预算", estimate, budget)
+		}
+	}
+	if err := model.CreateBatchWithTrim(b, items, trim); err != nil {
 		return nil, err
 	}
 	b.Items = items
@@ -204,6 +230,10 @@ func batchCycle(items []BatchItemRequest) string {
 
 // BatchView 批次 + 条目。
 func BatchView(b *model.GenerationBatch) *model.GenerationBatch {
+	if b == nil {
+		return nil
+	}
+	fillRemakeProgress(b)
 	items, _ := model.GetBatchItems(b.Id)
 	for _, it := range items {
 		it.FrameAssetId = it.SettledFrameAssetId()
@@ -221,6 +251,9 @@ func PauseBatch(b *model.GenerationBatch) error {
 }
 
 func ResumeBatch(b *model.GenerationBatch) error {
+	if needsRemakeApproval(b) {
+		return errors.New("请先确认新的复刻预算")
+	}
 	if !model.TransitBatch(b.Id, []string{model.BatchPaused}, map[string]any{"status": model.BatchRunning, "pause_reason": ""}) {
 		return model.ErrBatchStatus
 	}
@@ -229,13 +262,12 @@ func ResumeBatch(b *model.GenerationBatch) error {
 
 // CancelBatch 取消：没提交的直接取消。已经交给模型的图片 / 视频 / 音频不停、不退分，条目保持已提交，worker 继续同步结果。
 func CancelBatch(b *model.GenerationBatch) error {
-	if !model.TransitBatch(b.Id, []string{model.BatchRunning, model.BatchPaused}, map[string]any{"status": model.BatchCancelled, "finished_at": common.GetTimestamp()}) {
-		return model.ErrBatchStatus
+	if err := model.StopPendingBatch(b.Id); err != nil {
+		return err
 	}
-	model.SetBatchItemsStatus(b.Id, []string{model.BatchItemWaiting}, map[string]any{"status": model.BatchItemCancelled})
 	items, _ := model.GetBatchItems(b.Id)
 	for _, it := range items {
-		if it.Status != model.BatchItemSubmitted {
+		if it.Status != model.BatchItemSubmitted || it.TaskId == 0 {
 			continue
 		}
 		t, err := model.GetTaskById(it.TaskId)
@@ -252,7 +284,7 @@ func CancelBatch(b *model.GenerationBatch) error {
 			}
 			model.UpdateBatchItem(it.Id, []string{model.BatchItemSubmitted}, map[string]any{"status": model.BatchItemCancelled, "error": "批量生成已取消"})
 		case model.TaskStatusSucceeded:
-			// 取消前已经跑完的保留结果（worker 不再处理已取消的批次，这里顺手同步）
+			// 取消前已经跑完的保留结果。
 			model.UpdateBatchItem(it.Id, []string{model.BatchItemSubmitted}, map[string]any{"status": model.BatchItemSucceeded, "asset_id": t.ResultAssetId})
 		default:
 			model.UpdateBatchItem(it.Id, []string{model.BatchItemSubmitted}, map[string]any{"status": model.BatchItemFailed, "error": truncate(firstNonEmptyString(t.ErrorMsg, "生成失败"), 500)})
@@ -270,7 +302,13 @@ func RetryFailedBatch(b *model.GenerationBatch) (int64, error) {
 	if _, err := model.GetActiveBatchByCanvas(b.UserId, b.CanvasId); err == nil && b.Status == model.BatchDone {
 		return 0, errors.New("这张画布已有进行中的批量生成")
 	}
-	n := model.SetBatchItemsStatus(b.Id, []string{model.BatchItemFailed, model.BatchItemSkipped, model.BatchItemBlocked}, map[string]any{"status": model.BatchItemWaiting, "error": "", "task_id": 0})
+	if b.RemakeStage != "" && b.Status != model.BatchDone {
+		return 0, model.ErrBatchStatus
+	}
+	if b.RemakeError != "" && b.Status == model.BatchDone {
+		return retryRemakeStage(b)
+	}
+	n := model.SetBatchItemsStatus(b.Id, []string{model.BatchItemFailed, model.BatchItemSkipped, model.BatchItemBlocked}, map[string]any{"status": model.BatchItemWaiting, "error": "", "task_id": 0, "frame_job_id": 0})
 	if n == 0 {
 		return 0, errors.New("没有失败的节点")
 	}
@@ -294,11 +332,20 @@ func refreshBatchCounters(batchId int) {
 }
 
 // RunBatchWorker 推进所有进行中 / 暂停中的批次（暂停中只同步结果不提交）。main.go 每 5 秒调用。
+var batchCursor atomic.Int64
+
 func RunBatchWorker() {
-	list, err := model.GetRunningOrPausedBatches(100)
+	const page = 100
+	list, err := model.GetRunningOrPausedBatches(page, int(batchCursor.Load()))
 	if err != nil {
 		common.SysError("batch: query batches failed: " + err.Error())
 		return
+	}
+	// 限制单轮查询量，同时避免首批长任务一直占满前 100 个位置。
+	if len(list) == page {
+		batchCursor.Store(int64(list[len(list)-1].Id))
+	} else {
+		batchCursor.Store(0)
 	}
 	for _, b := range list {
 		func() {
@@ -354,6 +401,12 @@ func advanceBatch(b *model.GenerationBatch) {
 	if err != nil {
 		return
 	}
+	if b.RemakeStage == remakeTrim || b.RemakeStage == remakeMerge {
+		if b.Status == model.BatchRunning {
+			advanceRemakeStage(b, items)
+		}
+		return
+	}
 	byNode := map[string]*model.GenerationBatchItem{}
 	for _, it := range items {
 		byNode[it.NodeId] = it
@@ -362,6 +415,19 @@ func advanceBatch(b *model.GenerationBatch) {
 	// 1. 同步已提交任务的结果
 	for _, it := range items {
 		if it.Status != model.BatchItemSubmitted {
+			continue
+		}
+		if it.TaskId == 0 {
+			// 进程中断时接回已创建的任务，不能确认是否提交成功时避免重复扣费。
+			if common.GetTimestamp()-it.UpdatedAt < 600 {
+				continue
+			}
+			id, _, _ := batchExistingTask(b, it.NodeId)
+			fields := map[string]any{"task_id": id}
+			if id == 0 {
+				fields["status"], fields["error"] = model.BatchItemFailed, "提交中断，请检查任务记录后重试"
+			}
+			model.DB.Model(&model.GenerationBatchItem{}).Where("id = ? AND status = ? AND task_id = 0", it.Id, model.BatchItemSubmitted).Updates(fields)
 			continue
 		}
 		t, err := model.GetTaskById(it.TaskId)
@@ -463,7 +529,7 @@ func advanceBatch(b *model.GenerationBatch) {
 					continue
 				}
 			}
-			if b.BudgetPoints > 0 && spent+it.Estimate > b.BudgetPoints {
+			if b.RemakeStage == "" && b.BudgetPoints > 0 && spent+it.Estimate > b.BudgetPoints {
 				model.TransitBatch(b.Id, []string{model.BatchRunning}, map[string]any{"status": model.BatchPaused, "pause_reason": fmt.Sprintf("已用 %d 积分，再提交会超过预算 %d 积分", spent, b.BudgetPoints)})
 				break
 			}
@@ -473,19 +539,38 @@ func advanceBatch(b *model.GenerationBatch) {
 				UserId: b.UserId, TeamId: b.TeamId, ProjectId: b.ProjectId, CanvasId: b.CanvasId, NodeId: it.NodeId,
 				Type: it.Type, Model: it.Model, Prompt: it.Prompt, Params: it.Params, Inputs: string(inputsJSON),
 			}
+			if b.RemakeStage != "" {
+				remaining := b.BudgetPoints - spent
+				task.MaxCharge = &remaining
+			}
+			if !model.ClaimBatchItem(b.Id, it.Id) {
+				break
+			}
 			started, err := batchSubmitter(task)
 			if err != nil {
+				var increase *remakePriceIncrease
 				var full *ErrConcurrencyFull
-				if errors.As(err, &full) {
-					break // 并发满：下一轮再提交
-				}
 				var insufficient model.ErrInsufficientPoints
 				// 积分不足、团队版过期、已不在团队 / 成了查看者：后面的节点也一样提交不了，整批暂停等用户处理
-				if errors.As(err, &insufficient) || errors.Is(err, ErrTeamEditionExpired) || errors.Is(err, model.ErrNotTeamMember) || errors.Is(err, ErrTeamViewer) {
-					model.TransitBatch(b.Id, []string{model.BatchRunning}, map[string]any{"status": model.BatchPaused, "pause_reason": err.Error()})
+				if errors.As(err, &increase) || errors.As(err, &full) || errors.As(err, &insufficient) || errors.Is(err, ErrTeamEditionExpired) || errors.Is(err, model.ErrNotTeamMember) || errors.Is(err, ErrTeamViewer) {
+					if increase != nil {
+						estimate := spent + increase.points
+						for _, other := range items {
+							if other.Id != it.Id && other.Status == model.BatchItemWaiting {
+								estimate += other.Estimate
+							}
+						}
+						model.TransitBatch(b.Id, []string{model.BatchRunning}, map[string]any{"status": model.BatchPaused, "estimate_points": estimate, "pause_reason": fmt.Sprintf("预计 %d 积分，超过确认的预算", estimate)})
+					} else if full == nil {
+						model.TransitBatch(b.Id, []string{model.BatchRunning}, map[string]any{"status": model.BatchPaused, "pause_reason": err.Error()})
+					}
+					model.UpdateBatchItem(it.Id, []string{model.BatchItemSubmitted}, map[string]any{"status": model.BatchItemWaiting})
+					if fresh, e := model.GetUserBatch(b.UserId, b.Id); e == nil && fresh.Status == model.BatchCancelled {
+						model.UpdateBatchItem(it.Id, []string{model.BatchItemWaiting}, map[string]any{"status": model.BatchItemCancelled})
+					}
 					break
 				}
-				model.UpdateBatchItem(it.Id, []string{model.BatchItemWaiting}, map[string]any{"status": model.BatchItemFailed, "error": truncate(err.Error(), 500), "attempts": it.Attempts + 1})
+				model.UpdateBatchItem(it.Id, []string{model.BatchItemSubmitted}, map[string]any{"status": model.BatchItemFailed, "error": truncate(err.Error(), 500), "attempts": it.Attempts + 1})
 				it.Status = model.BatchItemFailed
 				continue
 			}
@@ -496,7 +581,7 @@ func advanceBatch(b *model.GenerationBatch) {
 				status = model.BatchItemFailed
 				fields["status"], fields["error"] = status, truncate(started.ErrorMsg, 500)
 			}
-			if model.UpdateBatchItem(it.Id, []string{model.BatchItemWaiting}, fields) {
+			if model.UpdateBatchItem(it.Id, []string{model.BatchItemSubmitted}, fields) {
 				it.Status, it.TaskId = status, started.Id
 			}
 		}
@@ -508,13 +593,19 @@ func advanceBatch(b *model.GenerationBatch) {
 		switch it.Status {
 		case model.BatchItemSucceeded:
 			succeeded++
-		case model.BatchItemFailed, model.BatchItemSkipped:
+		case model.BatchItemFailed, model.BatchItemSkipped, model.BatchItemBlocked:
 			failed++
 		case model.BatchItemWaiting, model.BatchItemSubmitted:
 			pending++
 		}
 	}
 	model.UpdateBatchCounters(b.Id, map[string]any{"succeeded": succeeded, "failed": failed, "spent_points": spent})
+	if pending == 0 && b.MergeNodeId != "" && succeeded == b.Total && succeeded > 1 && b.Status != model.BatchCancelled {
+		if b.Status == model.BatchRunning {
+			enqueueRemakeCompose(b, items)
+		}
+		return
+	}
 	if pending == 0 && model.TransitBatch(b.Id, []string{model.BatchRunning, model.BatchPaused}, map[string]any{"status": model.BatchDone, "pause_reason": "", "finished_at": common.GetTimestamp()}) {
 		Track(b.UserId, "batch_done", map[string]any{"batch_id": b.Id, "canvas_id": b.CanvasId, "succeeded": succeeded, "failed": failed, "spent": spent})
 		title := "批量生成完成"

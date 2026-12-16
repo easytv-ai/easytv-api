@@ -22,13 +22,14 @@ x-db: &db
 
 services:
   api:
-    image: ghcr.io/easytv-ai/easytv-api:latest
+    image: &api_image "${EASYTV_API_IMAGE:-ghcr.io/easytv-ai/easytv-api:latest}"
     # Building locally instead of pulling: uncomment the next line.
     # build: .
     restart: unless-stopped
     env_file:
       - .env
-    environment:
+    environment: &api_environment
+      EASYTV_ROLE: "${EASYTV_API_ROLE:-all}"
       SQL_DSN: easytv:${MYSQL_PASSWORD:-change-me-easytv}@tcp(mysql:3306)/easytv?charset=utf8mb4&parseTime=true&loc=Local&timeout=30s
       REDIS_CONN_STRING: redis://redis:6379/0
       PORT: "8383"
@@ -42,6 +43,29 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
+
+  # 单机拆分时同时设置 EASYTV_API_ROLE=api 和 COMPOSE_PROFILES=media。
+  media-worker:
+    profiles: ["media"]
+    image: *api_image
+    env_file:
+      - .env
+    environment:
+      <<: *api_environment
+      EASYTV_ROLE: media-worker
+      MEDIA_WORKER_CONCURRENCY: "${MEDIA_WORKER_CONCURRENCY:-1}"
+      GOMAXPROCS: "${MEDIA_WORKER_GOMAXPROCS:-1}"
+    cpus: "${MEDIA_WORKER_CPUS:-0.8}"
+    mem_limit: "${MEDIA_WORKER_MEMORY:-2g}"
+    restart: unless-stopped
+    stop_grace_period: 12m
+    healthcheck:
+      disable: true
+    volumes:
+      - upload:/app/upload
+    depends_on:
+      api:
+        condition: service_healthy
 
   mysql:
     image: mysql:8.4

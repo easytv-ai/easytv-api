@@ -67,11 +67,13 @@ const (
 
 // MediaOutput 一个产物。前端按 label / type 决定挂成什么节点。
 type MediaOutput struct {
-	AssetId int    `json:"asset_id"`
-	Url     string `json:"url"`
-	Type    string `json:"type"`
-	Name    string `json:"name"`
-	Label   string `json:"label,omitempty"`
+	Duration  float64 `json:"duration,omitempty"`
+	SizeBytes int64   `json:"size_bytes,omitempty"`
+	AssetId   int     `json:"asset_id"`
+	Url       string  `json:"url"`
+	Type      string  `json:"type"`
+	Name      string  `json:"name"`
+	Label     string  `json:"label,omitempty"`
 	// TaskId 复合动作附带的任务（逐帧拉片的解读任务），前端拿它去轮询 /user/task/:id
 	TaskId int `json:"task_id,omitempty"`
 	// Time 抽帧产物在源视频里的时间点（秒）；只有抽帧类动作会填
@@ -248,11 +250,12 @@ func ListQueuedPipelineJobs(limit int) []*MediaJob {
 	return list
 }
 
-// ClaimMediaJobById 原子把一条排队作业转成处理中；被别的 worker 抢先时返回 false。
-func ClaimMediaJobById(id int) bool {
-	res := DB.Model(&MediaJob{}).Where("id = ? AND status = ?", id, MediaStatusQueued).
+// ClaimPipelineJob 同时校验所依赖的任务 ID。重试换掉 task_id 后，旧快照不能再领取。
+func ClaimPipelineJob(id, taskId int) bool {
+	res := DB.Model(&MediaJob{}).
+		Where("id = ? AND task_id = ? AND engine = ? AND status = ? AND worker_tag = ?", id, taskId, MediaEnginePipeline, MediaStatusQueued, common.WorkerTag()).
 		Updates(map[string]any{"status": MediaStatusRunning, "started_at": common.GetTimestamp()})
-	return res.Error == nil && res.RowsAffected > 0
+	return res.Error == nil && res.RowsAffected == 1
 }
 
 // ClaimMediaJob 原子领取一个排队的本地作业（状态转换即锁）；没有则返回 nil。

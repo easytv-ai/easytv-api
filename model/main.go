@@ -20,7 +20,12 @@ var DB *gorm.DB
 var UsingPostgreSQL = false
 
 // InitDB 初始化数据库连接并执行迁移。
-func InitDB() (err error) {
+func InitDB() error { return connectDB(true) }
+
+// 独立媒体进程只连接已迁移的主库。
+func InitWorkerDB() error { return connectDB(false) }
+
+func connectDB(migrate bool) (err error) {
 	dsn := os.Getenv("SQL_DSN")
 	if dsn == "" {
 		return fmt.Errorf("SQL_DSN 未设置：请在 .env 或系统环境变量中配置 MySQL DSN（参考 .env.example）")
@@ -53,6 +58,11 @@ func InitDB() (err error) {
 	sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
 	sqlDB.SetConnMaxLifetime(time.Hour)
 
+	if !migrate {
+		sqlDB.SetMaxIdleConns(2)
+		sqlDB.SetMaxOpenConns(8)
+		return nil
+	}
 	// 主节点执行迁移
 	if err := migrateDB(); err != nil {
 		common.SysError("failed to migrate database: " + err.Error())
@@ -129,6 +139,7 @@ func migrateDB() error {
 		&Screenplay{},
 		&ComposeJob{},
 		&MediaJob{},
+		&MediaWorkerPool{},
 		&CanvasTimeline{},
 		&ShotReview{},
 		&SeriesBible{},

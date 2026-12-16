@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/setting"
 )
@@ -73,6 +74,14 @@ func mediaActions() []MediaAction {
 	return []MediaAction{
 		// ===== 本地 ffmpeg（免费，立即可用）=====
 		{
+			Action: "viral_analysis", Label: "复刻拉片", Engine: model.MediaEngineLocal,
+			Source: []string{model.AssetTypeVideo}, Outputs: []string{model.AssetTypeText},
+		},
+		{
+			Action: "viral_accents", Label: "分析重音", Engine: model.MediaEngineLocal,
+			Source: []string{model.AssetTypeVideo}, Outputs: []string{model.AssetTypeText},
+		},
+		{
 			Action: "crop", Label: "画面裁切", Engine: model.MediaEngineLocal,
 			Source: []string{model.AssetTypeVideo, model.AssetTypeImage}, Outputs: []string{"same"},
 			Params: []MediaParamSpec{
@@ -100,6 +109,11 @@ func mediaActions() []MediaAction {
 				{Key: "cell", Label: "单格宽", Type: "int", Default: montageCellDefault, Min: montageCellMin, Max: montageCellMax},
 				{Key: "bg", Label: "背景色", Type: "string", Default: montageBgDefault, Help: "white / black / #rrggbb"},
 			},
+		},
+		{
+			Action: "trim_ranges", Label: "参考视频多段截取", Engine: model.MediaEngineLocal,
+			Source: []string{model.AssetTypeVideo}, Outputs: []string{model.AssetTypeVideo},
+			Params: []MediaParamSpec{{Key: "ranges", Label: "时间区间", Type: "ranges", Help: "按顺序提供 1~32 个 {start,end} 秒区间，每段 0.3~60 秒，总计不超过 600 秒"}},
 		},
 		{
 			Action: "trim", Label: "片段截取", Engine: model.MediaEngineLocal,
@@ -288,6 +302,10 @@ func mediaActions() []MediaAction {
 
 		// ===== 复合动作（生成任务 + 本地拼接）=====
 		{
+			Action: "retake_stitch", Label: "重拍片段回拼", Engine: model.MediaEnginePipeline,
+			Source: []string{model.AssetTypeVideo}, Outputs: []string{model.AssetTypeVideo, model.AssetTypeVideo},
+		},
+		{
 			Action: "retake_segment", Label: "片段重拍", Engine: model.MediaEnginePipeline,
 			Source: []string{model.AssetTypeVideo}, Outputs: []string{model.AssetTypeVideo, model.AssetTypeVideo},
 			Params: []MediaParamSpec{
@@ -322,6 +340,10 @@ func mediaActions() []MediaAction {
 			Action: "regenerate", Label: "重新生成", Engine: MediaEngineExisting,
 			Endpoint: "POST /user/task/:id/retry", Source: []string{model.AssetTypeVideo, model.AssetTypeImage, model.AssetTypeAudio},
 			Outputs: []string{"same"},
+		},
+		{
+			Action: "viral_remake", Label: "后台复刻", Engine: MediaEngineExisting,
+			Endpoint: "POST /user/canvas/:id/batch", Source: []string{model.AssetTypeVideo}, Outputs: []string{model.AssetTypeVideo},
 		},
 		{
 			Action: "compose", Label: "合成一条", Engine: MediaEngineExisting,
@@ -362,10 +384,10 @@ type AdminMediaActionView struct {
 func MediaActions() []MediaActionView {
 	disabled := setting.MediaDisabledActions()
 	prices, _ := model.GetModelPrices(true)
-	ffmpeg := FFmpegAvailable()
+	ffmpeg := MediaProcessingAvailable()
 	out := make([]MediaActionView, 0, len(mediaActions()))
 	for _, a := range mediaActions() {
-		v, _, _ := fillMediaActionView(a, disabled, prices, ffmpeg)
+		v, _, _ := queuedActionView(a, disabled, prices, ffmpeg)
 		out = append(out, v)
 	}
 	return out
@@ -375,17 +397,38 @@ func MediaActions() []MediaActionView {
 func AdminMediaActions() ([]AdminMediaActionView, bool) {
 	disabled := setting.MediaDisabledActions()
 	prices, _ := model.GetModelPrices(true)
-	ffmpeg := FFmpegAvailable()
+	ffmpeg := MediaProcessingAvailable()
 	out := make([]AdminMediaActionView, 0, len(mediaActions()))
 	for _, a := range mediaActions() {
-		v, priced, gap := fillMediaActionView(a, disabled, prices, ffmpeg)
+		v, priced, gap := queuedActionView(a, disabled, prices, ffmpeg)
 		out = append(out, AdminMediaActionView{MediaActionView: v, PricedModels: priced, Gap: gap})
 	}
 	return out, ffmpeg
 }
 
+func queuedActionView(a MediaAction, disabled map[string]bool, prices []*model.ModelPrice, available bool) (MediaActionView, []string, string) {
+	if a.Action == "retake_segment" {
+		available = available && FFmpegAvailable()
+	}
+	v, p, gap := fillMediaActionView(a, disabled, prices, available)
+	if (a.Action == "viral_remake" || a.Action == "compose") && !available && v.Available {
+		v.Available = false
+		v.Reason = "媒体处理服务暂不可用"
+		gap = MediaGapNoFFmpeg
+	}
+	if gap == MediaGapNoFFmpeg && common.ProcessRole() == common.RoleAPIOnly {
+		v.Reason = "媒体处理服务暂不可用"
+	}
+	if a.Action == "transcribe" && common.ProcessRole() == common.RoleAPIOnly && !available && v.Available {
+		v.Available = false
+		v.Reason = "媒体处理服务暂不可用"
+		gap = MediaGapNoFFmpeg
+	}
+	return v, p, gap
+}
+
 func fillMediaActionView(a MediaAction, disabled map[string]bool, prices []*model.ModelPrice, ffmpeg bool) (MediaActionView, []string, string) {
-	v := MediaActionView{MediaAction: a, Available: true, Free: a.Engine == model.MediaEngineLocal}
+	v := MediaActionView{MediaAction: a, Available: true, Free: a.Action == "retake_stitch" || (a.Engine == model.MediaEngineLocal && a.Action != "viral_analysis")}
 	var priced []string
 	switch {
 	case disabled[a.Action]:

@@ -10,6 +10,49 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
+func TestStopPendingBatchPreventsStaleSubmit(t *testing.T) {
+	mock := mockDB(t)
+	stubNoLiveTask(t)
+	old := batchSubmitter
+	t.Cleanup(func() { batchSubmitter = old })
+	batchSubmitter = func(*model.GenerationTask) (*model.GenerationTask, error) {
+		t.Fatal("stale worker submitted a cancelled item")
+		return nil, nil
+	}
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `generation_batch`").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE `generation_batch_item`.*batch_id = .*status = ").WithArgs("cancelled", sqlmock.AnyArg(), 7, "waiting").WillReturnResult(sqlmock.NewResult(0, 3))
+	mock.ExpectCommit()
+	if err := model.StopPendingBatch(7); err != nil {
+		t.Fatal(err)
+	}
+	mock.ExpectQuery("SELECT .* FROM `generation_batch_item`").WillReturnRows(batchItemRows().
+		AddRow(2, 7, "video-2", "viral_shot", "video", "wan", "镜头2", "{}", "[]", "[]", "waiting", 2, 0, 0, 0, 1))
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `generation_batch_item`.*batch_id IN .*SELECT .*generation_batch").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectCommit()
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `generation_batch`").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	advanceBatch(&model.GenerationBatch{Id: 7, UserId: 8, CanvasId: 29, Status: model.BatchRunning})
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReferenceOnlyShotDependsOnOrder(t *testing.T) {
+	previous := &model.GenerationBatchItem{Status: model.BatchItemSubmitted, AssetId: 9}
+	nodes := map[string]*model.GenerationBatchItem{"a": previous}
+	item := &model.GenerationBatchItem{Inputs: `[{"asset_id":42,"role":"reference"}]`, Depends: `[{"node_id":"a","role":""}]`}
+	if _, ok := batchInputs(nil, item, nodes, nil); ok {
+		t.Fatal("second shot did not wait")
+	}
+	previous.Status = model.BatchItemSucceeded
+	if refs, ok := batchInputs(nil, item, nodes, nil); !ok || len(refs) != 1 || refs[0].AssetId != 42 {
+		t.Fatalf("unexpected references: %+v", refs)
+	}
+}
+
 func TestBatchCycle(t *testing.T) {
 	ok := []BatchItemRequest{
 		{NodeId: "image-1"},
@@ -56,6 +99,9 @@ func TestAdvanceBatchDependencyOrder(t *testing.T) {
 		AddRow(1, 7, "image-1", "character", "image", "gpt-image-2", "角色", "{}", `[]`, `[]`, "waiting", 2, 0, 0, 0, 0).
 		AddRow(2, 7, "image-2", "shot_image", "image", "gpt-image-2", "分镜", "{}", `[{"asset_id":9,"role":"style"}]`, `[{"node_id":"image-1","role":"character"}]`, "waiting", 2, 0, 0, 0, 1))
 	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `generation_batch_item`.*batch_id IN .*SELECT .*generation_batch").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	mock.ExpectBegin()
 	mock.ExpectExec("UPDATE `generation_batch_item`").WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()
 	mock.ExpectBegin()
@@ -73,6 +119,9 @@ func TestAdvanceBatchDependencyOrder(t *testing.T) {
 	mock.ExpectQuery("SELECT .* FROM `generation_task`").WillReturnRows(sqlmock.NewRows([]string{"id", "status", "result_asset_id"}).AddRow(100, "succeeded", 555))
 	mock.ExpectBegin()
 	mock.ExpectExec("UPDATE `generation_batch_item`").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `generation_batch_item`.*batch_id IN .*SELECT .*generation_batch").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	mock.ExpectBegin()
 	mock.ExpectExec("UPDATE `generation_batch_item`").WillReturnResult(sqlmock.NewResult(2, 1))
@@ -342,6 +391,9 @@ func TestAdvanceBatchWaitsToChainLastFrame(t *testing.T) {
 	mock.ExpectQuery("SELECT .* FROM `generation_batch_item`").WillReturnRows(batchItemRows().
 		AddRow(1, 7, "video-1", "viral_shot", "video", "wan", "镜头1", `{"mode":"reference"}`, `[{"asset_id":7,"role":"reference_video"}]`, `[]`, "waiting", 2, 0, 0, 0, 0).
 		AddRow(2, 7, "video-2", "viral_shot", "video", "wan", "镜头2", `{"mode":"reference"}`, `[{"asset_id":7,"role":"reference_video"}]`, `[{"node_id":"video-1","role":"first_frame","from":"last_frame"}]`, "waiting", 2, 0, 0, 0, 1))
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `generation_batch_item`.*batch_id IN .*SELECT .*generation_batch").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
 	mock.ExpectBegin()
 	mock.ExpectExec("UPDATE `generation_batch_item`").WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()

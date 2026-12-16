@@ -248,6 +248,49 @@ func TestBuildAgentPlanRefTokenLeft(t *testing.T) {
 	}
 }
 
+func TestAgentCreativeDirection(t *testing.T) {
+	res := agentParse(t, `{"reply":"给你两个镜头","direction":{"concept":" 折射光 ","beats":["开场","收尾","开场"," "],"checks":["瓶盖为金色"]},"changes":[]}`)
+	plan := BuildAgentPlan(res, AgentValidateOptions{}, nil, 1, 1, "generate")
+	if !plan.Validate.OK || plan.Direction == nil || plan.Direction.Concept != "折射光" || len(plan.Direction.Beats) != 2 || len(plan.Direction.Checks) != 1 {
+		t.Fatalf("创作提案不完整 %+v", plan)
+	}
+	bad := agentParse(t, `{"reply":"答复","direction":{"beats":"不合规"},"changes":[]}`)
+	if bad.Kind != "plan" || bad.Direction != nil {
+		t.Fatal("可选提案损坏不应丢失有效答复")
+	}
+}
+
+func TestAgentGroupedAsk(t *testing.T) {
+	q := AgentFollowUp{Question: " 声音 ", Multiple: true, Options: []string{"配乐", "配乐", " 旁白 "}}
+	a := normalizeAgentAsk(&AgentAsk{Question: "方向", Options: []string{"夜景", "日景"}, More: []AgentFollowUp{
+		q, q, {Question: "方向", Options: q.Options}, {Question: "无效"}, {Question: "色调", Options: q.Options},
+		{Question: "光线", Options: q.Options}, {Question: "超长", Options: q.Options},
+	}})
+	if a == nil || len(a.More) != 3 || a.More[0].Question != "声音" || !a.More[0].Multiple || len(a.More[0].Options) != 2 || a.More[2].Question != "光线" {
+		t.Fatalf("invalid question set: %+v", a)
+	}
+	a.Kind = "image"
+	if len(normalizeAgentAsk(a).More) != 0 {
+		t.Fatal("media requests should not include extra questions")
+	}
+}
+
+func TestAgentMediaAsk(t *testing.T) {
+	for _, kind := range []string{"image", "video"} {
+		res := agentParse(t, `{"ask":{"kind":"`+kind+`","question":"请提供素材"},"changes":[]}`)
+		if res.Ask == nil || res.Ask.Kind != kind || len(res.Ask.Options) != 0 || res.Reply != "请提供素材" {
+			t.Fatalf("素材追问解析失败 %+v", res)
+		}
+	}
+	if normalizeAgentAsk(&AgentAsk{Kind: "url", Question: "打开链接"}) != nil || normalizeAgentAsk(&AgentAsk{Kind: "image"}) != nil {
+		t.Fatal("未知类型或空问题不能生成卡片")
+	}
+	m := (&AgentMemory{Constraints: strings.Repeat("长", 500)}).trimmed()
+	if len([]rune(m.Constraints)) != 401 || !strings.HasSuffix(m.Constraints, "…") {
+		t.Fatal("创作摘要未限长")
+	}
+}
+
 // TestParseAgentAsk 选择题随计划返回；带了画布改动时不把选项一起交出去。
 func TestParseAgentAsk(t *testing.T) {
 	raw := `{"reply":"画布上已经有那支咖啡短片，参数还在等你确认。","changes":[],"ask":{"question":"这次是想怎么处理？","options":["就在咖啡这支上改，我把要改的点告诉你","不要咖啡了，换个全新主题","其它，请直接输入","按现在的参数直接生成","保留咖啡这支，另外再做一支"]}}`
@@ -328,7 +371,8 @@ func TestAgentSystemPromptFrozen(t *testing.T) {
 		"{{ref:", "search_models", "get_kind_schema", "list_templates", "get_canvas", "validate_graph", "estimate_points",
 		"一个节点只有一个输入口",
 		"你看着办",
-		"一次只问缺的一件",
+		"关联问题合并到一组 ask",
+		`"multiple":true`, `"more":[`,
 		"不要编品牌名",
 		"这次是想怎么处理？",
 	} {

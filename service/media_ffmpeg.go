@@ -93,9 +93,21 @@ func FFprobeAvailable() bool {
 	return err == nil
 }
 
+// 限制解码、滤镜和编码线程。进程 CPU 硬限制由容器 / systemd 配置。
+func mediaCommandArgs(args []string) []string {
+	out := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-filter_threads", "1", "-filter_complex_threads", "1"}
+	for i, arg := range args {
+		if arg == "-i" || i == len(args)-1 {
+			out = append(out, "-threads", "1")
+		}
+		out = append(out, arg)
+	}
+	return out
+}
+
 // RunFFmpeg 跑一次 ffmpeg，返回合并后的输出。
 func RunFFmpeg(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, FFmpegBin(), append([]string{"-hide_banner", "-loglevel", "error", "-nostdin"}, args...)...)
+	cmd := exec.CommandContext(ctx, FFmpegBin(), mediaCommandArgs(args)...)
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	err := cmd.Run()

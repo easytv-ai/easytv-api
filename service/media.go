@@ -24,14 +24,11 @@ import (
 // 模型动作转成生成任务提交网关，计费 / 退款 / 团队额度全走生成任务那一套。
 
 const (
-	mediaJobWorkers = 4
 	mediaJobTimeout = 10 * time.Minute
 
 	// mediaFrameWidth 抽帧产物最长边：帧是拿来看和喂模型的，不必留原尺寸。
 	mediaFrameWidth = 1280
 )
-
-var mediaSem = make(chan struct{}, mediaJobWorkers)
 
 const defaultStoryboardPrompt = `你是短视频拉片助手。下面按时间顺序给了这段视频的 %d 张关键帧。请逐帧输出：
 1. 镜号与内容（主体、动作、景别）
@@ -81,6 +78,28 @@ func CreateMediaJob(userId, teamId int, req MediaJobRequest) (*model.MediaJob, e
 	if params == nil {
 		params = map[string]any{}
 	}
+	if action.Engine == MediaEngineExisting {
+		return nil, errors.New("请通过对应业务接口提交")
+	}
+	if action.Action == "viral_analysis" {
+		spec, err := parseViralAnalysis(params)
+		if err != nil {
+			return nil, err
+		}
+		if FindProvider(model.TaskTypeText, spec.Model) == nil {
+			return nil, errors.New("拉片模型不可用")
+		}
+		if _, _, err := EstimateTaskPointsWithInputs(model.TaskTypeText, spec.Model, "{}", "[]", IsMemberForPricing(userId, resolvedTeam)); err != nil {
+			return nil, err
+		}
+	}
+	if action.Action == "trim_ranges" {
+		ranges, err := parseTrimRanges(params, src.Duration)
+		if err != nil {
+			return nil, err
+		}
+		params = map[string]any{"ranges": ranges}
+	}
 	// 分镜组拼接：多图归属只能在这里查（worker 不认用户），素材列表形状也一并校验
 	if action.Action == "montage" {
 		spec, err := parseMontageParams(params)
@@ -111,24 +130,14 @@ func CreateMediaJob(userId, teamId int, req MediaJobRequest) (*model.MediaJob, e
 	if action.Engine == model.MediaEngineModel {
 		return createMediaModelJob(job, action, src, req)
 	}
+	if action.Action == "retake_stitch" {
+		return queueRetakeStitch(job, src, params)
+	}
 	if action.Engine == model.MediaEnginePipeline {
 		return createRetakeSegmentJob(job, action, src, req)
 	}
-	if !FFmpegAvailable() {
-		return nil, errors.New("服务器未安装 ffmpeg，暂不能处理")
-	}
-	if DefaultStorage == nil {
-		return nil, errors.New("存储未配置，暂不能处理")
-	}
-	if err := CheckStorage(userId, resolvedTeam, 0); err != nil {
+	if err := checkMediaQueue(userId, resolvedTeam); err != nil {
 		return nil, err
-	}
-	maxQueue, maxPerUser := mediaQueueLimits()
-	if n := model.CountQueuedMediaJobsByUser(userId); int(n) >= maxPerUser {
-		return nil, fmt.Errorf("你已有 %d 个处理任务在排队，等其中一个完成后再提交", n)
-	}
-	if n := model.CountQueuedMediaJobs(); int(n) >= maxQueue {
-		return nil, fmt.Errorf("处理任务排队中，前面还有 %d 个任务，请稍后再试", n)
 	}
 	if err := job.Insert(); err != nil {
 		return nil, err
@@ -136,6 +145,26 @@ func CreateMediaJob(userId, teamId int, req MediaJobRequest) (*model.MediaJob, e
 	job.FillView()
 	Track(userId, "media_"+action.Action, map[string]any{"job_id": job.Id, "asset_id": src.Id, "engine": action.Engine})
 	return job, nil
+}
+
+func checkMediaQueue(userId, teamId int) error {
+	if !MediaProcessingAvailable() {
+		return errors.New("媒体处理服务暂不可用，请稍后重试")
+	}
+	if DefaultStorage == nil {
+		return errors.New("存储未配置，暂不能处理")
+	}
+	if err := CheckStorage(userId, teamId, 0); err != nil {
+		return err
+	}
+	maxQueue, maxPerUser := mediaQueueLimits()
+	if n := model.CountQueuedMediaJobsByUser(userId); int(n) >= maxPerUser {
+		return fmt.Errorf("你已有 %d 个处理任务在排队，等其中一个完成后再提交", n)
+	}
+	if n := model.CountQueuedMediaJobs(); int(n) >= maxQueue {
+		return fmt.Errorf("处理任务排队中，前面还有 %d 个任务，请稍后再试", n)
+	}
+	return nil
 }
 
 // createMediaModelJob 模型动作：按能力挑模型 → 建生成任务 → 落一条作业壳。
@@ -279,40 +308,6 @@ func MergeMediaJobTasks(list []*model.MediaJob) {
 	}
 }
 
-// RunMediaWorker 周期领取作业；由 main 的后台 goroutine 调用。
-func RunMediaWorker() {
-	for {
-		select {
-		case mediaSem <- struct{}{}:
-		default:
-			return // 并发已满
-		}
-		job := model.ClaimMediaJob()
-		if job == nil {
-			// 本地队列空了再看复合作业：生成任务已经成功、等着拼接的
-			job = claimReadyPipelineJob()
-		}
-		if job == nil {
-			<-mediaSem
-			return
-		}
-		go func(j *model.MediaJob) {
-			defer func() {
-				if r := recover(); r != nil {
-					common.SysError(fmt.Sprintf("media job %d panic: %v", j.Id, r))
-					finishMediaFail(j, "处理异常")
-				}
-				<-mediaSem
-			}()
-			if j.Engine == model.MediaEnginePipeline {
-				runPipelineJob(j)
-				return
-			}
-			runMediaJob(j)
-		}(job)
-	}
-}
-
 // ResetStaleMediaJobs 把超时仍停在处理中的作业标失败：活着的 worker 到 mediaJobTimeout 会自己结束，
 // 再多等 2 分钟还是 running 的，说明执行它的进程已经没了（重启 / 崩溃）。
 func ResetStaleMediaJobs() {
@@ -356,7 +351,18 @@ func runMediaJob(j *model.MediaJob) {
 	if j.Params != "" {
 		_ = json.Unmarshal([]byte(j.Params), &params)
 	}
-	products, err := runMediaAction(ctx, dir, action, src, srcPath, params)
+	if action.Action == "viral_analysis" || action.Action == "viral_accents" {
+		if err := runViralAnalysis(ctx, dir, j, src, srcPath, params); err != nil {
+			finishMediaFail(j, err.Error())
+		}
+		return
+	}
+	var products []mediaProduct
+	if action.Action == "trim_ranges" {
+		products, err = mediaTrimRanges(ctx, dir, src, srcPath, params, func(done, total int) { setMediaProgress(j, 35+done*35/total) })
+	} else {
+		products, err = runMediaAction(ctx, dir, action, src, srcPath, params)
+	}
 	if err != nil {
 		finishMediaFail(j, err.Error())
 		return
@@ -431,7 +437,7 @@ func uploadMediaProducts(j *model.MediaJob, src *model.Asset, products []mediaPr
 		created = append(created, asset)
 		outputs = append(outputs, model.MediaOutput{
 			AssetId: asset.Id, Url: asset.Url, Type: asset.Type, Name: asset.Name, Label: p.Label, Time: p.Time,
-			Width: asset.Width, Height: asset.Height,
+			Width: asset.Width, Height: asset.Height, Duration: asset.Duration, SizeBytes: asset.Size,
 			Warning: p.Warning, WarningCode: p.WarningCode, WarningParams: p.WarningParams,
 		})
 	}
@@ -626,6 +632,10 @@ func mediaCrop(ctx context.Context, dir string, src *model.Asset, srcPath string
 
 // mediaTrim 片段截取：默认重编码保证起止点精确，关掉 accurate 才走 -c copy。
 func mediaTrim(ctx context.Context, dir string, src *model.Asset, srcPath string, params map[string]any) ([]mediaProduct, error) {
+	return mediaTrimTo(ctx, filepath.Join(dir, "trim"+mediaExt(src.Type)), src, srcPath, params)
+}
+
+func mediaTrimTo(ctx context.Context, out string, src *model.Asset, srcPath string, params map[string]any) ([]mediaProduct, error) {
 	start := mediaParamFloat(params, "start", 0)
 	if start < 0 {
 		start = 0
@@ -658,7 +668,6 @@ func mediaTrim(ctx context.Context, dir string, src *model.Asset, srcPath string
 	} else {
 		args = append(args, "-c", "copy")
 	}
-	out := filepath.Join(dir, "trim"+mediaExt(src.Type))
 	args = append(args, "-movflags", "+faststart", out)
 	if _, err := runMediaFFmpeg(ctx, out, args...); err != nil {
 		return nil, fmt.Errorf("截取失败：%v", err)
@@ -753,8 +762,8 @@ func mediaExtractFrame(ctx context.Context, dir string, src *model.Asset, srcPat
 	args := []string{"-y"}
 	switch at {
 	case "last":
-		// 从结尾回退 0.5 秒。失败时按探测到的时长再跳一次，见下方。
-		args = append(args, "-sseof", "-0.5", "-i", srcPath, "-update", "1", "-frames:v", "1",
+		// 解码最后半秒，反复覆盖同一文件，留下最后一帧。失败时按探测到的时长再跳一次。
+		args = append(args, "-sseof", "-0.5", "-i", srcPath, "-update", "1",
 			"-q:v", "3", "-f", "image2", "-vcodec", "mjpeg", out)
 	default:
 		seek := "0"

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,11 +41,10 @@ type GatewaySyncFields struct {
 	VideoReferenceKnown bool
 }
 
-type gatewayMediaRule struct {
-	Excludes []string `json:"excludes"`
-}
+type gatewayMediaRule = service.VideoMediaRule
 
 type gatewayParamProperty struct {
+	Description      string                          `json:"description"`
 	Type             string                          `json:"type"`
 	Enum             []json.RawMessage               `json:"enum"`
 	Min              json.RawMessage                 `json:"min"`
@@ -172,6 +173,16 @@ func enumStrings(prop gatewayParamProperty) []string {
 }
 
 func init() {
+	service.VideoRequestSpecOf = func(name string) *service.VideoRequestSpec {
+		if model.DB == nil || !setting.IsGatewayEnabled() || strings.TrimSpace(name) == "" {
+			return nil
+		}
+		detail, err := FetchGatewayModelDetail(name, "")
+		if err != nil || detail == nil {
+			return nil
+		}
+		return videoRequestSpec(detail.Params)
+	}
 	// 估价要知道没给 size 时实际发出的尺寸
 	service.ImageSizeResolver = imageSizeFor
 	// 多镜衔接要知道模型收不收首帧。写在这里是因为 service 不能 import providers。
@@ -200,6 +211,59 @@ func init() {
 	})
 }
 
+var combinedDurationLimit = regexp.MustCompile("(?i)(?:输入视频总时长加输出时长不得超过|total input video duration plus output duration must not exceed)\\s*([0-9]+)")
+var describedDurationRange = regexp.MustCompile("(?i)(?:支持|取值|supports?|accepts?)\\s*([0-9]+)\\s*[-–~至]\\s*([0-9]+)")
+
+func videoRequestSpec(params json.RawMessage) *service.VideoRequestSpec {
+	var cats map[string]gatewayParamCategory
+	if json.Unmarshal(params, &cats) != nil {
+		return nil
+	}
+	cat, ok := pickVideoParamCategory(cats)
+	if !ok {
+		return nil
+	}
+	props := cat.Properties
+	refs := props["input_references"]
+	spec := &service.VideoRequestSpec{
+		Media:       refs.MediaConstraints,
+		Durations:   durationsFromProperty(props["duration"]),
+		Resolutions: enumStrings(props["resolution"]),
+		Ratios:      enumStrings(props["aspect_ratio"]),
+	}
+	if len(spec.Ratios) == 0 {
+		spec.Ratios = enumStrings(props["ratio"])
+	}
+	if len(props["duration"].Enum) == 0 {
+		spec.MinDuration, _ = rawNumber(props["duration"].Min)
+		spec.MaxDuration, _ = rawNumber(props["duration"].Max)
+		if bounds := describedDurationRange.FindStringSubmatch(props["duration"].Description); len(bounds) == 3 && spec.MinDuration == 0 && spec.MaxDuration == 0 {
+			spec.MinDuration, _ = strconv.ParseFloat(bounds[1], 64)
+			spec.MaxDuration, _ = strconv.ParseFloat(bounds[2], 64)
+		}
+	}
+	if limit := combinedDurationLimit.FindStringSubmatch(props["duration"].Description); len(limit) == 2 {
+		spec.CombinedLimit, _ = strconv.ParseFloat(limit[1], 64)
+	}
+	if refs.Items != nil {
+		spec.Roles = enumStrings(refs.Items.Properties["role"])
+	}
+	if allowed, known := videoReferenceSupport(cat); known && !allowed {
+		spec.NoVideo = true
+	}
+	if _, ok := spec.Media["first_frame"]; !ok && mixedFramesForbidden(refs) {
+		if spec.Media == nil {
+			spec.Media = map[string]service.VideoMediaRule{}
+		}
+		spec.Media["first_frame"] = service.VideoMediaRule{Excludes: []string{"reference_image", "reference_video", "reference_audio"}}
+	}
+	return spec
+}
+
+func mixedFramesForbidden(prop gatewayParamProperty) bool {
+	return strings.Contains(prop.Description, "cannot be mixed with reference_") || strings.Contains(prop.Description, "不可与 reference_")
+}
+
 // FirstFrameExcludes 首帧不能同时提交的角色。known=false 表示参数表没写互斥，调用方不要删素材。
 func FirstFrameExcludes(params json.RawMessage) (excludes []string, known bool) {
 	if len(params) == 0 || !json.Valid(params) {
@@ -219,6 +283,10 @@ func FirstFrameExcludes(params json.RawMessage) (excludes []string, known bool) 
 	}
 	rule, ok := prop.MediaConstraints["first_frame"]
 	if !ok {
+		// 部分参数表只在说明里明确禁止首帧和参考素材混用。
+		if mixedFramesForbidden(prop) {
+			return []string{"reference_image", "reference_video", "reference_audio"}, true
+		}
 		return nil, false
 	}
 	seen := map[string]bool{}
@@ -307,26 +375,13 @@ func InputRolesFromParams(params json.RawMessage) (firstFrame, referenceVideo, k
 	if len(roles) == 0 && len(types) == 0 {
 		return false, false, false
 	}
-	if len(roles) > 0 {
-		for _, v := range roles {
-			switch strings.ToLower(v) {
-			case "first_frame":
-				firstFrame = true
-			case "reference_video":
-				referenceVideo = true
-			}
-		}
-		return firstFrame, referenceVideo, true
-	}
-	for _, v := range types {
-		switch strings.ToLower(v) {
-		case "image":
-			firstFrame = true
-		case "video":
-			referenceVideo = true
-		}
-	}
+	firstFrame = allowsMedia(roles, "first_frame") && allowsMedia(types, "image")
+	referenceVideo, _ = videoReferenceSupport(chosen)
 	return firstFrame, referenceVideo, true
+}
+
+func allowsMedia(list []string, name string) bool {
+	return len(list) == 0 || slices.ContainsFunc(list, func(v string) bool { return strings.EqualFold(v, name) })
 }
 
 func pickVideoParamCategory(cats map[string]gatewayParamCategory) (gatewayParamCategory, bool) {
@@ -363,18 +418,10 @@ func videoReferenceSupport(cat gatewayParamCategory) (ref bool, known bool) {
 	if len(roles) == 0 && len(types) == 0 {
 		return false, false
 	}
-	for _, v := range roles {
-		if strings.EqualFold(v, "reference_video") {
-			return true, true
-		}
-	}
-	// 有的模型把视频素材写在 type 里；Kling 的 type 只写 image，正好排除
-	for _, v := range types {
-		if strings.EqualFold(v, "video") {
-			return true, true
-		}
-	}
-	return false, true
+	// 通用素材枚举可能包含所有类型，仍要与该模型的输入模态取交集。
+	rule := prop.MediaConstraints["reference_video"]
+	return allowsMedia(cat.Input, "video") && allowsMedia(roles, "reference_video") && allowsMedia(types, "video") &&
+		(rule.MaxCount == nil || *rule.MaxCount > 0), true
 }
 
 // durationsFromProperty enum 优先；否则 min~max 整数展开（最多 gatewaySyncMaxDurationTiers 档，再多不展开）。

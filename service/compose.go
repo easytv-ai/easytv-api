@@ -20,17 +20,14 @@ import (
 )
 
 // 成片合成：把画布里已生成的镜头视频按顺序拼接，烧字幕、混 BGM、免费用户加水印，输出进资产库。
-// 合成不计积分；worker 并发 2，单任务超时 10 分钟。
+// 合成不计积分；共享媒体处理并发上限，单任务超时 10 分钟。
 
 const (
-	composeWorkers     = 2
 	composeJobTimeout  = 10 * time.Minute
 	composeClipMaxByte = 200 << 20
 	composeOutW        = 1280
 	composeOutH        = 720
 )
-
-var composeSem = make(chan struct{}, composeWorkers)
 
 // ComposeRequest POST /user/canvas/:id/compose 请求。
 type ComposeRequest struct {
@@ -225,8 +222,8 @@ func isFetchableUrl(url string) bool {
 // CreateComposeJob 校验并入队。teamId 为合成所在空间（画布项目的团队空间或请求空间，API.md 20）：
 // 决定水印（团队版会员免水印）、存储额度与成片资产的团队归属。
 func CreateComposeJob(userId, teamId int, cv *model.Canvas, req ComposeRequest) (*model.ComposeJob, error) {
-	if !FFmpegAvailable() {
-		return nil, errors.New("服务器未安装 ffmpeg，暂不能合成")
+	if !MediaProcessingAvailable() {
+		return nil, errors.New("媒体处理服务暂不可用，无法合成")
 	}
 	if DefaultStorage == nil {
 		return nil, errors.New("存储未配置，暂不能合成")
@@ -299,32 +296,6 @@ func CreateComposeJob(userId, teamId int, cv *model.Canvas, req ComposeRequest) 
 	job.FillView()
 	Track(userId, "compose_start", map[string]any{"job_id": job.Id, "canvas_id": cv.Id, "clips": len(clips)})
 	return job, nil
-}
-
-// RunComposeWorker 周期领取任务；由 main 的后台 goroutine 调用。
-func RunComposeWorker() {
-	for {
-		select {
-		case composeSem <- struct{}{}:
-		default:
-			return // 并发已满
-		}
-		job := model.ClaimComposeJob()
-		if job == nil {
-			<-composeSem
-			return
-		}
-		go func(j *model.ComposeJob) {
-			defer func() {
-				if r := recover(); r != nil {
-					common.SysError(fmt.Sprintf("compose job %d panic: %v", j.Id, r))
-					finishComposeFail(j, "合成异常")
-				}
-				<-composeSem
-			}()
-			runComposeJob(j)
-		}(job)
-	}
 }
 
 // ResetStaleComposeJobs 把超时仍停在合成中的任务标失败。活着的 worker 到 composeJobTimeout 会自己结束，
@@ -849,6 +820,23 @@ func composeOutputSize(aspect, resolution string) (int, int) {
 	long, short := 1280, 720
 	if resolution == model.TimelineRes1080 {
 		long, short = 1920, 1080
+	} else if resolution == "480p" {
+		long, short = 854, 480
+	}
+	switch aspect {
+	case "4:3":
+		return short * 4 / 3, short
+	case "3:4":
+		return short, short * 4 / 3
+	case "3:2":
+		return short * 3 / 2, short
+	case "2:3":
+		return short, short * 3 / 2
+	case "21:9":
+		return long, (long * 3 / 14) * 2
+	}
+	if resolution == "480p" {
+		return composePreviewSize(aspect)
 	}
 	switch aspect {
 	case "9:16":
@@ -874,7 +862,7 @@ type ComposeQC struct {
 
 func checkComposeOutput(ctx context.Context, path string, expected float64, w, h int) ComposeQC {
 	qc := ComposeQC{ExpectedDuration: math.Round(expected*100) / 100, Issues: []string{}}
-	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", path)
+	cmd := exec.CommandContext(ctx, FFprobeBin(), "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", path)
 	out, err := cmd.Output()
 	if err != nil {
 		qc.Issues = append(qc.Issues, "成片无法读取")

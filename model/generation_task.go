@@ -40,6 +40,7 @@ type GenerationTask struct {
 	ResultUrl      string `json:"result_url" gorm:"type:varchar(1000);default:'';comment:结果地址"`
 	ResultText     string `json:"result_text" gorm:"type:text;comment:文本结果（text 任务）"`
 	ErrorMsg       string `json:"error_msg" gorm:"type:varchar(500);default:'';comment:失败原因"`
+	MaxCharge      *int   `json:"-" gorm:"-"` // 仅在本次提交中限制可冻结积分
 	PointsFrozen   int    `json:"points_frozen" gorm:"default:0;comment:预扣积分（创建时扣，失败退回）"`
 	PayerId        int    `json:"payer_id" gorm:"default:0;comment:实际扣积分的账户（团队成员为 owner）"`
 	TeamId         int    `json:"team_id" gorm:"index;default:0;comment:所在团队空间（0 个人空间，API.md 20），扣费与产物归属按它"`
