@@ -234,6 +234,55 @@ func FirstFrameExcludes(params json.RawMessage) (excludes []string, known bool) 
 	return out, true
 }
 
+// SupportsReferenceAudio 只在模型明确支持且不与现有素材冲突时自动带上主体音色。
+func SupportsReferenceAudio(modelName string, roles []string) bool {
+	if strings.TrimSpace(modelName) == "" || model.DB == nil || !setting.IsGatewayEnabled() {
+		return false
+	}
+	detail, err := FetchGatewayModelDetail(modelName, "")
+	return err == nil && detail != nil && acceptsReferenceAudio(detail.Params, roles)
+}
+
+func acceptsReferenceAudio(params json.RawMessage, roles []string) bool {
+	var cats map[string]gatewayParamCategory
+	if json.Unmarshal(params, &cats) != nil {
+		return false
+	}
+	chosen, ok := pickVideoParamCategory(cats)
+	if !ok {
+		return false
+	}
+	prop := chosen.Properties["input_references"]
+	if prop.Items == nil {
+		return false
+	}
+	choices := enumStrings(prop.Items.Properties["role"])
+	target := "reference_audio"
+	if len(choices) == 0 {
+		choices = enumStrings(prop.Items.Properties["type"])
+		target = "audio"
+	}
+	contains := func(values []string, name string) bool {
+		for _, value := range values {
+			if strings.EqualFold(strings.TrimSpace(value), name) {
+				return true
+			}
+		}
+		return false
+	}
+	if !contains(choices, target) || len(roles) == 0 {
+		return false
+	}
+	for _, raw := range roles {
+		kind, role, ok := VideoRoleType(raw)
+		if !ok || kind == "audio" || contains(prop.MediaConstraints[role].Excludes, "reference_audio") ||
+			contains(prop.MediaConstraints["reference_audio"].Excludes, role) {
+			return false
+		}
+	}
+	return true
+}
+
 // InputRolesFromParams 从网关 params 读这个视频模型收不收首帧和参考视频。
 // known=false 表示没有素材表，调用方不要猜。优先看 video / text_to_video / image_to_video。
 func InputRolesFromParams(params json.RawMessage) (firstFrame, referenceVideo, known bool) {

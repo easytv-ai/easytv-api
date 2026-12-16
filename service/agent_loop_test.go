@@ -357,6 +357,32 @@ func TestNewAgentTaskRespectsSwitch(t *testing.T) {
 	}
 }
 
+func TestAgentWorkCategory(t *testing.T) {
+	cv := &model.Canvas{Id: 5, UserId: 8}
+	for _, tc := range []struct {
+		category string
+		length   int
+		want     string
+	}{
+		{"", 1001, "最多 1000 字"},
+		{"商业广告", 1001, "最多 1000 字"},
+		{"短剧", 6001, "最多 6000 字"},
+		{"短剧\n其他", 2, "无效的成片分类"},
+		{strings.Repeat("长", 51), 2, "无效的成片分类"},
+	} {
+		req := AgentRequest{WorkCategory: tc.category, Question: strings.Repeat("字", tc.length)}
+		if _, _, err := NewAgentTask(8, cv, req); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("分类 %q 应提示 %q，实际 %v", tc.category, tc.want, err)
+		}
+	}
+	if prompt := BuildAgentPrompt(AgentPromptInput{WorkCategory: "音乐 MV"}); !strings.Contains(prompt, "用户选择的成片分类：\"音乐 MV\"") {
+		t.Error("提示词缺少成片分类")
+	}
+	if strings.Contains(BuildAgentPrompt(AgentPromptInput{}), "用户选择的成片分类") {
+		t.Error("未选择分类时不应加入偏好")
+	}
+}
+
 // TestAgentParamsKeepsCanvasContext 画布上下文必须原样存进 params、再原样读回来：
 // 循环每轮都靠这份快照重拼提示词，少存一个字段模型就少看见一截画布。
 func TestAgentParamsKeepsCanvasContext(t *testing.T) {

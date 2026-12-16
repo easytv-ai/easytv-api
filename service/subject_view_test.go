@@ -9,8 +9,8 @@ import (
 
 func TestSubjectPromptLocksIdentity(t *testing.T) {
 	views := subjectViewPrompts[model.SubjectKindCharacter]
-	if len(views) != 3 {
-		t.Fatalf("角色参考图应是 3 张，得到 %d", len(views))
+	if len(views) != 5 {
+		t.Fatalf("应有 5 个角色角度可选，得到 %d", len(views))
 	}
 	for _, v := range views {
 		if strings.Contains(v.Suffix, "角色设定图") || strings.Contains(v.Suffix, "三连") {
@@ -28,10 +28,10 @@ func TestSubjectPromptLocksIdentity(t *testing.T) {
 }
 
 func TestSubjectWaitNode(t *testing.T) {
-	if got := subjectWaitNode(`{"count":1}`); got != "" {
+	if got, _ := subjectWaitTarget(`{"count":1}`); got != "" {
 		t.Fatalf("没有挂起标记应为空，得到 %q", got)
 	}
-	if got := subjectWaitNode(`{"count":1,"subject_wait":"subject-8-正面"}`); got != "subject-8-正面" {
+	if got, id := subjectWaitTarget(`{"count":1,"subject_wait":"subject-8-正面","subject_anchor_id":72}`); got != "subject-8-正面" || id != 72 {
 		t.Fatalf("挂起标记解析错误：%q", got)
 	}
 	prefix, ok := subjectNodePrefix("subject-8-侧面")

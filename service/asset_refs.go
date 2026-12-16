@@ -53,10 +53,16 @@ func FindAssetRefs(userId, assetId int) []AssetRef {
 	}
 
 	var subjects []*model.Subject
-	model.DB.Select("id, name, refs, cover_asset_id").Where("user_id = ? AND (cover_asset_id = ? OR refs LIKE ?)", userId, assetId, needle).Limit(100).Find(&subjects)
+	model.DB.Select("id, name, refs, cover_asset_id, looks, voice_asset_id").
+		Where("user_id = ? AND (cover_asset_id = ? OR voice_asset_id = ? OR refs LIKE ? OR looks LIKE ?)", userId, assetId, assetId, needle, needle).
+		Limit(100).Find(&subjects)
 	for _, s := range subjects {
-		used := s.CoverAssetId == assetId
-		for _, r := range s.ParseRefs() {
+		used := s.CoverAssetId == assetId || s.VoiceAssetId == assetId
+		images := s.ParseRefs()
+		for _, look := range s.Variants() {
+			images = append(images, look.Refs...)
+		}
+		for _, r := range images {
 			if r.AssetId == assetId {
 				used = true
 			}

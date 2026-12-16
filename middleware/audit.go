@@ -71,8 +71,6 @@ var auditRouteActions = map[string]string{
 	"DELETE /admin/comment/:id":         "comment.delete",
 
 	// ---- 内容运营：分类 ----
-	"POST /admin/industry":       "industry.create",
-	"PUT /admin/industry/:id":    "industry.update",
 	"POST /admin/category":       "category.create",
 	"PUT /admin/category/:id":    "category.update",
 	"DELETE /admin/category/:id": "category.delete",

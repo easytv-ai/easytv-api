@@ -75,9 +75,6 @@ func SetAdminRouter(router *gin.Engine) {
 		adminRouter.DELETE("/comment/:id", controller.AdminDeleteComment)
 
 		// 内容运营：分类
-		adminRouter.GET("/industry", controller.AdminGetIndustries)
-		adminRouter.POST("/industry", controller.AdminSaveIndustry)
-		adminRouter.PUT("/industry/:id", controller.AdminSaveIndustry)
 		adminRouter.GET("/category", controller.AdminGetCategories)
 		adminRouter.POST("/category", controller.AdminCreateCategory)
 		adminRouter.PUT("/category/:id", controller.AdminUpdateCategory)

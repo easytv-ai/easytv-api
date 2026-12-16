@@ -250,14 +250,6 @@
 
 同一 scope 内名称唯一。删除分类不影响已使用该名称的作品 / 技能。公开：`GET /category?scope=work|skill`（仅启用，按 sort_order 升序，不分页）。
 
-#### 首页创作行业（industry）
-
-- `GET /industry` 公开启用项，按 sort_order、id 升序。首项为默认行业。空列表时隐藏行业栏。公开响应不含行业指引和内部关联名单。
-- `GET /industry/:id/skills` 按手选顺序返回最多四个公开技能，过滤未上架和私有技能。指定 skill_category 时按分类补位。两者均为空则取全站推荐。
-- `GET /admin/industry` 返回全部行业（items、total）。`POST /admin/industry` 新建，`PUT /admin/industry/:id` 全量保存。status 为 1 启用、2 停用。首次迁移空表时写入七个默认行业。
-
-配置包括 name、title、icon、background、sort_order、input_kind（image、script、audio、video）、placeholder、text_model、ratio、guide（最多 2000 字）、skill_ids（最多四个，按顺序）、skill_category、work_category 和 tools（remake、canvas、edit 的有序子集）。平台指定的 AgentModel 优先，其次为请求指定的模型，自动模式使用行业默认模型，无可用配置时沿用平台兜底模型。画幅作为规划建议。技能和成片分类按名称匹配。
-
 ### 1.8 work_report 作品举报（社区审核）
 
 | 字段 | 类型 | 说明 |
@@ -1053,7 +1045,8 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 | 表 | 字段 | 说明 |
 |---|---|---|
-| `subject`（F2 主体库） | `id, user_id, team_id, kind(character/scene/prop), name, prompt text, look text, cover_asset_id, cover_url, refs json([{asset_id,url,label}]), shared tinyint, uses, created_at, updated_at, deleted_at` | `shared=1` 团队内共享；`refs` 存三视图 / 表情表等参考图 |
+| `subject`（F2 主体库） | `id, user_id, team_id, kind, name, prompt, look, cover_asset_id, cover_url, refs, folder, tags, looks, voice_asset_id, voice_url, generation, shared, uses, version, created_at, updated_at, deleted_at` | 空间决定可见性。参考图按顺序保存，`generation` 仅记录最近一批任务 |
+| `subject_favorite` | `user_id, subject_id` 联合主键 | 个人收藏，团队成员互不影响 |
 | `generation_task` 新增（F4 / F5） | `parent_task_id, retake_of, lang varchar(10)` | 续写 / 重拍溯源，`lang` 记多语言配音与字幕语种 |
 | `compose_job` 新增（F5） | `lang varchar(10), subtitle_text text` | 多语言成片：按语种取译文字幕与配音 |
 | `team_member` 新增（F7） | `points_limit int, points_used int, limit_reset_at` | 成员积分月度上限，0 不限 |
@@ -1062,13 +1055,48 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/user/subject?kind=&keyword=&page` | 我的 + 团队共享的主体 |
-| POST | `/user/subject` | `{ kind, name, look, prompt?, cover_asset_id?, refs?, shared? }`；`look` 用于文生图 |
-| PUT / DELETE | `/user/subject/:id` | 改名 / 改描述 / 换参考图 / 共享开关 / 删除（软删） |
-| POST | `/user/subject/:id/generate` | 按 `look` 生成三视图（一次建 3 个图片任务，`node_id` 留空，完成后自动写回 `refs`），响应任务列表 |
-| POST | `/user/subject/from-asset` | `{ asset_id, kind, name }` 用已有图片直接建主体 |
+| GET | `/user/subject` | 当前空间分页列表。支持 `kind, keyword, folder, tag, favorite=1, sort, page, page_size`。关键词匹配名称、外观、文件夹和标签。按使用次数 `uses`（默认）、修改时间 `updated`、新建顺序 `newest` 或名称 `name` 排序。含 `mine, favorited` |
+| GET | `/user/subject/filters` | 当前空间所有可选分类 `{ folders, tags }` |
+| GET | `/user/subject/:id` | 当前空间可见的单个主体 |
+| POST | `/user/subject` | `{ name, kind?, look?, prompt?, cover_asset_id?, refs?, folder?, tags?, looks?, voice_asset_id? }`，返回新主体 |
+| POST | `/user/subject/from-asset` | 用已有图片创建主体，传 `{ asset_id, kind?, name?, look? }` |
+| PUT | `/user/subject/:id` | 仅创建者可修改，按传入字段更新并返回主体。数组字段整组替换，空数组清空 |
+| DELETE | `/user/subject/:id` | 仅创建者可软删。参考图任务尚未同步时暂缓编辑和删除 |
+| PUT | `/user/subject/:id/favorite` | 为本人设置收藏，传入并返回 `{ favorited: boolean }` |
+| GET | `/user/subject/:id/versions` | 返回 `{ version, versions }`，快照恢复见 14.2 |
 
-画布与成片引用：任务请求新增 `subject_ids: [int]`，服务端把主体的参考图并入 `inputs`（角色 → `role=character`，场景 → `role=scene`，道具 → `role=image`），并把 `look` 追加到提示词末尾；策划案 `build` 时角色若匹配到同名主体则直接引用主体参考图，不再生成角色图。
+**主体字段**
+
+- `kind` 可选角色 `character`（默认）、场景 `scene`、道具 `prop`。名称和文件夹各最多 50 字，外观 `look` 和引用提示词 `prompt` 各最多 1000 字。标签 `tags` 最多 10 个，每个最多 20 字。共享范围由当前空间决定（20.6）。
+- `refs` 是按引用顺序排列的 `[{ asset_id, url, label }]`，最多 6 张，不可重复。客户端传图片 ID 和可选标签，服务端从本人当前空间的图片资产解析 URL。指定 `cover_asset_id` 时将封面置顶，未指定时取提交的第一张。清空时传 `refs: [], cover_asset_id: 0`。
+- `looks` 最多 12 组 `{ name, look, refs }`，名称必填且不重复，限 30 字。每组参考图遵循相同规则。角色可用 `voice_asset_id` 绑定本人当前空间的音频，返回 `voice_url`。传 0 或改为其他类型会解除绑定。
+
+**识别外观和提取候选主体**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/user/subject/analysis-quote` | 图像分析报价，剧本提取传 `?mode=script`。返回 `{ model, points }` |
+| POST | `/user/subject/describe` | `{ asset_id, kind, model, expected_points }`，单张图片生成 `{ look }` |
+| POST | `/user/subject/extract` | `{ model, expected_points, frame_ids?, script? }`。传 1 到 6 张不重复的图片资产 ID 或最多 20000 字的剧本，二选一 |
+
+两种分析都需回传确认过的模型与积分，得到有效结果后结算。图片须为本人当前空间的资产。提取最多返回 20 条 `{ items: [{ kind, name, look, frames?, matched_id? }] }`。其中 `frames` 为输入图片序号，从 1 开始，`matched_id` 指当前空间内同类型同名主体。用户确认后再调用创建或编辑接口。
+
+**生成与同步参考图**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/user/subject/:id/quote` | `{ views?, model? }`，返回 `{ model, can_reference, options, views, view_points, unit_points, points }`。所有角度见 `options`，`view_points` 为所选各图积分，`unit_points` 为第一张积分，`points` 为整批总价 |
+| POST | `/user/subject/:id/generate` | `{ views?, model?, expected_points?, request_id? }`。建议回传报价模型和总价，变化时需重新确认。每次确认使用新请求号，同批重发沿用原号。返回 `{ tasks }` |
+| GET | `/user/subject/:id/generation` | 查询最近一批 `{ tasks }`，任务节点为 `subject-{主体 ID}-{角度}` |
+| POST | `/user/subject/:id/sync` | 所有任务结束后传 `{ task_ids }`，按返回顺序带上整批 ID。返回 `{ subject, refs }`。重复同步不重复写入，旧批次 ID 会被拒绝 |
+
+1. 仅主体创建者可操作。角色角度为正面、侧面、表情、背面、面部，场景为全景、中景、细节，道具为正面、侧面、细节。未传 `views` 时默认前三项，指定时至少一项且不能重复。
+2. 支持参考图的模型优先使用主图及其他可用图片，最多两张。没有现成图片时先按外观生成第一张，成功后用它生成其余视图。仅支持文生图的模型按外观独立生成。整批任务和积分预扣在同一事务内创建，失败任务按任务规则退回积分。
+3. 主体有未同步的任务时，列表和详情向创建者返回 `generation_task_ids`，可据此恢复轮询。同步只将成功图片按同名视图原位替换或追加，保留其他原图，合计不超过 6 张。单图重试请用该角度重新报价并确认。
+
+**画布与成片引用**
+
+`POST /user/task` 传 `subject_ids: [int]`，可附 `subject_versions: { "主体 ID": 版本号 }` 和 `subject_looks: { "主体 ID": "造型名称" }`。先确定版本，再选择该版本的造型。匹配造型有图时优先取造型图，否则取默认参考图，每个主体最多两张。角色、场景、道具分别使用 `character`、`scene`、`subject` 素材角色。引用时优先追加 `prompt`，空时用 `look`，再补充匹配的造型描述。视频模型支持参考音频且未显式传音频时，使用首个可用的角色音色。策划案 `build` 匹配同名主体时可复用其参考图。
 
 ### 10.3 片段重拍、续写、超分（F4）
 
@@ -1329,9 +1357,9 @@ worker 每轮：
 
 ### 14.2 主体版本
 
-- `subject` 新增 `version`（缺省 1）；新表 `subject_version(subject_id, version 唯一, kind, name, look, prompt, cover_asset_id, cover_url, refs, created_at)`。
-- 名称 / 类型 / 描述 / 提示词 / 封面 / 参考图有变化时版本 +1，并存新快照（旧版本缺快照的先补）。共享开关等不算新版本。新建主体存 v1 快照。
-- `GET /user/subject/:id/versions` → `{ version, versions[] }`（自己的或团队共享的，最多 30 条）。
+- 新建主体写入 v1 快照。`subject_version` 以 `(subject_id, version)` 唯一确定一版内容，包含名称、类型、描述、提示词、封面、参考图、造型和音色等字段。
+- 上述内容变化时版本 +1 并存新快照，旧版本缺快照时先补齐。仅更改文件夹、标签、收藏或生成进度不会增加版本。
+- `GET /user/subject/:id/versions` 返回 `{ version, versions[] }`，当前空间可见的主体最多返回最近 30 条，`refs` 为数组。恢复时将选中快照的内容字段提交到 `PUT /user/subject/:id`，原快照保留。
 - `POST /user/task` 新增 `subject_versions: { "主体 id": 版本 }`：锁定版本且快照存在时按快照内容并入参考图与描述，否则用最新内容。
 - 前端：画布节点引用主体时锁定当时的版本（`data.subjectVersions`），主体芯片显示 `v2`；主体之后更新了会出现「更新到 v3」按钮，手动切换。
 
@@ -1479,7 +1507,7 @@ worker 每轮：
 **任务空间**（`service.ResolveTaskTeam`）：
 - 任务挂在项目上（带 `canvas_id` 时取画布所属项目）→ **跟项目走**：项目 `team_id>0` 用项目的团队（用户必须仍是该团队成员，否则「资源不存在」）；项目 `team_id=0` 就是个人空间（即使请求带着团队头）。
 - 没有项目（主体参考图、无项目的草稿）→ 用请求空间。
-- 适用：`POST /user/task`、`/task/:id/retry|retake|extend|upscale`、`/canvas/:id/assist`、`/canvas/:id/batch`、`/canvas/:id/compose`。主体三视图 `POST /user/subject/:id/generate`、策划案 `POST /user/screenplay` 直接用请求空间；`POST /user/screenplay/:id/build` 新建的项目落在请求空间。
+- 适用：`POST /user/task`、`/task/:id/retry|retake|extend|upscale`、`/canvas/:id/assist`、`/canvas/:id/batch`、`/canvas/:id/compose`。主体参考图生成、主体分析（10.2）和策划案 `POST /user/screenplay` 直接用请求空间。`POST /user/screenplay/:id/build` 新建的项目落在请求空间。
 
 **买单**（`service.PayerForTeam(userId, teamId)`）：
 
@@ -2316,8 +2344,8 @@ L1 智能引用、L2 Slash 快捷入口全在前端，不动接口；L3 工作�
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `question` | 是 | 通常 ≤ 1000 字，剧本行业 ≤ 6000 字 |
-| `industry_id` | 否 | 启用的创作行业 ID，服务端加载行业指引并与技能一起用于规划，重试沿用原任务指引 |
+| `question` | 是 | ≤ 1000 字，短剧分类 ≤ 6000 字 |
+| `work_category` | 否 | 首页精选成片的分类名称，单行，最多 50 字。「全部」不传。重试沿用原任务的分类偏好 |
 | `mode` | 否 | `generate`（从零搭图）/ `patch`（改现有画布）；缺省或非法按 `patch`。前端口径见 `agentModeFor`：画布为空、或用户在对话栏打开了「从零搭图」→ `generate`，否则 `patch`（只按「画布是否为空」判定的话，画布上随便留一个节点就再也搭不出整张图） |
 | `model` | 否 | 规划用文本模型；**后台配置了 `AgentModel` 时以后台为准，这里传的值不生效**（兼容保留）；未配 → 本字段 → 第一个已定价文本模型 |
 | `nodes` | 否 | 画布上下文（选区 + 上下游摘要），最多 40 条；服务端会补节点上次生成的真实记录 |

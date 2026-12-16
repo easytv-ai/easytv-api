@@ -79,8 +79,6 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/share/canvas/:token", middleware.TryUserAuth(), controller.GetSharedCanvas)
 		apiRouter.GET("/comment/:id/replies", middleware.TryUserAuth(), controller.GetCommentReplies)
 		apiRouter.GET("/banner", controller.GetPublicBanners)
-		apiRouter.GET("/industry", controller.GetIndustries)
-		apiRouter.GET("/industry/:id/skills", controller.GetIndustrySkills)
 		apiRouter.GET("/category", controller.GetPublicCategories)
 		apiRouter.GET("/notice", controller.GetPublicNotices)
 		apiRouter.GET("/notice/:id", controller.GetPublicNotice)
@@ -263,6 +261,14 @@ func SetApiRouter(router *gin.Engine) {
 				// 渠道伙伴（API.md 9.3）
 				// 主体库（API.md 10.2）
 				selfRoute.GET("/subject", controller.GetMySubjects)
+				selfRoute.GET("/subject/filters", controller.SubjectFilters)
+				selfRoute.GET("/subject/analysis-quote", controller.SubjectAnalysisQuote)
+				selfRoute.POST("/subject/describe", middleware.UserCriticalRateLimit("task"), controller.DescribeSubject)
+				selfRoute.POST("/subject/extract", middleware.UserCriticalRateLimit("task"), controller.ExtractSubjects)
+				selfRoute.GET("/subject/:id", controller.GetMySubject)
+				selfRoute.PUT("/subject/:id/favorite", controller.SetSubjectFavorite)
+				selfRoute.POST("/subject/:id/quote", controller.QuoteSubjectViews)
+				selfRoute.GET("/subject/:id/generation", controller.GetSubjectGeneration)
 				selfRoute.POST("/subject", controller.CreateMySubject)
 				selfRoute.POST("/subject/from-asset", controller.CreateSubjectFromAsset)
 				selfRoute.GET("/subject/:id/versions", controller.GetSubjectVersions)

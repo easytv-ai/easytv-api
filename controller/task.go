@@ -185,9 +185,10 @@ func CreateTask(c *gin.Context) {
 		// 主体库引用与多语言
 		SubjectIds []int `json:"subject_ids"`
 		// SubjectVersions 锁定的主体版本 { "主体 id": 版本号 }（API.md 14.2），缺省用最新
-		SubjectVersions map[string]int `json:"subject_versions"`
-		Lang            string         `json:"lang"`
-		Voice           string         `json:"voice"`
+		SubjectVersions map[string]int    `json:"subject_versions"`
+		SubjectLooks    map[string]string `json:"subject_looks"`
+		Lang            string            `json:"lang"`
+		Voice           string            `json:"voice"`
 		// RerollReason 节点已有结果、用户重抽时选的不满意原因（API.md 39.1），只做记录
 		RerollReason []string `json:"reroll_reason"`
 	}
@@ -320,7 +321,13 @@ func CreateTask(c *gin.Context) {
 				versions[id] = v
 			}
 		}
-		prompt, inputsJSON, used = service.ApplySubjectsToTask(userId, teamId, req.SubjectIds, prompt, inputsJSON, versions)
+		opts := service.SubjectTaskOptions{Versions: versions, Looks: req.SubjectLooks}
+		if req.Type == model.TaskTypeVideo && req.Voice == "" {
+			opts.AllowVoice = func(roles []string) bool {
+				return providers.SupportsReferenceAudio(req.Model, roles)
+			}
+		}
+		prompt, inputsJSON, used = service.ApplySubjectsToTask(userId, teamId, req.SubjectIds, prompt, inputsJSON, opts)
 		model.IncreaseSubjectUses(used)
 	}
 	// 多语言配音：先把台词翻成目标语种再 TTS

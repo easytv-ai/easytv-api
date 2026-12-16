@@ -903,38 +903,46 @@ func FreezeTaskPoints(task *model.GenerationTask, points int) error {
 	if err != nil {
 		return err
 	}
-	task.PayerId = payer
 	if points <= 0 {
-		return model.DB.Model(&model.GenerationTask{}).Where("id = ?", task.Id).Update("payer_id", payer).Error
+		return freezeTaskPointsTx(model.DB, task, payer, points)
 	}
 	return model.DB.Transaction(func(tx *gorm.DB) error {
-		if payer != task.UserId {
-			// 团队成员花团队积分池时校验月度上限（API.md 10.5）。锁住成员行串行化同一成员的预扣，
-			// 已用 = 已结算 + 进行中任务的预扣，否则前一个任务没跑完时后一个也能通过。
-			q, err := model.LockMemberQuota(tx, task.UserId)
-			if err != nil {
-				return err
-			}
-			if q.Limit > 0 {
-				used := q.Used + model.SumMemberReservedPoints(tx, task.UserId)
-				if used+points > q.Limit {
-					return fmt.Errorf("本月团队额度不足（上限 %d 积分，已用及进行中 %d，本次需要 %d），请联系团队管理员", q.Limit, used, points)
-				}
-			}
-		}
-		reason := fmt.Sprintf("%s生成 %s", taskTypeLabel(task.Type), task.Model)
-		if payer != task.UserId {
-			reason += fmt.Sprintf("（团队成员 #%d）", task.UserId)
-		}
-		if err := model.ConsumePoints(tx, payer, points, model.PointLogFreeze, model.PointsBizTask, task.TaskNo, reason, 0); err != nil {
-			var insufficient model.ErrInsufficientPoints
-			if payer != task.UserId && errors.As(err, &insufficient) {
-				return fmt.Errorf("团队积分不足，还需 %d 积分", insufficient.Need)
-			}
+		return freezeTaskPointsTx(tx, task, payer, points)
+	})
+}
+
+// 主体的一组视图需要在同一个事务内创建和预扣，全部成功后再提交模型。
+func freezeTaskPointsTx(tx *gorm.DB, task *model.GenerationTask, payer, points int) error {
+	task.PayerId = payer
+	if points <= 0 {
+		return tx.Model(&model.GenerationTask{}).Where("id = ?", task.Id).Update("payer_id", payer).Error
+	}
+	if payer != task.UserId {
+		// 团队成员花团队积分池时校验月度上限（API.md 10.5）。锁住成员行串行化同一成员的预扣，
+		// 已用 = 已结算 + 进行中任务的预扣，否则前一个任务没跑完时后一个也能通过。
+		q, err := model.LockMemberQuota(tx, task.UserId)
+		if err != nil {
 			return err
 		}
-		return tx.Model(&model.GenerationTask{}).Where("id = ?", task.Id).Updates(map[string]any{"points_frozen": points, "payer_id": payer}).Error
-	})
+		if q.Limit > 0 {
+			used := q.Used + model.SumMemberReservedPoints(tx, task.UserId)
+			if used+points > q.Limit {
+				return fmt.Errorf("本月团队额度不足（上限 %d 积分，已用及进行中 %d，本次需要 %d），请联系团队管理员", q.Limit, used, points)
+			}
+		}
+	}
+	reason := fmt.Sprintf("%s生成 %s", taskTypeLabel(task.Type), task.Model)
+	if payer != task.UserId {
+		reason += fmt.Sprintf("（团队成员 #%d）", task.UserId)
+	}
+	if err := model.ConsumePoints(tx, payer, points, model.PointLogFreeze, model.PointsBizTask, task.TaskNo, reason, 0); err != nil {
+		var insufficient model.ErrInsufficientPoints
+		if payer != task.UserId && errors.As(err, &insufficient) {
+			return fmt.Errorf("团队积分不足，还需 %d 积分", insufficient.Need)
+		}
+		return err
+	}
+	return tx.Model(&model.GenerationTask{}).Where("id = ?", task.Id).Updates(map[string]any{"points_frozen": points, "payer_id": payer}).Error
 }
 
 // CompleteTask 任务成功：结算（预扣即结算）并写结果。文本任务与无资产产物用它；

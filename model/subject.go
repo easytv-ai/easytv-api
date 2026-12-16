@@ -12,6 +12,8 @@ import (
 
 // Subject 主体库：角色 / 场景 / 道具，带参考图，画布与成片里可引用以保持一致性。
 type Subject struct {
+	SubjectProfile
+	Favorited    bool   `json:"favorited" gorm:"->;-:migration"`
 	Id           int    `json:"id"`
 	UserId       int    `json:"user_id" gorm:"index"`
 	TeamId       int    `json:"team_id" gorm:"index;default:0"`
@@ -32,11 +34,21 @@ type Subject struct {
 
 	RefsView json.RawMessage `json:"refs" gorm:"-"`
 	Mine     bool            `json:"mine" gorm:"-"`
+	// 最近一次参考图任务，单独存放，进度变化不会产生主体内容版本。
+	Generation        SubjectGeneration `json:"-" gorm:"type:text;serializer:json"`
+	GenerationTaskIds []int             `json:"generation_task_ids,omitempty" gorm:"-"`
+}
+
+type SubjectGeneration struct {
+	RequestId string `json:"request_id,omitempty"`
+	TaskIds   []int  `json:"task_ids"`
+	Synced    bool   `json:"synced"`
 }
 
 func (Subject) TableName() string { return "subject" }
 
 const (
+	MaxSubjectRefs       = 6
 	SubjectKindCharacter = "character"
 	SubjectKindScene     = "scene"
 	SubjectKindProp      = "prop"
@@ -58,6 +70,10 @@ func (s *Subject) FillView(viewerId int) {
 		s.RefsView = json.RawMessage(s.Refs)
 	}
 	s.Mine = s.UserId == viewerId
+	s.GenerationTaskIds = nil
+	if s.Mine && !s.Generation.Synced {
+		s.GenerationTaskIds = s.Generation.TaskIds
+	}
 }
 
 func (s *Subject) ParseRefs() []SubjectRef {
@@ -66,38 +82,22 @@ func (s *Subject) ParseRefs() []SubjectRef {
 	return list
 }
 
-// SetRefs 写回参考图并补封面。
-func (s *Subject) SetRefs(refs []SubjectRef) error {
-	b, _ := json.Marshal(refs)
-	fields := map[string]any{"refs": string(b)}
-	if len(refs) > 0 && (s.CoverUrl == "" || !subjectCoverInRefs(s.CoverAssetId, refs)) {
-		cover := subjectCoverRef(refs)
-		fields["cover_url"] = cover.Url
-		fields["cover_asset_id"] = cover.AssetId
+// FinishSubjectGeneration 同一批最多写回一次；回写内容与结束标记同时落库。
+// 仅更新本批任务对应的主体，延迟到达的同步请求不会覆盖用户后续的编辑。
+func (s *Subject) FinishSubjectGeneration(refs []SubjectRef) error {
+	previous, _ := json.Marshal(s.Generation)
+	generation := s.Generation
+	generation.Synced = true
+	next, _ := json.Marshal(generation)
+	fields := map[string]any{"generation": string(next)}
+	if len(refs) > 0 {
+		b, _ := json.Marshal(refs)
+		fields["refs"] = string(b)
+		fields["cover_asset_id"], fields["cover_url"] = refs[0].AssetId, refs[0].Url
 	}
-	return updateSubjectVersioned(func(db *gorm.DB) *gorm.DB { return db.Model(&Subject{}).Where("id = ?", s.Id) }, s, fields)
-}
-
-func subjectCoverInRefs(assetId int, refs []SubjectRef) bool {
-	if assetId <= 0 {
-		return false
-	}
-	for _, r := range refs {
-		if r.AssetId == assetId {
-			return true
-		}
-	}
-	return false
-}
-
-// subjectCoverRef 封面优先用正面 / 全景，没有就用第一张。
-func subjectCoverRef(refs []SubjectRef) SubjectRef {
-	for _, r := range refs {
-		if r.Label == "正面" || r.Label == "全景" {
-			return r
-		}
-	}
-	return refs[0]
+	return updateSubjectVersioned(func(db *gorm.DB) *gorm.DB {
+		return db.Model(&Subject{}).Where("id = ? AND user_id = ? AND generation = ?", s.Id, s.UserId, string(previous))
+	}, s, fields)
 }
 
 func (s *Subject) Insert() error {
@@ -112,14 +112,17 @@ func (s *Subject) Insert() error {
 	if s.Version <= 0 {
 		s.Version = 1
 	}
-	if err := DB.Create(s).Error; err != nil {
-		return err
-	}
-	return saveSubjectSnapshot(DB, s)
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(s).Error; err != nil {
+			return err
+		}
+		return saveSubjectSnapshot(tx, s)
+	})
 }
 
 // SubjectVersion 主体某个版本的内容快照（API.md 14.2）。画布节点可以锁定引用的版本，主体再改也不影响已锁定的镜头。
 type SubjectVersion struct {
+	SubjectProfile
 	Id           int    `json:"id"`
 	SubjectId    int    `json:"subject_id" gorm:"uniqueIndex:idx_subject_version"`
 	Version      int    `json:"version" gorm:"uniqueIndex:idx_subject_version"`
@@ -138,17 +141,26 @@ type SubjectVersion struct {
 func (SubjectVersion) TableName() string { return "subject_version" }
 
 // subjectContentFields 这些字段变了才算新版本（共享开关、使用次数不算）。
-var subjectContentFields = []string{"name", "kind", "look", "prompt", "cover_asset_id", "cover_url", "refs"}
+var subjectContentFields = []string{"name", "kind", "look", "prompt", "cover_asset_id", "cover_url", "refs", "looks", "voice_asset_id"}
 
 func saveSubjectSnapshot(tx *gorm.DB, s *Subject) error {
 	refs := s.Refs
 	if refs == "" {
 		refs = "[]"
 	}
-	snap := &SubjectVersion{SubjectId: s.Id, Version: s.Version, Kind: s.Kind, Name: s.Name, Look: s.Look, Prompt: s.Prompt,
+	snap := &SubjectVersion{SubjectProfile: s.SubjectProfile, SubjectId: s.Id, Version: s.Version, Kind: s.Kind, Name: s.Name, Look: s.Look, Prompt: s.Prompt,
 		CoverAssetId: s.CoverAssetId, CoverUrl: s.CoverUrl, Refs: refs, CreatedAt: common.GetTimestamp()}
+	// 区分新增字段前的历史记录与用户主动清空的列表。
+	if len(snap.Tags) == 0 {
+		snap.Tags = json.RawMessage("[]")
+	}
+	if len(snap.Looks) == 0 {
+		snap.Looks = json.RawMessage("[]")
+	}
 	var n int64
-	tx.Model(&SubjectVersion{}).Where("subject_id = ? AND version = ?", s.Id, s.Version).Count(&n)
+	if err := tx.Model(&SubjectVersion{}).Where("subject_id = ? AND version = ?", s.Id, s.Version).Count(&n).Error; err != nil {
+		return err
+	}
 	if n > 0 {
 		return nil
 	}
@@ -174,7 +186,7 @@ func updateSubjectVersioned(scope func(db *gorm.DB) *gorm.DB, s *Subject, fields
 			return err
 		}
 		fields["version"] = gorm.Expr("version + 1")
-		if err := updateOne(scope(tx), fields); err != nil {
+		if err := updateOne(scope(tx).Where("version = ?", s.Version), fields); err != nil {
 			return err
 		}
 		fresh := &Subject{}
@@ -201,6 +213,13 @@ func subjectFieldValue(s *Subject, key string) any {
 		return s.CoverUrl
 	case "refs":
 		return s.Refs
+	case "looks":
+		if len(s.Looks) == 0 {
+			return "[]"
+		}
+		return string(s.Looks)
+	case "voice_asset_id":
+		return s.VoiceAssetId
 	}
 	return nil
 }
@@ -217,7 +236,10 @@ func GetSubjectVersions(subjectId, limit int) ([]*SubjectVersion, error) {
 	var list []*SubjectVersion
 	err := DB.Where("subject_id = ?", subjectId).Order("version desc").Limit(limit).Find(&list).Error
 	for _, v := range list {
-		v.RefsView = json.RawMessage(v.Refs)
+		v.RefsView = json.RawMessage("[]")
+		if json.Valid([]byte(v.Refs)) && strings.HasPrefix(strings.TrimSpace(v.Refs), "[") {
+			v.RefsView = json.RawMessage(v.Refs)
+		}
 	}
 	return list, err
 }
@@ -225,6 +247,7 @@ func GetSubjectVersions(subjectId, limit int) ([]*SubjectVersion, error) {
 // AsSubject 快照还原成主体（用于按锁定版本生成）。
 func (v *SubjectVersion) AsSubject(base *Subject) *Subject {
 	out := *base
+	out.SubjectProfile = v.SubjectProfile
 	out.Kind, out.Name, out.Look, out.Prompt = v.Kind, v.Name, v.Look, v.Prompt
 	out.CoverAssetId, out.CoverUrl, out.Refs, out.Version = v.CoverAssetId, v.CoverUrl, v.Refs, v.Version
 	return &out
@@ -233,12 +256,7 @@ func (v *SubjectVersion) AsSubject(base *Subject) *Subject {
 // GetUserSubject 自己的，或 teamId 这个团队空间的（API.md 20）。
 func GetUserSubject(userId, teamId, id int) (*Subject, error) {
 	s := &Subject{}
-	q := DB.Where("id = ?", id)
-	if teamId > 0 {
-		q = q.Where("(user_id = ? OR team_id = ?)", userId, teamId)
-	} else {
-		q = q.Where("user_id = ?", userId)
-	}
+	q := subjectLibrary(userId, teamId).Where("id = ?", id)
 	if err := q.First(s).Error; err != nil {
 		return nil, wrapNotFound(err)
 	}
@@ -255,31 +273,47 @@ func GetOwnSubject(userId, id int) (*Subject, error) {
 }
 
 type SubjectFilter struct {
-	UserId  int
-	TeamId  int
-	Kind    string
-	Keyword string
+	Folder, Tag, Sort string
+	Favorite          bool
+	UserId            int
+	TeamId            int
+	Kind              string
+	Keyword           string
 }
 
 // GetSubjects 主体库列表（API.md 20）：团队空间取该团队的全部主体；个人空间只取自己 team_id=0 的。
 func GetSubjects(f SubjectFilter, pageInfo *common.PageInfo) (list []*Subject, total int64, err error) {
-	q := DB.Model(&Subject{})
-	if f.TeamId > 0 {
-		q = q.Where("team_id = ?", f.TeamId)
-	} else {
-		q = q.Where("user_id = ? AND team_id = 0", f.UserId)
+	q := subjectLibrary(f.UserId, f.TeamId)
+	if f.Folder != "" {
+		q = q.Where("folder = ?", f.Folder)
+	}
+	if f.Tag != "" {
+		q = q.Where("JSON_CONTAINS(tags, JSON_QUOTE(?))", f.Tag)
+	}
+	const favorite = "EXISTS (SELECT 1 FROM subject_favorite sf WHERE sf.subject_id = subject.id AND sf.user_id = ?)"
+	if f.Favorite {
+		q = q.Where(favorite, f.UserId)
 	}
 	if SubjectKinds[f.Kind] {
 		q = q.Where("kind = ?", f.Kind)
 	}
 	if kw := strings.TrimSpace(f.Keyword); kw != "" {
 		like := "%" + kw + "%"
-		q = q.Where("(name LIKE ? OR look LIKE ?)", like, like)
+		q = q.Where("(name LIKE ? OR look LIKE ? OR folder LIKE ? OR tags LIKE ?)", like, like, like, like)
 	}
 	if err = q.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	err = q.Order("uses desc, id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
+	order := "uses desc, id desc"
+	switch f.Sort {
+	case "updated":
+		order = "updated_at desc, id desc"
+	case "newest":
+		order = "id desc"
+	case "name":
+		order = "name asc, id asc"
+	}
+	err = q.Select("subject.*, "+favorite+" AS favorited", f.UserId).Order(order).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
 	for _, s := range list {
 		s.FillView(f.UserId)
 	}
@@ -292,13 +326,7 @@ func GetSubjectsByIds(userId, teamId int, ids []int) []*Subject {
 		return nil
 	}
 	var list []*Subject
-	q := DB.Where("id IN ?", ids)
-	if teamId > 0 {
-		q = q.Where("(user_id = ? OR team_id = ?)", userId, teamId)
-	} else {
-		q = q.Where("user_id = ?", userId)
-	}
-	q.Find(&list)
+	subjectLibrary(userId, teamId).Where("id IN ?", ids).Find(&list)
 	return list
 }
 
@@ -309,12 +337,7 @@ func FindSubjectByName(userId, teamId int, kind, name string) *Subject {
 		return nil
 	}
 	s := &Subject{}
-	q := DB.Where("name = ? AND kind = ?", name, kind)
-	if teamId > 0 {
-		q = q.Where("(user_id = ? OR team_id = ?)", userId, teamId)
-	} else {
-		q = q.Where("user_id = ?", userId)
-	}
+	q := subjectLibrary(userId, teamId).Where("name = ? AND kind = ?", name, kind)
 	if err := q.First(s).Error; err != nil {
 		return nil
 	}
@@ -326,11 +349,35 @@ func UpdateSubjectFields(userId, id int, fields map[string]any) error {
 	if err != nil {
 		return err
 	}
-	return updateSubjectVersioned(func(db *gorm.DB) *gorm.DB { return db.Model(&Subject{}).Where("id = ? AND user_id = ?", id, userId) }, s, fields)
+	return s.UpdateFields(fields)
 }
 
-func DeleteUserSubject(userId, id int) error {
-	return DB.Where("id = ? AND user_id = ?", id, userId).Delete(&Subject{}).Error
+// 校验后仍可能有另一个请求提交生成，实际写入时也需匹配原批次。
+func (s *Subject) editScope(db *gorm.DB) *gorm.DB {
+	generation, _ := json.Marshal(s.Generation)
+	return db.Model(&Subject{}).Where("id = ? AND user_id = ?", s.Id, s.UserId).
+		Where("generation IS NULL OR generation = ?", string(generation))
+}
+
+func (s *Subject) UpdateFields(fields map[string]any) error {
+	if len(s.Generation.TaskIds) > 0 && !s.Generation.Synced {
+		return ErrTaskStatus
+	}
+	return updateSubjectVersioned(s.editScope, s, fields)
+}
+
+func (s *Subject) DeleteIfIdle() error {
+	if len(s.Generation.TaskIds) > 0 && !s.Generation.Synced {
+		return ErrTaskStatus
+	}
+	result := s.editScope(DB).Where("version = ?", s.Version).Delete(&Subject{})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func IncreaseSubjectUses(ids []int) {

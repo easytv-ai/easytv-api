@@ -369,7 +369,7 @@ func TestSubjectUpdateBumpsVersion(t *testing.T) {
 	mock.ExpectExec("UPDATE `subject` SET .*`version`=version \\+ 1").WillReturnResult(sqlmock.NewResult(3, 1))
 	mock.ExpectQuery("SELECT .* FROM `subject` WHERE id = \\?").WillReturnRows(subjectRow(2, "圆框眼镜"))
 	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `subject_version`").WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(0))
-	mock.ExpectExec("INSERT INTO `subject_version`").WithArgs(3, 2, "character", "阿杰", "圆框眼镜", sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(2, 1))
+	mock.ExpectExec("INSERT INTO `subject_version`").WithArgs("", "[]", "[]", 0, "", 3, 2, "character", "阿杰", "圆框眼镜", sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(2, 1))
 	mock.ExpectCommit()
 	if err := model.UpdateSubjectFields(8, 3, map[string]any{"look": "圆框眼镜"}); err != nil {
 		t.Fatalf("update: %v", err)
