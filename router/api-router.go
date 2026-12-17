@@ -127,6 +127,14 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/invoice/apply", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("invoice"), controller.ApplyInvoice)
 
 				// ===== 创作域（API.md 2.1）=====
+				// 我的提示词仅归登录账号，不随团队空间共享。
+				selfRoute.GET("/prompt", controller.GetMyPrompts)
+				selfRoute.GET("/prompt/tags", controller.GetMyPromptTags)
+				selfRoute.GET("/prompt/:id", controller.GetMyPrompt)
+				selfRoute.POST("/prompt", controller.CreateMyPrompt)
+				selfRoute.PUT("/prompt/:id", controller.UpdateMyPrompt)
+				selfRoute.DELETE("/prompt/:id", controller.DeleteMyPrompt)
+
 				// 项目
 				selfRoute.GET("/project", controller.GetMyProjects)
 				selfRoute.GET("/project/trash", controller.GetMyTrashProjects)

@@ -99,6 +99,8 @@ func SetAdminRouter(router *gin.Engine) {
 		adminRouter.DELETE("/skill/:id", controller.AdminDeleteSkill)
 
 		// 内容运营：提示词库与远程源（API.md 1.11）
+		adminRouter.GET("/user-prompt", controller.AdminGetUserPrompts)
+		adminRouter.GET("/user-prompt/:id", controller.AdminGetUserPrompt)
 		adminRouter.GET("/prompt", controller.AdminGetPrompts)
 		adminRouter.POST("/prompt", controller.AdminCreatePrompt)
 		adminRouter.PUT("/prompt/:id", controller.AdminUpdatePrompt)

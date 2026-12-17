@@ -125,6 +125,7 @@ func migrateDB() error {
 		&UserNotificationPref{},
 		&Category{},
 		&Prompt{},
+		&UserPrompt{},
 		&PromptSource{},
 		&Style{},
 		&StyleRecent{},

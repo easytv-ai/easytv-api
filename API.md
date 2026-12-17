@@ -214,6 +214,15 @@
 公开：`GET /prompt?keyword=&tag=&category=&source_id=&page=&page_size=`（仅已上架，不含正文）、
 `GET /prompt/tags`（标签云）、`GET /prompt/sources`（仅列出至少有一条上架提示词的来源）、`GET /prompt/:id`（含正文，复制次数 +1）。
 
+个人库 `user_prompt` 独立存储，用户端仅登录账号本人可读写，团队成员不可见。不参与公开检索或远程同步。
+
+- `GET /user/prompt?keyword=&tag=&page=&page_size=` 按标题、正文及完整标签检索，按最近修改时间和 ID 降序分页。条目含 `id/title/tags/created_at/updated_at` 和最多 160 字的 `preview`。
+- `GET /user/prompt/tags` 返回个人标签列表。`GET /user/prompt/:id` 返回含 `content` 的详情。
+- `POST /user/prompt` 新建，`PUT /user/prompt/:id` 完整替换，返回详情。传入 `{title, content, tags?}`，标题和正文必填，分别最多 200 和 8000 字。标签数组去重，单个最多 30 字，不含中英文逗号，拼接后最多 255 字。
+- `DELETE /user/prompt/:id` 软删除。将公共提示词另存为个人提示词时，复制标题、正文及标签，此后独立编辑。
+
+管理端的用户私有提示词沿用未投稿私有 Skill 的权限。管理员可用 `GET /admin/user-prompt?keyword=&tag=&user_id=&page=&page_size=` 分页查询标题、标签、作者 ID 与昵称及时间。列表不返回正文或预览。点击详情调用 `GET /admin/user-prompt/:id`，记录 `user_prompt.view` 审计事件，仅附提示词 ID 和用户 ID。管理端不能编辑、删除或发布个人提示词。
+
 后台管理：`GET /admin/prompt`（含正文，可按 `status` 过滤）、`POST /admin/prompt`、`PUT /admin/prompt/:id`、
 `DELETE /admin/prompt/:id`；`GET|POST /admin/prompt-source`、`PUT|DELETE /admin/prompt-source/:id`、
 `POST /admin/prompt-source/:id/sync`（手动同步，返回 `{ total, created }`）。

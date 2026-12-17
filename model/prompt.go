@@ -151,8 +151,12 @@ func GetPrompts(f PromptFilter, page *common.PageInfo) (list []*Prompt, total in
 
 // GetPromptTags 前台标签云：取已上架提示词的标签并去重。
 func GetPromptTags() ([]string, error) {
+	return promptTags(DB.Model(&Prompt{}).Where("status = ?", PromptStatusOn))
+}
+
+func promptTags(query *gorm.DB) ([]string, error) {
 	var rows []string
-	if err := DB.Model(&Prompt{}).Where("status = ? AND tags <> ''", PromptStatusOn).
+	if err := query.Where("tags <> ''").
 		Pluck("tags", &rows).Error; err != nil {
 		return nil, err
 	}
