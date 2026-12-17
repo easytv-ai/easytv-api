@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"easytv-api/service"
+	"easytv-api/setting"
 )
 
 // ===== 打分口径（契约 10.2，权重与判定全部冻结）=====
@@ -30,7 +31,7 @@ const (
 	DefaultMaxRoundsPatch    = 4
 	DefaultMaxNodes          = 60
 	DefaultMaxPoints         = 0 // 打分层字段，绝不注入 Expect.MaxPoints（契约 2.6）
-	DefaultRoundTimeout      = 90 * time.Second
+	DefaultRoundTimeout      = setting.DefaultAgentRoundTimeout
 	DefaultTotalTimeout      = 480 * time.Second
 )
 

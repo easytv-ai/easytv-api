@@ -177,7 +177,11 @@ func (p *EasyAPIProvider) Submit(task *model.GenerationTask) error {
 	if service.DefaultStorage == nil && task.Type != model.TaskTypeText {
 		return errors.New("存储未初始化")
 	}
-	if err := model.SetTaskRunning(task.Id); err != nil {
+	runner := ""
+	if task.Type == model.TaskTypeImage {
+		runner = service.ImageRunner()
+	}
+	if err := model.SetTaskRunningWithImageRunner(task.Id, runner); err != nil {
 		return err
 	}
 	switch task.Type {
@@ -517,7 +521,14 @@ func (p *EasyAPIProvider) requestChatStream(ctx context.Context, body map[string
 	}
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
 	req.Header.Set("Content-Type", "application/json")
-	res, err := p.client.Do(req)
+	client := p.client
+	if _, bounded := ctx.Deadline(); bounded {
+		// Agent 的上下文已限定本轮和任务总时长，避免共享客户端在 180 秒截断仍在输出的流。
+		streamClient := *client
+		streamClient.Timeout = 0
+		client = &streamClient
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("请求网关失败：%w", err)
 	}

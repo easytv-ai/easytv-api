@@ -111,6 +111,7 @@
 | inputs | JSON | 输入素材：`[{ "asset_id": 1, "role": "first_frame" }, ...]` |
 | status | string | `pending` → `running` → `succeeded` / `failed` / `cancelled` |
 | progress | int | 0-100 |
+| image_runner | string(32) | 同步图片任务的进程标记，仅内部使用，接口不返回 |
 | result_asset_id | int | 成功后写入的 asset |
 | result_url | string(1000) | 冗余，前端直接展示 |
 | result_text | text | 文本任务的生成结果（text 类型没有 asset） |
@@ -1242,6 +1243,8 @@ F7 原本还有两项没做：技能模板的团队共享、项目评论批注�
 - 非文本任务创建前校验云存储空间，已满返回「云存储空间不足…」。
 - 团队成员月度额度：已用 = 本月已结算 + 该成员进行中任务的预扣；校验在预扣事务里锁成员行。报错文案改为「本月团队额度不足（上限 N 积分，已用及进行中 M，本次需要 K）…」。
 - 置失败 / 取消与退回预扣积分在同一事务提交；`ExpireStaleTasks` 每轮先补退「已失败 / 已取消但 points_frozen > 0」的任务。
+- 正常生成中的图片不能取消退分。API 重启时，进程取得同一日志目录、`WORKER_TAG` 和端口对应的独占锁后，只将上次进程仍在 `running`、没有网关任务号且没有结果资产的同步图片任务标为失败，并退回预扣积分。不会自动重新请求模型。
+- 重启恢复依赖日志目录中的 `.image-runner-*` 文件。应保留本机的标记和锁文件，不应复制到其他实例。没有标记的历史任务仍由原有全局超时机制处理，联调实例不运行全局超时扫描。
 - 媒体产物：下载校验 2xx、拒绝 HTML/JSON 错误页、10 分钟总超时、超过 512MB 报错（不再静默截断），资产写入 `size`。资产入库与任务置成功同一事务；任务已被取消 / 判超时则丢弃产物并删存储文件，不再出现「积分退了、资产照样进库」。
 - 视频 `input_references` 角色映射：`character` / `scene` / `style` → `reference`（image），`voice` → `reference_audio`，`mask` 在视频任务里忽略。原来这些角色一律报「不支持的素材角色」。主体库并入的参考图角色由 `image` 改为 `subject`（见 11.5；旧版视频接口会把 `image` 当首帧）；团队共享主体的参考图属于队友，provider 取素材时允许同团队资产。
 - 历史 size=0 的资产用 `go run ./cmd/backfill-asset-size [--dry-run]` 回填（本地存储读文件，OSS 发 HEAD）。
@@ -2481,7 +2484,7 @@ L1 智能引用、L2 Slash 快捷入口全在前端，不动接口；L3 工作�
 | `AgentMaxRoundsGenerate` | 6 | 从零生成轮数上限，夹到 `[1,8]` |
 | `AgentMaxNodes` | 60 | `apply_graph` 节点数上限，夹到 `[1,200]` |
 | `AgentMaxPoints` | 0（不限） | 单次计划估价上限 |
-| `AgentRoundTimeoutSeconds` | 90 | 单轮网关超时，夹到 `[10,300]` |
+| `AgentRoundTimeoutSeconds` | 300 | 单轮网关时限，夹到 `[10,300]`，含格式修复。流式输出开始后连续 90 秒没有新增思考或正文也会超时 |
 | `AgentTotalTimeoutSeconds` | 480 | 总超时，夹到 `[30,1800]` |
 | `AgentExamples` | 空 | 运营经验条目 JSON 数组（`{name,description,content}`），与 `canvas_workflow`、`skill.graph` 一起作为可复用底座检索；检索 `canvas_workflow` 时要带 `WithGraph`，列表查询默认不取 graph 列 |
 

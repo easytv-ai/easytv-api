@@ -1048,8 +1048,16 @@ func recordTaskAudit(t *model.GenerationTask, action, content string, costPoints
 // 退次数的幂等闸门是任务行上的条件更新（refundChatQuotaTx，payer_id 0→user_id），
 // 失败 / 取消 / 补偿扫描重复调用只退一次。
 func FailTask(taskId int, msg string) error {
+	return failTask(taskId, msg, "")
+}
+
+func failTask(taskId int, msg, interruptedRunner string) error {
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
-		if err := model.SetTaskFailedTx(tx, taskId, msg); err != nil {
+		update := tx
+		if interruptedRunner != "" {
+			update = interruptedImages(tx, interruptedRunner)
+		}
+		if err := model.SetTaskFailedTx(update, taskId, msg); err != nil {
 			return err
 		}
 		t, err := refundTaskPointsTx(tx, taskId, "生成失败退回")

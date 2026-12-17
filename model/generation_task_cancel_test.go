@@ -15,6 +15,9 @@ func TestMediaCancelBlocked(t *testing.T) {
 	if !MediaCancelBlocked(&GenerationTask{Type: TaskTypeVideo, Status: TaskStatusRunning}) {
 		t.Fatal("生成中的视频不能取消")
 	}
+	if !MediaCancelBlocked(&GenerationTask{Type: TaskTypeImage, Status: TaskStatusRunning, ImageRunner: "active"}) {
+		t.Fatal("正常生成的图片不能取消退分")
+	}
 	if !MediaCancelBlocked(&GenerationTask{Type: TaskTypeImage, Status: TaskStatusPending, ProviderTaskId: "job_1"}) {
 		t.Fatal("已经拿到网关任务号的图片不能取消")
 	}

@@ -23,6 +23,8 @@ const (
 	agentNoProgressLimit = 2
 	// agentMaxSteps 单任务最多落多少条 canvas_agent_step（防止模型无限调工具把表写爆）。
 	agentMaxSteps = 40
+	// 收到首段流式内容后，连续这么久没有新内容就停止等待。
+	agentStreamIdleTimeout = 90 * time.Second
 	// agentToolFeedMax 回灌给模型的工具结果最多留几条（避免提示词无限膨胀）。
 	agentToolFeedMax = 6
 	// agentToolFeedLineMax 每条工具结果最多留多少字；agentTemplateGraphMax 每条模板压缩后的 graph 上限。
@@ -183,7 +185,7 @@ func RunAgentRounds(ctx context.Context, chatter AgentChatter, in AgentLoopInput
 		in.MaxPoints = 0
 	}
 	if in.RoundTimeout <= 0 {
-		in.RoundTimeout = 90 * time.Second
+		in.RoundTimeout = setting.DefaultAgentRoundTimeout
 	}
 	if in.TotalTimeout <= 0 {
 		in.TotalTimeout = 480 * time.Second
@@ -365,7 +367,7 @@ func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt stri
 		ctx = context.Background()
 	}
 	if timeout <= 0 {
-		timeout = 90 * time.Second
+		timeout = setting.DefaultAgentRoundTimeout
 	}
 	type outcome struct {
 		text string
@@ -373,8 +375,21 @@ func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt stri
 	}
 	ch := make(chan outcome, 1)
 	// 超时、取消、正常返回都会走到这里的 cancel：流式请求带着它，上游不再白白生成
-	callCtx, cancel := context.WithCancel(ctx)
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// 首段之前（包括不支持流式的网关）沿用本轮截止时间。空心跳不延长等待。
+	idle := time.NewTimer(timeout)
+	idle.Stop()
+	defer idle.Stop()
+	if delta != nil {
+		emit := delta
+		delta = func(reason, content string) {
+			if callCtx.Err() == nil && (reason != "" || content != "") {
+				idle.Reset(agentStreamIdleTimeout)
+				emit(reason, content)
+			}
+		}
+	}
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -410,15 +425,13 @@ func agentChat(ctx context.Context, chatter AgentChatter, modelName, prompt stri
 		}
 		ch <- outcome{text, err}
 	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	select {
 	case o := <-ch:
 		return o.text, o.err
-	case <-timer.C:
-		return "", fmt.Errorf("本轮模型调用超时（%s）: %w", timeout, context.DeadlineExceeded)
-	case <-ctx.Done():
-		return "", ctx.Err()
+	case <-idle.C:
+		return "", fmt.Errorf("模型连续 %s 未输出: %w", agentStreamIdleTimeout, context.DeadlineExceeded)
+	case <-callCtx.Done():
+		return "", callCtx.Err()
 	}
 }
 

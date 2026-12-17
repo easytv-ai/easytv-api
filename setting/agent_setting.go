@@ -16,7 +16,7 @@ const (
 	AgentMaxRoundsGenerate   = "AgentMaxRoundsGenerate"   // 从零生成轮数上限，默认 6
 	AgentMaxNodes            = "AgentMaxNodes"            // apply_graph 节点数上限，默认 60
 	AgentMaxPoints           = "AgentMaxPoints"           // 单次计划估价上限，0=不限，默认 0
-	AgentRoundTimeoutSeconds = "AgentRoundTimeoutSeconds" // 单轮网关超时秒数，默认 90
+	AgentRoundTimeoutSeconds = "AgentRoundTimeoutSeconds" // 单轮网关超时秒数，默认 300
 	AgentTotalTimeoutSeconds = "AgentTotalTimeoutSeconds" // 总超时秒数，默认 480
 	AgentExamples            = "AgentExamples"            // 运营经验条目 JSON 数组
 )
@@ -71,9 +71,11 @@ func GetAgentMaxPoints() int {
 	return clampAgentInt(getIntSetting(AgentMaxPoints, 0), 0, 0)
 }
 
-// GetAgentRoundTimeout 单轮网关超时，默认 90s，夹到 [10s, 300s]。
+const DefaultAgentRoundTimeout = 5 * time.Minute
+
+// GetAgentRoundTimeout 单轮网关超时，默认 300s，夹到 [10s, 300s]。
 func GetAgentRoundTimeout() time.Duration {
-	return time.Duration(clampAgentInt(getIntSetting(AgentRoundTimeoutSeconds, 90), 10, 300)) * time.Second
+	return time.Duration(clampAgentInt(getIntSetting(AgentRoundTimeoutSeconds, int(DefaultAgentRoundTimeout/time.Second)), 10, 300)) * time.Second
 }
 
 // GetAgentTotalTimeout 总超时，默认 480s，夹到 [30s, 1800s]。

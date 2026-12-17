@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"easytv-api/model"
@@ -321,6 +322,64 @@ func TestAgentLoopRepaired(t *testing.T) {
 	}
 	if res.Plan.Question != in.Question {
 		t.Fatalf("计划应带上原始问题：%q", res.Plan.Question)
+	}
+}
+
+type timedAgentStream struct {
+	agentScriptChatter
+	gaps []time.Duration
+}
+
+func (s *timedAgentStream) ChatStreamContext(ctx context.Context, name, prompt string, _ ChatParams, _ []*model.Asset, delta func(string, string)) (string, error) {
+	for i, gap := range s.gaps {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(gap):
+			if i%2 == 0 {
+				delta("思考", "")
+			} else {
+				delta("", "正文")
+			}
+		}
+	}
+	return agentGoodPlanReply, nil
+}
+
+func TestAgentStreamingTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		round, total int
+		gaps         []int
+		wantTimeout  int
+	}{
+		{"持续输出超过三分钟", 0, 0, []int{50, 50, 50, 50}, 0},
+		{"收到输出后停滞", 0, 0, []int{10, 60, 100}, 160},
+		{"遵守单轮配置", 120, 0, []int{50, 50, 50}, 120},
+		{"遵守任务总时限", 0, 110, []int{50, 50, 50}, 110},
+		{"持续输出也有上限", 0, 0, []int{80, 80, 80, 80}, 300},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stream := &timedAgentStream{}
+				for _, gap := range tc.gaps {
+					stream.gaps = append(stream.gaps, time.Duration(gap)*time.Second)
+				}
+				in := agentLoopInput(stream)
+				in.RoundTimeout = time.Duration(tc.round) * time.Second
+				in.TotalTimeout = time.Duration(tc.total) * time.Second
+				in.ThoughtDelta = func(string, string) {}
+				start := time.Now()
+				res := agentRunLoop(t, stream, in, nil)
+				if tc.wantTimeout == 0 {
+					if res.Err != nil || res.Plan == nil {
+						t.Fatalf("持续输出被中断: %v", res.Err)
+					}
+				} else if !errors.Is(res.Err, context.DeadlineExceeded) || time.Since(start) != time.Duration(tc.wantTimeout)*time.Second {
+					t.Fatalf("elapsed=%s err=%v", time.Since(start), res.Err)
+				}
+			})
+		})
 	}
 }
 

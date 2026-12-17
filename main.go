@@ -85,6 +85,13 @@ func main() {
 	// ===== 媒体处理（ffmpeg / ffprobe 路径，API.md 23）=====
 	service.ApplyMediaConfig()
 
+	// 在任何新任务启动之前处理上次中断的图片。拿不到独占锁时不接管其他进程。
+	if release, err := service.InitImageRunner(); err != nil {
+		common.SysError("图片生成重启恢复未启用，沿用全局超时处理: " + err.Error())
+	} else {
+		defer release()
+	}
+
 	// ===== 生成网关（配置经 DB setting，管理端 /admin/gateway/config 热更新）=====
 	// 存量迁移：model_price 为空时用旧 env EASYAPI_*_MODELS 补种；随后按 setting 注册 provider。
 	model.SeedModelsFromEnvIfEmpty()

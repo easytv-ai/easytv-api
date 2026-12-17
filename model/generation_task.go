@@ -36,6 +36,7 @@ type GenerationTask struct {
 	Status         string `json:"status" gorm:"type:varchar(20);index;default:'pending';comment:pending/running/succeeded/failed/cancelled"`
 	Progress       int    `json:"progress" gorm:"default:0;comment:进度 0-100"`
 	ProviderTaskId string `json:"provider_task_id" gorm:"size:100;index;comment:网关侧任务 ID，重启后据此恢复轮询"`
+	ImageRunner    string `json:"-" gorm:"size:32;default:'';comment:同步图片生成进程标记"`
 	ResultAssetId  int    `json:"result_asset_id" gorm:"default:0;comment:结果资产ID"`
 	ResultUrl      string `json:"result_url" gorm:"type:varchar(1000);default:'';comment:结果地址"`
 	ResultText     string `json:"result_text" gorm:"type:text;comment:文本结果（text 任务）"`
@@ -304,12 +305,21 @@ func GetTaskSummary(userId, teamId int) (*TaskSummary, error) {
 
 // SetTaskRunning pending → running。
 func SetTaskRunning(id int) error {
+	return SetTaskRunningWithImageRunner(id, "")
+}
+
+// 进入 running 与登记执行进程必须原子完成，避免重启时漏掉已提交的图片。
+func SetTaskRunningWithImageRunner(id int, runner string) error {
 	now := common.GetTimestamp()
-	return transitTask(id, []string{TaskStatusPending}, map[string]any{
+	fields := map[string]any{
 		"status":      TaskStatusRunning,
 		"started_at":  now,
 		"progress_at": now,
-	})
+	}
+	if runner != "" {
+		fields["image_runner"] = runner
+	}
+	return transitTask(id, []string{TaskStatusPending}, fields)
 }
 
 // SetTaskProgress 更新进度（仅 running）。

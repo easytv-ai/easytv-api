@@ -9,9 +9,32 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"easytv-api/service"
 )
+
+type streamTransport func(*http.Request) (*http.Response, error)
+
+func (f streamTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestChatStreamUsesAgentDeadline(t *testing.T) {
+	deadline := time.Now().Add(5 * time.Minute)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	p := NewEasyAPIProvider("http://example.test", "", nil)
+	original := p.client.Timeout
+	p.client.Transport = streamTransport(func(req *http.Request) (*http.Response, error) {
+		if got, ok := req.Context().Deadline(); !ok || !got.Equal(deadline) {
+			t.Errorf("网关请求截止时间 %v，期望 %v", got, deadline)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ready"}}]}`))}, nil
+	})
+	got, err := p.ChatStreamContext(ctx, "test", "prompt", service.ChatParams{}, nil, nil)
+	if err != nil || got != "ready" || p.client.Timeout != original {
+		t.Fatalf("got=%q err=%v shared timeout=%v", got, err, p.client.Timeout)
+	}
+}
 
 func TestChatStreamFallbackOnlyOnUnsupportedStream(t *testing.T) {
 	for _, status := range []int{400, 503} {
