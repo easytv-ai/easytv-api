@@ -140,6 +140,7 @@ func migrateDB() error {
 		&Screenplay{},
 		&ComposeJob{},
 		&MediaJob{},
+		&AIOperation{},
 		&MediaWorkerPool{},
 		&CanvasTimeline{},
 		&ShotReview{},

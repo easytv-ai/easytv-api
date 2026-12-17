@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/setting"
 
@@ -167,8 +168,13 @@ func LocalizeScreenplay(userId int, sp *model.Screenplay, targetLang string) (*m
 	}
 	b, _ := json.Marshal(plan)
 	// 译文写回也算改稿：修订号 +1，已建画布会标 stale（API.md 24.1）
-	if err := model.UpdateScreenplayFields(sp.Id, map[string]any{"plan": string(b), "revision": gorm.Expr("revision + 1")}); err != nil {
-		return nil, err
+	updated := model.DB.Model(&model.Screenplay{}).Where("id = ? AND user_id = ? AND revision = ?", sp.Id, userId, sp.Revision).
+		Updates(map[string]any{"plan": string(b), "revision": gorm.Expr("revision + 1"), "updated_at": common.GetTimestamp()})
+	if updated.Error != nil {
+		return nil, updated.Error
+	}
+	if updated.RowsAffected == 0 {
+		return nil, errors.New("翻译期间剧本已修改，请刷新后重新翻译")
 	}
 	Track(userId, "screenplay_localize", map[string]any{"screenplay_id": sp.Id, "lang": lang})
 	return plan, nil

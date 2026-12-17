@@ -128,12 +128,15 @@ func SetApiRouter(router *gin.Engine) {
 
 				// ===== 创作域（API.md 2.1）=====
 				// 我的提示词仅归登录账号，不随团队空间共享。
-				selfRoute.GET("/prompt", controller.GetMyPrompts)
-				selfRoute.GET("/prompt/tags", controller.GetMyPromptTags)
-				selfRoute.GET("/prompt/:id", controller.GetMyPrompt)
-				selfRoute.POST("/prompt", controller.CreateMyPrompt)
-				selfRoute.PUT("/prompt/:id", controller.UpdateMyPrompt)
-				selfRoute.DELETE("/prompt/:id", controller.DeleteMyPrompt)
+				privatePrompts := selfRoute.Group("/prompt", func(c *gin.Context) {
+					c.Header("Cache-Control", "private, no-store")
+				})
+				privatePrompts.GET("", controller.GetMyPrompts)
+				privatePrompts.GET("/tags", controller.GetMyPromptTags)
+				privatePrompts.GET("/:id", controller.GetMyPrompt)
+				privatePrompts.POST("", controller.CreateMyPrompt)
+				privatePrompts.PUT("/:id", controller.UpdateMyPrompt)
+				privatePrompts.DELETE("/:id", controller.DeleteMyPrompt)
 
 				// 项目
 				selfRoute.GET("/project", controller.GetMyProjects)
@@ -208,6 +211,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/work/:id/like", controller.ToggleWorkLike)
 				selfRoute.POST("/work/:id/clone", middleware.UserCriticalRateLimit("clone"), controller.CloneWork)
 				// 成片工作室（API.md 8.2）
+				selfRoute.GET("/ai-operation/:key", controller.GetMyAIOperation)
 				selfRoute.POST("/screenplay", middleware.UserCriticalRateLimit("screenplay"), controller.CreateScreenplay)
 				selfRoute.GET("/screenplay/:id", controller.GetMyScreenplay)
 				selfRoute.PUT("/screenplay/:id", controller.UpdateMyScreenplay)

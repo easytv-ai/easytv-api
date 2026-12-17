@@ -836,6 +836,10 @@ func schemaFieldString(value any) (string, bool) {
 // generateImage 文生图；imageUrls 非空时按 url 方式带参考图（seedream / qwen-image / gemini image 等，
 // 单张给字符串、多张给数组，与火山方舟 / 通义的 image 参数一致）。
 func (p *EasyAPIProvider) generateImage(modelName, prompt, size, quality string, imageUrls []string, extra map[string]any) (string, string, error) {
+	return p.generateImageContext(context.Background(), modelName, prompt, size, quality, imageUrls, extra)
+}
+
+func (p *EasyAPIProvider) generateImageContext(ctx context.Context, modelName, prompt, size, quality string, imageUrls []string, extra map[string]any) (string, string, error) {
 	body := map[string]any{
 		"model":  modelName,
 		"prompt": prompt,
@@ -861,7 +865,7 @@ func (p *EasyAPIProvider) generateImage(modelName, prompt, size, quality string,
 		body["image"] = imageUrls
 	}
 	var resp imageResponse
-	if err := p.call(http.MethodPost, "/v1/images/generations", body, &resp); err != nil {
+	if err := p.callContext(ctx, http.MethodPost, "/v1/images/generations", body, &resp); err != nil {
 		return "", "", err
 	}
 	return resp.first()
@@ -890,6 +894,10 @@ type ImageFile struct {
 // EditImage 调用 /v1/images/edits（OpenAI 图像模型）：multipart 上传原图 / 参考图与可选蒙版。
 // 一张图用 image 字段，多张用 image[]（与 OpenAI SDK 一致）；每个文件带真实 Content-Type，否则 OpenAI 回 unsupported mimetype。
 func (p *EasyAPIProvider) EditImage(modelName, prompt, size, quality string, images []ImageFile, mask *ImageFile, extra map[string]any) (string, string, error) {
+	return p.editImageContext(context.Background(), modelName, prompt, size, quality, images, mask, extra)
+}
+
+func (p *EasyAPIProvider) editImageContext(ctx context.Context, modelName, prompt, size, quality string, images []ImageFile, mask *ImageFile, extra map[string]any) (string, string, error) {
 	if len(images) == 0 {
 		return "", "", errors.New("图片编辑缺少原图")
 	}
@@ -931,7 +939,7 @@ func (p *EasyAPIProvider) EditImage(modelName, prompt, size, quality string, ima
 	if err := w.Close(); err != nil {
 		return "", "", err
 	}
-	raw, err := p.doRaw(http.MethodPost, "/v1/images/edits", &buf, w.FormDataContentType())
+	raw, err := p.doRawContext(ctx, p.client, http.MethodPost, "/v1/images/edits", &buf, w.FormDataContentType())
 	if err != nil {
 		return "", "", err
 	}
@@ -1037,12 +1045,12 @@ func stylePresetImageURLs(task *model.GenerationTask) []string {
 }
 
 // appendStyleRefFiles 把风格参考图读成编辑接口的文件，总数不超过 imageRefMax。单张失败则整单失败。
-func appendStyleRefFiles(files *[]ImageFile, urls []string) error {
+func appendStyleRefFiles(ctx context.Context, files *[]ImageFile, urls []string) error {
 	for _, raw := range urls {
 		if len(*files) >= imageRefMax {
 			return nil
 		}
-		file, err := readRemoteImageURL(raw)
+		file, err := readRemoteImageURL(ctx, raw)
 		if err != nil {
 			return err
 		}
@@ -1069,11 +1077,15 @@ func appendStyleRefURLs(urls []string, extra []string) []string {
 var styleRefHTTP = common.NewPublicHTTPClient(30 * time.Second)
 
 // openPublicImage 从公网地址读一张图：只收 2xx 且 Content-Type 是 image/* 的响应。
-func openPublicImage(raw string) (io.ReadCloser, error) {
+func openPublicImage(ctx context.Context, raw string) (io.ReadCloser, error) {
 	if err := common.CheckPublicHTTPURL(raw); err != nil {
 		return nil, err
 	}
-	res, err := styleRefHTTP.Get(strings.TrimSpace(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(raw), nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := styleRefHTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1089,7 +1101,7 @@ func openPublicImage(raw string) (io.ReadCloser, error) {
 }
 
 // readRemoteImageURL 读一张风格参考图。本地 /upload/ 走磁盘，公网地址下载。
-func readRemoteImageURL(raw string) (ImageFile, error) {
+func readRemoteImageURL(ctx context.Context, raw string) (ImageFile, error) {
 	name := path.Base(strings.TrimSpace(raw))
 	if i := strings.IndexAny(name, "?#"); i >= 0 {
 		name = name[:i]
@@ -1109,7 +1121,7 @@ func readRemoteImageURL(raw string) (ImageFile, error) {
 		r = f
 	} else {
 		// 地址是用户建风格时填的：只连公网，且不把底层网络错误回给用户（那等于替人探测内网端口）
-		body, err := openPublicImage(raw)
+		body, err := openPublicImage(ctx, raw)
 		if err != nil {
 			common.SysLog("style ref fetch failed: " + raw + ": " + err.Error())
 			return ImageFile{}, errors.New("读取风格参考图失败，请检查参考图地址能否公开访问")
@@ -1128,7 +1140,7 @@ func readRemoteImageURL(raw string) (ImageFile, error) {
 }
 
 // readAssetImage 读素材字节（edits 表单上传用）：本地存储读盘，绝对地址下载。
-func readAssetImage(a *model.Asset) (ImageFile, error) {
+func readAssetImage(ctx context.Context, a *model.Asset) (ImageFile, error) {
 	name := path.Base(a.Url)
 	if i := strings.IndexAny(name, "?#"); i >= 0 {
 		name = name[:i]
@@ -1147,7 +1159,7 @@ func readAssetImage(a *model.Asset) (ImageFile, error) {
 		}
 		r = f
 	} else {
-		body, err := openResult(a.Url)
+		body, err := openResultContext(ctx, a.Url)
 		if err != nil {
 			return ImageFile{}, fmt.Errorf("读取素材 %d 失败：%v", a.Id, err)
 		}
@@ -1184,7 +1196,43 @@ func imageQuality(mode string, params taskParams) string {
 	return ""
 }
 
+func imageTaskTimeout() time.Duration {
+	const defaultSeconds = 180
+	seconds := common.GetEnvOrDefault("TASK_IMAGE_TIMEOUT_SECONDS", defaultSeconds)
+	if seconds <= 0 || seconds > defaultSeconds {
+		seconds = defaultSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
+	// 各次请求、退避和下载共用一个截止时间。存储可能不响应取消，
+	// 到期单独结束任务，迟到的产物由入库事务的状态检查拦住。
+	ctx, cancel := context.WithTimeout(context.Background(), imageTaskTimeout())
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() {
+		if err := service.FailTask(task.Id, "图片生成超时，预扣积分已退回，请稍后重试或切换模型"); err != nil && !errors.Is(err, model.ErrTaskStatus) {
+			common.SysError(fmt.Sprintf("easyapi: expire image task %d failed: %v", task.Id, err))
+		}
+	})
+	// ctx.Done 关闭时，超时回调可能尚未启动。此时不能用 stop 把退分也取消掉。
+	defer func() {
+		if ctx.Err() == nil {
+			stop()
+		}
+	}()
+	body, err := p.renderImage(ctx, task)
+	if err != nil {
+		if ctx.Err() == nil {
+			_ = service.FailTask(task.Id, err.Error())
+		}
+		return
+	}
+	defer body.Close()
+	p.finishWithAssetContext(ctx, task, body, ".png", "image/png", model.AssetTypeImage)
+}
+
+func (p *EasyAPIProvider) renderImage(ctx context.Context, task *model.GenerationTask) (io.ReadCloser, error) {
 	params := parseParams(task.Params)
 	size := params.str("size")
 	if size == "" {
@@ -1193,8 +1241,7 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 	mode := service.ImageInputModeOf(task.Model)
 	refs, mask, err := imageTaskRefs(task)
 	if err != nil {
-		_ = service.FailTask(task.Id, err.Error())
-		return
+		return nil, err
 	}
 	styleURLs := stylePresetImageURLs(task)
 	if mask != nil {
@@ -1209,11 +1256,11 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 	case len(refs) == 0 && len(styleURLs) == 0 || mode == model.ImageInputNone:
 		// 不支持参考图的模型：用户直接提交的参考图在创建接口已拒绝，走到这里的只有主体库并入的参考图，保留提示词里的主体描述。
 		// 风格库的参考图同样不送，提示词里已经拼了风格片段。
-		url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, nil, schemaScalars(task.Model, params))
+		url, b64, err = p.generateImageContext(ctx, task.Model, task.Prompt, size, quality, nil, schemaScalars(task.Model, params))
 	case mode == model.ImageInputEdits:
 		files := make([]ImageFile, 0, len(refs)+len(styleURLs))
 		for _, a := range refs {
-			f, readErr := readAssetImage(a)
+			f, readErr := readAssetImage(ctx, a)
 			if readErr != nil {
 				err = readErr
 				break
@@ -1221,11 +1268,11 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 			files = append(files, f)
 		}
 		if err == nil {
-			err = appendStyleRefFiles(&files, styleURLs)
+			err = appendStyleRefFiles(ctx, &files, styleURLs)
 		}
 		var maskFile *ImageFile
 		if err == nil && mask != nil {
-			f, readErr := readAssetImage(mask)
+			f, readErr := readAssetImage(ctx, mask)
 			if readErr == nil {
 				f.Data, readErr = OpenAIMaskFromMark(f.Data)
 			}
@@ -1237,12 +1284,12 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 			}
 		}
 		if err == nil {
-			url, b64, err = p.EditImage(task.Model, task.Prompt, size, quality, files, maskFile, schemaScalars(task.Model, params))
+			url, b64, err = p.editImageContext(ctx, task.Model, task.Prompt, size, quality, files, maskFile, schemaScalars(task.Model, params))
 		}
 	default:
 		urls := make([]string, 0, len(refs)+len(styleURLs))
 		for _, a := range refs {
-			refUrl, urlErr := gatewayAssetUrl(a)
+			refUrl, urlErr := gatewayAssetUrlContext(ctx, a)
 			if urlErr != nil {
 				err = urlErr
 				break
@@ -1256,31 +1303,24 @@ func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
 			err = fmt.Errorf("模型 %s 不支持蒙版局部修改，请换 gpt-image 系模型", task.Model)
 		}
 		if err == nil {
-			url, b64, err = p.generateImage(task.Model, task.Prompt, size, quality, urls, schemaScalars(task.Model, params))
+			url, b64, err = p.generateImageContext(ctx, task.Model, task.Prompt, size, quality, urls, schemaScalars(task.Model, params))
 		}
 	}
 	if err != nil {
-		_ = service.FailTask(task.Id, err.Error())
-		return
+		return nil, err
 	}
-	var reader io.Reader
 	if b64 != "" {
 		data, decErr := base64.StdEncoding.DecodeString(b64)
 		if decErr != nil {
-			_ = service.FailTask(task.Id, "图片数据解码失败")
-			return
+			return nil, errors.New("图片数据解码失败")
 		}
-		reader = bytes.NewReader(data)
-	} else {
-		body, getErr := openResult(url)
-		if getErr != nil {
-			_ = service.FailTask(task.Id, "下载图片失败："+getErr.Error())
-			return
-		}
-		defer body.Close()
-		reader = body
+		return io.NopCloser(bytes.NewReader(data)), nil
 	}
-	p.finishWithAsset(task, reader, ".png", "image/png", model.AssetTypeImage)
+	body, err := openResultContext(ctx, url)
+	if err != nil {
+		return nil, fmt.Errorf("下载图片失败：%w", err)
+	}
+	return body, nil
 }
 
 // ===== 视频 =====
@@ -2072,6 +2112,13 @@ func round2(v float64) float64 { return float64(int(v*100+0.5)) / 100 }
 // 任务在生成期间被取消 / 判超时（积分已退）时不入库：存之前先看一眼状态省掉上传，
 // 真正的判定在 CompleteTaskWithAsset 的事务里，状态不对就回滚并删掉文件。
 func (p *EasyAPIProvider) finishWithAsset(task *model.GenerationTask, r io.Reader, ext, mime, assetType string) {
+	p.finishWithAssetContext(context.Background(), task, r, ext, mime, assetType)
+}
+
+func (p *EasyAPIProvider) finishWithAssetContext(ctx context.Context, task *model.GenerationTask, r io.Reader, ext, mime, assetType string) {
+	if ctx.Err() != nil {
+		return
+	}
 	if cur, err := model.GetTaskById(task.Id); err == nil && cur.Status != model.TaskStatusRunning {
 		common.SysLog(fmt.Sprintf("easyapi: task %s is %s, drop generated result", task.TaskNo, cur.Status))
 		return
@@ -2079,6 +2126,10 @@ func (p *EasyAPIProvider) finishWithAsset(task *model.GenerationTask, r io.Reade
 	key := service.NewStorageKey(task.TaskNo + ext)
 	counter := &limitedCounter{r: r, limit: easyAPIDownloadLimit}
 	url, err := service.DefaultStorage.Save(key, counter)
+	if ctx.Err() != nil {
+		_ = service.DefaultStorage.Remove(key)
+		return
+	}
 	if err != nil {
 		_ = service.DefaultStorage.Remove(key)
 		_ = service.FailTask(task.Id, "保存生成结果失败："+err.Error())
@@ -2122,7 +2173,15 @@ func (p *EasyAPIProvider) finishWithAsset(task *model.GenerationTask, r io.Reade
 // openResult 取网关产物。非 2xx（产物地址过期回的 403/404 错误页）和 HTML/JSON 错误页都算失败，
 // 不能当成 png/mp4 入库并结算扣分。
 func openResult(url string) (io.ReadCloser, error) {
-	res, err := resultHTTP.Get(url)
+	return openResultContext(context.Background(), url)
+}
+
+func openResultContext(ctx context.Context, url string) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := resultHTTP.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -2161,7 +2220,11 @@ func (c *limitedCounter) Read(b []byte) (int, error) {
 // ===== HTTP =====
 
 func (p *EasyAPIProvider) call(method, path string, body any, out any) error {
-	raw, err := p.callRaw(method, path, body)
+	return p.callContext(context.Background(), method, path, body, out)
+}
+
+func (p *EasyAPIProvider) callContext(ctx context.Context, method, path string, body any, out any) error {
+	raw, err := p.callRawContext(ctx, method, path, body)
 	if err != nil {
 		return err
 	}
@@ -2175,6 +2238,10 @@ func (p *EasyAPIProvider) call(method, path string, body any, out any) error {
 }
 
 func (p *EasyAPIProvider) callRaw(method, path string, body any) ([]byte, error) {
+	return p.callRawContext(context.Background(), method, path, body)
+}
+
+func (p *EasyAPIProvider) callRawContext(ctx context.Context, method, path string, body any) ([]byte, error) {
 	var reader io.Reader
 	contentType := ""
 	if body != nil {
@@ -2185,7 +2252,7 @@ func (p *EasyAPIProvider) callRaw(method, path string, body any) ([]byte, error)
 		reader = bytes.NewReader(raw)
 		contentType = "application/json"
 	}
-	return p.doRaw(method, path, reader, contentType)
+	return p.doRawContext(ctx, p.client, method, path, reader, contentType)
 }
 
 // doRaw 发请求并统一处理网关错误（JSON 与 multipart 共用）。
@@ -2221,6 +2288,10 @@ func gatewayRetryDelay(retryAfter string, attempt int) time.Duration {
 // doRawWith 用指定客户端发请求（转写等长调用换更长超时的客户端）。
 // 请求体先整个读进内存（调用方给的本来就是内存缓冲），重试时重建 reader。
 func (p *EasyAPIProvider) doRawWith(client *http.Client, method, path string, reader io.Reader, contentType string) ([]byte, error) {
+	return p.doRawContext(context.Background(), client, method, path, reader, contentType)
+}
+
+func (p *EasyAPIProvider) doRawContext(ctx context.Context, client *http.Client, method, path string, reader io.Reader, contentType string) ([]byte, error) {
 	var payload []byte
 	if reader != nil {
 		var err error
@@ -2233,7 +2304,7 @@ func (p *EasyAPIProvider) doRawWith(client *http.Client, method, path string, re
 		if payload != nil {
 			body = bytes.NewReader(payload)
 		}
-		req, err := http.NewRequest(method, p.baseUrl+path, body)
+		req, err := http.NewRequestWithContext(ctx, method, p.baseUrl+path, body)
 		if err != nil {
 			return nil, err
 		}
@@ -2256,7 +2327,11 @@ func (p *EasyAPIProvider) doRawWith(client *http.Client, method, path string, re
 		if gatewayShouldRetry(res.StatusCode) && attempt < gatewayRetryMax {
 			delay := gatewayRetryDelay(res.Header.Get("Retry-After"), attempt+1)
 			common.SysLog(fmt.Sprintf("gateway %d %s: retry %d/%d after %s", res.StatusCode, path, attempt+1, gatewayRetryMax, delay))
-			time.Sleep(delay)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
 			continue
 		}
 		// 已知错误翻成人话给创作者，原文写日志（见 gateway_error.go）

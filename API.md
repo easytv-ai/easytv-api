@@ -18,6 +18,15 @@
 - **归属**：`/user/**` 下所有资源只能操作 `user_id = 当前用户` 的记录，越权返回 `success:false, message:"资源不存在"`（不区分不存在与无权，避免枚举）。
 - **软删/回收站**：`DELETE` 进回收站（`deleted_at` 置值），30 天后由后台任务物理清理；`/restore` 恢复。
 
+### 0.1 耗时 AI 操作（可选异步模式）
+
+以下 POST 支持查询参数 `operation_id`（16～64 位英文字母、数字、下划线或连字符）。不传时仍同步返回。支持的路径为 `/user/screenplay`、`/user/screenplay/:id/localize`、`/user/screenplay/:id/record`、`/user/subtitle/translate`、`/user/subject/describe`、`/user/subject/extract` 和 `/user/skill/distill`。
+
+- 客户端为一次操作生成唯一编号。提交已受理或还在执行时返回 `{"success":true,"operation_id":"原编号"}`，不能据此当作已完成。校验失败时直接返回错误。
+- 通过 `GET /user/ai-operation/:key` 用原编号查询，沿用原账号、空间和鉴权。完成后返回与同步请求相同的响应包。未找到或已过期时返回 `success:false, code:ai_operation_missing`，查询暂不可用时返回 `code:ai_operation_unavailable`。
+- 同一账号和空间内，同一编号只能对应一路径和一组参数。数据库唯一键防止重复执行。响应丢失时先查原编号，不能换编号自动重发。执行在接单进程内完成，重启后不自动重跑计费操作。未完成超过一小时提示核对结果，记录保留 24 小时后定期清理。
+- 发布时先更新 API（自动迁移新增 `ai_operation` 表），再更新前端。旧版 API 会忽略新增查询参数并同步返回，仍受代理等待时间限制。
+
 ## 1. 实体
 
 ### 1.1 project 项目（作品容器）
@@ -216,12 +225,13 @@
 
 个人库 `user_prompt` 独立存储，用户端仅登录账号本人可读写，团队成员不可见。不参与公开检索或远程同步。
 
-- `GET /user/prompt?keyword=&tag=&page=&page_size=` 按标题、正文及完整标签检索，按最近修改时间和 ID 降序分页。条目含 `id/title/tags/created_at/updated_at` 和最多 160 字的 `preview`。
-- `GET /user/prompt/tags` 返回个人标签列表。`GET /user/prompt/:id` 返回含 `content` 的详情。
-- `POST /user/prompt` 新建，`PUT /user/prompt/:id` 完整替换，返回详情。传入 `{title, content, tags?}`，标题和正文必填，分别最多 200 和 8000 字。标签数组去重，单个最多 30 字，不含中英文逗号，拼接后最多 255 字。
-- `DELETE /user/prompt/:id` 软删除。将公共提示词另存为个人提示词时，复制标题、正文及标签，此后独立编辑。
+- `GET /user/prompt?keyword=&tag=&category=&page=&page_size=` 可按标题、正文、完整标签、分类筛选。条目含 `id/title/tags/category/created_at/updated_at`、最多 160 字的 `preview` 和 `thumbnail_url`（封面优先，其次效果图，无图为空）。列表不返回原图。
+- `GET /user/prompt/tags` 返回个人标签列表。`GET /user/prompt/:id` 详情含 `content`、`cover_url` 和 `result_url`。个人配图以 JPEG Data URL 随鉴权响应返回，公共库另存的图片沿用原公开地址。个人库响应禁止缓存。
+- `POST /user/prompt` 新建，`PUT /user/prompt/:id` 更新，返回详情。传入 `{title, content, tags?, category?, cover_url?, result_url?, from_prompt_id?}`。标题和正文必填，分别最多 200 和 8000 字。标签数组去重，单个最多 30 字，不含中英文逗号，拼接后最多 255 字。分类最多 50 字。更新时省略分类或配图保留原值，空串清除。
+- 个人上传使用 `data:image/jpeg;base64,...`，单图解码前的 JPEG 文件最多 768 KiB，长边最多 2048 像素，请求体最多 3 MiB。服务端校验、重新编码，配图和缩略图随 `user_prompt` 私有保存，按本人额度校验，不进入任何公共目录或团队资产库。另存公共提示词时传入已上架条目的 `from_prompt_id` 和对应的原图地址，标题、正文、标签、分类可独立编辑。拒绝任意外链。
+- `DELETE /user/prompt/:id` 软删除。
 
-管理端的用户私有提示词沿用未投稿私有 Skill 的权限。管理员可用 `GET /admin/user-prompt?keyword=&tag=&user_id=&page=&page_size=` 分页查询标题、标签、作者 ID 与昵称及时间。列表不返回正文或预览。点击详情调用 `GET /admin/user-prompt/:id`，记录 `user_prompt.view` 审计事件，仅附提示词 ID 和用户 ID。管理端不能编辑、删除或发布个人提示词。
+管理端的用户私有提示词沿用未投稿私有 Skill 的权限。管理员可用 `GET /admin/user-prompt?keyword=&tag=&user_id=&page=&page_size=` 分页查询标题、标签、作者 ID 与昵称及时间。关键词只匹配标题，列表不返回正文、预览或图片。点击详情调用 `GET /admin/user-prompt/:id` 查看正文、分类与配图，记录 `user_prompt.view` 审计事件，仅附提示词 ID 和用户 ID。管理端不能编辑、删除或发布个人提示词。
 
 后台管理：`GET /admin/prompt`（含正文，可按 `status` 过滤）、`POST /admin/prompt`、`PUT /admin/prompt/:id`、
 `DELETE /admin/prompt/:id`；`GET|POST /admin/prompt-source`、`PUT|DELETE /admin/prompt-source/:id`、
@@ -512,6 +522,7 @@
 | `OSS_BASE_URL` / `OSS_PREFIX` / `OSS_PUBLIC_READ` | 对外访问前缀（CDN 或自定义域名，默认 `https://<bucket>.<endpoint>`）、对象前缀（默认 `easytv`）、是否带 public-read ACL（默认 true） |
 | `FREE_CONCURRENT` / `FREE_STORAGE_GB` | 未开通会员的并发路数与云存储 GB（默认 1 / 2），见 6.9 |
 | `TASK_PENDING_TIMEOUT_MINUTES` / `TASK_RUNNING_TIMEOUT_MINUTES` | 任务超时阈值（默认 15 / 30 分钟），超时任务由后台标失败并退回预扣积分 |
+| `TASK_IMAGE_TIMEOUT_SECONDS` | 图片进入运行状态后的总时限，默认 180 秒，可设 1–180 秒。读取参考图、网关请求及重试、下载和保存共用这段时间。到期按失败退回预扣积分，迟到的结果不入库。视频仍沿用原有时限。 |
 | `EASYAPI_KEY` | 网关令牌，**已迁移为 DB setting `EasyAPIGatewayKey`**（`/admin/gateway/config` 热更新）；env 仅作首次启动回退。缺省时 `GET /generation/models` 为空，所有生成返回"暂未接入" |
 | `EASYAPI_BASE_URL` | 网关地址，**已迁移为 setting `EasyAPIGatewayBaseUrl`**，默认 `https://api.easyapi.com` |
 | `EASYAPI_TEXT_MODELS` / `EASYAPI_IMAGE_MODELS` / `EASYAPI_VIDEO_MODELS` / `EASYAPI_AUDIO_MODELS` | **已废弃**：模型清单统一由 `model_price` 表管理（`/admin/gateway/fetch-models` 从网关拉取 + `/admin/gateway/models/import` 导入）；env 值仅在 `model_price` 为空时补种一次 |

@@ -33,12 +33,12 @@ func TestTeamSpaceAllowed(t *testing.T) {
 }
 
 func TestTeamSpaceExempt(t *testing.T) {
-	for _, p := range []string{"/user/self", "/user/team", "/user/team/mine", "/user/team/member/:uid", "/user/invoice/summary", "/user/invoice/apply"} {
+	for _, p := range []string{"/user/self", "/user/team", "/user/team/mine", "/user/team/member/:uid", "/user/invoice/summary", "/user/invoice/apply", "/user/prompt", "/user/prompt/tags", "/user/prompt/:id"} {
 		if !teamSpaceExempt(p) {
 			t.Errorf("%s 应不看空间头", p)
 		}
 	}
-	for _, p := range []string{"/user/project", "/user/teamwork", "/user/self/groups", "/user/wallet"} {
+	for _, p := range []string{"/user/project", "/user/teamwork", "/user/self/groups", "/user/wallet", "/user/prompts"} {
 		if teamSpaceExempt(p) {
 			t.Errorf("%s 应校验空间头", p)
 		}

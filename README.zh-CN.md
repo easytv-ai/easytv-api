@@ -184,6 +184,12 @@ location /api/ {
 }
 ```
 
+这是路径前缀为 `/api/` 的示例。独立 API 域名请核对实际匹配 `/user/asset/upload` 的 location 和前置 CDN。可用 `nginx -T` 在服务器本地确认生效配置，避免对外分享完整输出。
+
+`proxy_read_timeout 300s` 约束两次读取上游响应之间的空闲时间。浏览器的 600 秒上传时限还包括发送文件，不能延长代理的等待时间。如果已收完请求体，转存对象存储期间持续 300 秒没有响应，仍可能收到 504。结合 `$request_length`、`$request_time`、`$upstream_response_time` 判断耗时位置。
+
+`client_max_body_size 512m` 约束整个请求体（包含表单开销）。素材单文件默认 200 MB，Skill 导入上限 50 MB。耗时 AI 请求采用短请求轮询，发布时先更新 API，再更新前端，见 [异步请求约定](API.md#01-耗时-ai-操作可选异步模式)。
+
 CORS 回显任意 `Origin` 并允许携带凭据。鉴权走 `Authorization` 头而非 Cookie，因此不会扩大 CSRF 面；如有合规要求可在代理层限制来源。
 
 ### 健康检查

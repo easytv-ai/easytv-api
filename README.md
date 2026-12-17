@@ -227,6 +227,12 @@ location /api/ {
 }
 ```
 
+This example assumes an `/api/` prefix. For a dedicated API domain, verify which location handles `/user/asset/upload` and check any CDN limits. Inspect `nginx -T` locally and keep the full output private.
+
+`proxy_read_timeout 300s` limits the gap between reads from upstream. The browser allows 600 seconds including the file transfer. A silent storage transfer lasting 300 seconds after the proxy forwards the body can still cause a 504. Compare `$request_length`, `$request_time` and `$upstream_response_time` to locate the delay.
+
+`client_max_body_size 512m` applies to the whole request including multipart overhead. The API defaults to 200 MB per asset and limits Skill packages to 50 MB. Deploy the API before the web client to enable polling for long AI operations (see API.md section 0.1).
+
 CORS reflects any `Origin` and allows credentials. Authentication uses the
 `Authorization` header rather than cookies, so this does not widen the CSRF
 surface; restrict origins at the proxy if your policy requires it.

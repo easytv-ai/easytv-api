@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 
@@ -179,18 +180,16 @@ func RecordMyScreenplayEpisode(c *gin.Context) {
 		respondModelError(c, err, "查询项目失败")
 		return
 	}
-	bible, draft, points, err := service.GenerateEpisodeRecord(userId, teamId, sp, sp.ProjectId)
-	if err != nil {
-		if respondSpaceError(c, err) {
-			return
+	runAI(c, nil, func(_ context.Context) (any, error) {
+		bible, draft, points, err := service.GenerateEpisodeRecord(userId, teamId, sp, sp.ProjectId)
+		if err != nil {
+			return nil, err
 		}
-		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-	row, _ := model.GetSeriesBible(sp.ProjectId)
-	revision := 0
-	if row != nil {
-		revision = row.Revision
-	}
-	common.ApiSuccess(c, gin.H{"bible": bible, "revision": revision, "record": draft, "points": points, "episode_no": sp.EpisodeNo})
+		row, _ := model.GetSeriesBible(sp.ProjectId)
+		revision := 0
+		if row != nil {
+			revision = row.Revision
+		}
+		return gin.H{"bible": bible, "revision": revision, "record": draft, "points": points, "episode_no": sp.EpisodeNo}, nil
+	})
 }

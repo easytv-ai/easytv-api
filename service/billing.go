@@ -1333,6 +1333,9 @@ func RunBillingJobs() {
 // ExpireStaleTasks 超时兜底：长期停留在 pending / running 的任务标失败并退回预扣积分。
 // 阈值：TASK_PENDING_TIMEOUT_MINUTES（默认 15）、TASK_RUNNING_TIMEOUT_MINUTES（默认 30）。
 func ExpireStaleTasks() {
+	if err := model.ExpireAIOperations(); err != nil {
+		common.SysError("expire AI operations: " + err.Error())
+	}
 	ResumeSubjectViews()
 	now := common.GetTimestamp()
 	pendingMin := common.GetEnvOrDefault("TASK_PENDING_TIMEOUT_MINUTES", 15)

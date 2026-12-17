@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/service"
@@ -24,12 +25,13 @@ func TranslateSubtitle(c *gin.Context) {
 		common.ApiErrorMsg(c, "文本过长，最多 5000 字")
 		return
 	}
-	out, err := service.TranslateText(req.Text, req.TargetLang)
-	if err != nil {
-		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-	common.ApiSuccess(c, gin.H{"text": out, "lang": service.NormalizeLang(req.TargetLang)})
+	runAI(c, req, func(_ context.Context) (any, error) {
+		out, err := service.TranslateText(req.Text, req.TargetLang)
+		if err != nil {
+			return nil, err
+		}
+		return gin.H{"text": out, "lang": service.NormalizeLang(req.TargetLang)}, nil
+	})
 }
 
 // LocalizeScreenplay POST /user/screenplay/:id/localize { target_lang }
@@ -47,13 +49,14 @@ func LocalizeScreenplay(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	plan, err := service.LocalizeScreenplay(userId, sp, req.TargetLang)
-	if err != nil {
-		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-	sp, _ = model.GetUserScreenplay(userId, sp.Id)
-	common.ApiSuccess(c, gin.H{"screenplay": sp, "plan": plan})
+	runAI(c, req, func(_ context.Context) (any, error) {
+		plan, err := service.LocalizeScreenplay(userId, sp, req.TargetLang)
+		if err != nil {
+			return nil, err
+		}
+		updated, _ := model.GetUserScreenplay(userId, sp.Id)
+		return gin.H{"screenplay": updated, "plan": plan}, nil
+	})
 }
 
 // GetLangs GET /langs 支持的语种（前端下拉用，匿名可调）

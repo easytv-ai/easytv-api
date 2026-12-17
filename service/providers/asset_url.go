@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -65,13 +66,17 @@ func localUploadKey(raw string) (string, bool) {
 // 公网地址原样给；网关拉不到的图片读出字节内联成 data URL；
 // 音视频体积太大不内联，报错并说明要配什么。
 func gatewayAssetUrl(a *model.Asset) (string, error) {
+	return gatewayAssetUrlContext(context.Background(), a)
+}
+
+func gatewayAssetUrlContext(ctx context.Context, a *model.Asset) (string, error) {
 	if gatewayReachable(a.Url) {
 		return a.Url, nil
 	}
 	if a.Type != model.AssetTypeImage {
 		return "", errors.New("参考视频 / 音频必须是网关能访问的公网地址：请启用对象存储，或把 UPLOAD_BASE_URL 配成公网可访问的本站地址")
 	}
-	img, err := readAssetImage(a)
+	img, err := readAssetImage(ctx, a)
 	if err != nil {
 		return "", err
 	}

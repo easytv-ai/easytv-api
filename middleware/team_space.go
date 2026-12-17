@@ -30,11 +30,11 @@ func ParseTeamHeader(raw string) int {
 	return n
 }
 
-// teamSpaceExempt 不看空间头的路由：个人资料、团队管理（/user/team/*）与发票（/user/invoice/*，按账户开）。
+// teamSpaceExempt 不看空间头的路由：个人资料、个人提示词、团队管理（/user/team/*）与发票（/user/invoice/*，按账户开）。
 // 被移出团队后前端还带着旧头，这些接口要照常可用，切换器才能拿到最新团队列表。
 func teamSpaceExempt(fullPath string) bool {
 	return fullPath == "/user/self" || fullPath == "/user/team" || strings.HasPrefix(fullPath, "/user/team/") ||
-		strings.HasPrefix(fullPath, "/user/invoice/")
+		fullPath == "/user/prompt" || strings.HasPrefix(fullPath, "/user/prompt/") || strings.HasPrefix(fullPath, "/user/invoice/")
 }
 
 // teamSpaceAllowed 头里的团队是否就是用户所在团队（纯函数）。

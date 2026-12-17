@@ -42,6 +42,11 @@ func SetUpLogger(server *gin.Engine) {
 		if tag == "" {
 			tag = "web"
 		}
+		// 个人提示词搜索可能包含正文或标签，访问日志只保留路径。
+		switch param.Request.URL.Path {
+		case "/user/prompt", "/admin/user-prompt":
+			param.Path = param.Request.URL.Path
+		}
 		return fmt.Sprintf("[GIN] %s | %s | %s | %3d | %13v | %15s | %7s %s\n",
 			param.TimeStamp.Format("2006/01/02 - 15:04:05"),
 			tag,

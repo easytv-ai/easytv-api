@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"easytv-api/common"
 	"easytv-api/service"
 	"github.com/gin-gonic/gin"
@@ -24,10 +25,8 @@ func analyzeSubject(c *gin.Context, describe bool) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	data, err := service.AnalyzeSubject(c.GetInt("id"), teamIdOf(c), req, describe)
-	if err != nil {
-		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-	common.ApiSuccess(c, data)
+	userId, teamId := c.GetInt("id"), teamIdOf(c)
+	runAI(c, req, func(_ context.Context) (any, error) {
+		return service.AnalyzeSubject(userId, teamId, req, describe)
+	})
 }

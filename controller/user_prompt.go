@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"net/http"
 	"strings"
 	"unicode/utf8"
 
@@ -57,7 +58,7 @@ func AdminGetUserPrompt(c *gin.Context) {
 }
 
 func GetMyPrompts(c *gin.Context) {
-	list, total, err := model.GetUserPrompts(c.GetInt("id"), strings.TrimSpace(c.Query("keyword")), strings.TrimSpace(c.Query("tag")), parsePageInfo(c))
+	list, total, err := model.GetUserPrompts(c.GetInt("id"), strings.TrimSpace(c.Query("keyword")), strings.TrimSpace(c.Query("tag")), strings.TrimSpace(c.Query("category")), parsePageInfo(c))
 	if err != nil {
 		respondModelError(c, err, "查询失败")
 		return
@@ -89,11 +90,15 @@ func GetMyPrompt(c *gin.Context) {
 
 func readUserPrompt(c *gin.Context, p *model.UserPrompt) bool {
 	var req struct {
-		Title   string   `json:"title"`
-		Content string   `json:"content"`
-		Tags    []string `json:"tags"`
+		Title        string   `json:"title"`
+		Content      string   `json:"content"`
+		Tags         []string `json:"tags"`
+		Category     *string  `json:"category"`
+		CoverUrl     *string  `json:"cover_url"`
+		ResultUrl    *string  `json:"result_url"`
+		FromPromptId int      `json:"from_prompt_id"`
 	}
-	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 3<<20), &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
 		return false
 	}
@@ -123,6 +128,17 @@ func readUserPrompt(c *gin.Context, p *model.UserPrompt) bool {
 	p.Tags = strings.Join(tags, ",")
 	if utf8.RuneCountInString(p.Tags) > 255 {
 		common.ApiErrorMsg(c, "标签总长度超过限制")
+		return false
+	}
+	if req.Category != nil {
+		p.Category = strings.TrimSpace(*req.Category)
+		if utf8.RuneCountInString(p.Category) > 50 {
+			common.ApiErrorMsg(c, "分类不能超过 50 个字")
+			return false
+		}
+	}
+	if err := setPersonalPromptImages(p, req.FromPromptId, req.CoverUrl, req.ResultUrl); err != nil {
+		common.ApiErrorMsg(c, err.Error())
 		return false
 	}
 	return true

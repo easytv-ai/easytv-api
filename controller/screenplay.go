@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -65,28 +66,27 @@ func CreateScreenplay(c *gin.Context) {
 			}
 		}
 	}
-	sp, err := service.GenerateScreenplayWithContext(userId, teamIdOf(c), input, req.TargetSeconds, trimLimit(req.Style, 100), req.ProjectId, bibleCtx, episodeNo)
-	if err != nil {
-		if respondSpaceError(c, err) {
-			return
+	teamId := teamIdOf(c)
+	runAI(c, req, func(_ context.Context) (any, error) {
+		sp, err := service.GenerateScreenplayWithContext(userId, teamId, input, req.TargetSeconds, trimLimit(req.Style, 100), req.ProjectId, bibleCtx, episodeNo)
+		if err != nil {
+			return nil, err
 		}
-		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-	// 沿用设定：同 key 人物的音色 / 说话风格 / 外貌补进策划案（API.md 27.3）
-	if bibleCtx != "" {
-		if row, err := model.GetSeriesBible(req.ProjectId); err == nil {
-			if b, err := row.Parse(); err == nil {
-				if plan, err := sp.ParsePlan(); err == nil && service.ApplyBibleToPlan(b, plan) {
-					if pb, err := json.Marshal(plan); err == nil && model.UpdateScreenplayFields(sp.Id, map[string]any{"plan": string(pb)}) == nil {
-						sp.Plan = string(pb)
-						sp.FillView()
+		// 沿用设定：同 key 人物的音色 / 说话风格 / 外貌补进策划案（API.md 27.3）
+		if bibleCtx != "" {
+			if row, err := model.GetSeriesBible(req.ProjectId); err == nil {
+				if b, err := row.Parse(); err == nil {
+					if plan, err := sp.ParsePlan(); err == nil && service.ApplyBibleToPlan(b, plan) {
+						if pb, err := json.Marshal(plan); err == nil && model.UpdateScreenplayFields(sp.Id, map[string]any{"plan": string(pb)}) == nil {
+							sp.Plan = string(pb)
+							sp.FillView()
+						}
 					}
 				}
 			}
 		}
-	}
-	common.ApiSuccess(c, sp)
+		return sp, nil
+	})
 }
 
 // GetMyScreenplay GET /user/screenplay/:id

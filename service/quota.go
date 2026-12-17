@@ -160,6 +160,14 @@ func CheckConcurrency(userId, teamId int) error {
 func CheckStorage(userId, teamId int, addBytes int64) error {
 	q := QuotaFor(userId, teamId)
 	used := model.SumAssetSize(q.userIds)
+	// 个人提示词配图不属于资产库，也不计入团队空间的用量。
+	if teamId == 0 {
+		privateBytes, err := model.UserPromptImageBytes(userId)
+		if err != nil {
+			return fmt.Errorf("查询个人图片用量失败")
+		}
+		used += privateBytes
+	}
 	if used+addBytes > q.StorageBytes {
 		return fmt.Errorf("云存储空间不足（已用 %s / 上限 %s），请清理资产或升级套餐", FormatBytes(used), FormatBytes(q.StorageBytes))
 	}
@@ -184,6 +192,10 @@ func FormatBytes(n int64) string {
 func UsageView(userId, teamId int) map[string]any {
 	q := QuotaFor(userId, teamId)
 	u := UsageFor(q)
+	if teamId == 0 {
+		privateBytes, _ := model.UserPromptImageBytes(userId)
+		u.StorageBytes += privateBytes
+	}
 	return map[string]any{
 		"plan": map[string]any{
 			"name":      q.PlanName,

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -339,12 +340,10 @@ func DistillMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	draft, err := service.DistillSkillFromVideos(c.Request.Context(), c.GetInt("id"), teamIdOf(c), req.AssetIds, req.FrameIds)
-	if err != nil {
-		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-	common.ApiSuccess(c, draft)
+	userId, teamId := c.GetInt("id"), teamIdOf(c)
+	runAI(c, req, func(ctx context.Context) (any, error) {
+		return service.DistillSkillFromVideos(ctx, userId, teamId, req.AssetIds, req.FrameIds)
+	})
 }
 
 // ImportMySkill 从 SKILL.md / ZIP 导入技能草稿（POST /user/skill/import，multipart 字段 file）。
