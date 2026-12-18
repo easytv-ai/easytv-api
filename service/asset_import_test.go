@@ -53,14 +53,17 @@ func TestAssetImportSerializedByDestinationAndRoot(t *testing.T) {
 		m.ExpectQuery("SELECT .* FROM .asset. WHERE .*id IN .*user_id = .*team_id = 0.*team_id = .*ORDER BY id FOR UPDATE").WithArgs(7, 6, 9, 8, 3).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "import_from", "url"}).
 				AddRow(6, 8, 0, 5, "/upload/a").AddRow(7, 8, 0, 5, "/upload/a"))
-		rows := sqlmock.NewRows([]string{"id", "import_from"})
+		rows := sqlmock.NewRows([]string{"id", "import_from", "source_removed_at"})
 		if attempt == 1 {
-			rows.AddRow(88, 5).AddRow(89, 5)
+			rows.AddRow(88, 5, 123).AddRow(89, 5, 123)
 		}
-		m.ExpectQuery("SELECT .* FROM .asset. WHERE .*source = .*import_from IN .*team_id = .*ORDER BY id").WithArgs("import", 5, 5, 3).
+		m.ExpectQuery("SELECT .* FROM .asset. WHERE .*source = .*import_from IN .*team_id = .*ORDER BY id FOR UPDATE").WithArgs("import", 5, 5, 3).
 			WillReturnRows(rows)
 		if attempt == 0 {
 			m.ExpectExec("INSERT INTO .asset.").WillReturnResult(sqlmock.NewResult(88, 1))
+		} else {
+			m.ExpectExec("UPDATE .asset. SET .recycle_after.=GREATEST.*WHERE .*id IN .*source_removed_at > 0").
+				WithArgs(sqlmock.AnyArg(), 88).WillReturnResult(sqlmock.NewResult(0, 1))
 		}
 		m.ExpectCommit()
 		res, err := ImportAssets(8, 3, []int{7, 6, 7, 9})

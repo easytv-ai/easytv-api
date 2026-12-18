@@ -16,7 +16,7 @@
 - **分页**：请求 `?page=1&page_size=20`（上限 100）；响应 `data = { "items": [], "total": 123 }`。
 - **时间**　一般为 Unix 秒（int64）。`deleted_at` 为空表示未删除。直接返回模型的删除时间及旧项目恢复候选使用 RFC 3339 时间字符串，画布回收站列表使用 Unix 秒。
 - **归属**　个人资源按当前用户校验。团队项目与画布的协作权限见第 15 和 20 节。资源查询通常以「资源不存在」合并无权和不存在两种情况。
-- **软删和回收站**　允许移除的对象通过 `DELETE` 进回收站，`/restore` 恢复。资产的自动清理须单独核验本次删除的凭证和引用。
+- **回收站**　项目和画布通过 `DELETE` 移入回收站，`/restore` 恢复。资产没有回收站，`POST /user/asset/remove` 只从指定列表移除记录。
 - **启动兼容**　普通 API 启动时，`SKIP_LEGACY_BACKFILLS=true` 跳过历史充值单可开票金额和旧项目来源作品编号两项回填。默认仍执行这两项。开关不跳过旧积分表改名或 `AutoMigrate`，也不触发存量资产迁移。详见[资产保护说明](docs/asset-protection.md)。
 
 ### 0.1 耗时 AI 操作（可选异步模式）
@@ -104,6 +104,7 @@
 | source | string | `upload` 上传 / `import` 跨空间引入 / `generated` 任务产物 / `compose` 成片 / `media` 加工文件 |
 | purpose | string? | `project` 标识从其他空间引入的加工素材，`auxiliary` 为头像、预览等辅助图片，原生加工文件仍可仅标 `source=media` |
 | library_category | string? | 当前空间主动收录的分类，空串或缺省表示未收录。独立于收藏与原始来源 |
+| source_removed_at | int64? | 上传记录或生成历史的移除时间（Unix 秒）。空值或缺省表示来源未移除。独立于 `library_category` 和 `deleted_at` |
 | task_id | int | 产物来源任务 |
 | created_at / deleted_at | int64 | |
 
@@ -145,7 +146,7 @@
 - 图片没传 `size` 时按实际提交网关的尺寸归档（`clarity:"2K"` 即 2K 档）；长边 ≥ 2048 也算 2K 档。风格库追加的参考图计入输入图数量。
 - 按参考视频秒数计费的模型：参考视频没记时长时服务端现量并回写，量不到则拒绝提交。
 - 加工文件（`source=media`）在项目或画布恢复、画布保存及版本回滚后按引用尝试恢复，仍需通过归属和额度校验。画布操作成功不保证全部加工文件已恢复。生成任务复核输入时，必需的加工文件无法恢复会按输入不可用处理。
-- 资产彻底删除和过期清理共用文件核验队列。业务数据沿用原 ID 和地址，新增的文件身份及引用记录不向客户端授予权限。详见 [保护期说明](docs/asset-protection.md)。
+- 资产移除保留原 ID、文件和引用。后台仅对达到保留期限的合资格记录核验依赖和文件身份。文件登记和引用记录不向客户端授予访问权限。详见[资产保护与回收](docs/asset-protection.md)。
 - 行删掉之后文件没删成（对象存储超时等）的，记进 `storage_garbage` 表由后台每 10 分钟重试：间隔从 10 分钟起翻倍、封顶一天，试满 20 次停下并打日志，`next_at = 0` 的行需要人工处理。新表由启动时的自动迁移建出。
 - `POST /admin/upload`（role ≥ 10，表单字段 `file`）：后台运营素材上传，只收图片和视频（不含 SVG），只存文件、不建资产行，返回 `{ url, mime, size }`。后台的 Banner、活动图、各类封面都走它，不再走 `/user/asset/upload`。
 - 鉴权失败的响应带 `code`：`invalid_token` / `not_logged_in` / `user_header_missing` / `user_header_invalid` / `user_mismatch` / `user_disabled` / `insufficient_role`。前端按 `code` 判断是否退出重登，不要按 `message` 的字眼判断。
@@ -340,15 +341,10 @@
 | GET | `/user/asset` | 当前空间的资产列表 | `type?, project_id?, source?, category?, keyword?, favorite?, sort?, page, page_size`，筛选和排序规则见下文 |
 | PUT | `/user/asset/:id/library` | 收录、调整分类或取消收录 | 必传 `{category, previous_category}`。首次收录时旧值传空串，取消时新值传空串。仅当前空间本人有效记录，团队查看者及辅助图片不可操作 |
 | PUT | `/user/asset/:id` | 重命名当前空间本人的资产 | `{ name }`，去掉首尾空白后 1 到 200 字符，无控制字符。返回 `{ name }`，不移动文件 |
-| POST | `/user/asset/:id/favorite` | 切换本人收藏，可收藏当前团队其他人的素材 | 返回 `{ favorited }`。移入回收站时保留收藏，永久删除时清理 |
+| POST | `/user/asset/:id/favorite` | 切换本人收藏，可收藏当前团队其他人的素材 | 返回 `{ favorited }`。移除列表记录时保留收藏关系，展示条件见下文 |
 | POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`、`source`（默认 `upload`，用途见下文），返回 asset。请求体限制为 `UPLOAD_MAX_MB` 加 1 MB 表单余量，超限拒绝。可选请求头 `Idempotency-Key` 最长 256 字节，同键同内容重试返回原资产，冲突拒绝。上传预占有效期 30 分钟，写入资产时重新核验项目权限和空间 |
-| DELETE | `/user/asset/:id` | 移入回收站，保护期保留文件 | 仅当前空间本人且未受保护的资产 |
-| GET | `/user/asset/trash` | 当前空间本人的回收站 | 分页，可选 `source`，分组与列表相同，不含加工文件 |
-| POST | `/user/asset/delete-preview` | 清理影响预览 | `{ids:number[]}` 去重后最多 100 条。返回可移入回收站的 `trashed`、`protected`、`missing`、`in_use`，所选记录的 `legacy_bytes`、受保护的 `retained_bytes`、缺少文件映射的 `unresolved_count`。保护期 `releasable_bytes` 为 0。执行时重新校验 |
-| GET | `/user/asset/storage-summary` | 当前空间用量核对 | `legacy_bytes` 为库内有效行大小之和，`tracked_bytes` 按有效文件 ID 去重，`trash_bytes` 仅统计此空间只有回收站条目的已确认文件。`unresolved_count` 含回收站，`protected_count` 只计已知强依赖，最终以实时预览为准 |
-| POST | `/user/asset/:id/restore` | 恢复资产 | 仅当前空间本人已删除的资产。超额返回 `data.reason=storage_full`，资产留在回收站，见 6.9 |
-| DELETE | `/user/asset/:id/purge` | 彻底删除本人回收站记录 | 核验依赖和文件身份，仍被共享的对象保留。暂停时返回 `purge_paused` |
-| POST | `/user/asset/batch-purge` | 批量彻底删除本人在当前空间的回收站记录 | `{ids:number[]}` 每次 1 至 100 条。按资产 ID 返回已移除的 `purged`，其中保留文件的 `retained`、文件排队的 `queued`，以及未移除的 `protected`、`missing`、`unresolved`。入队不代表物理删除已完成 |
+| POST | `/user/asset/remove` | 从指定列表移除一条或多条记录 | `{ ids, scope }`，`ids` 为 1 到 100 个互不重复的正整数，`scope` 必填，取 `library`、`upload` 或 `generated`。返回 `{ removed, missing }`，见 14.1 |
+| GET | `/user/asset/storage-summary` | 当前空间用量核对 | `legacy_bytes` 为有效行大小之和，`tracked_bytes` 按有效文件 ID 去重。兼容字段 `trash_bytes` 仅含该空间内只关联软删行的已确认文件。`unresolved_count` 含软删行，`protected_count` 只统计已知强依赖 |
 | POST | `/user/self/mobile` | 绑定 / 换绑手机号 | `{ mobile, code }`，验证码走 `GET /sms/verification`；短信注册账号的 username 同步改为新号 |
 | GET | `/generation/models` | 可用模型（匿名） | 返回 `[{ provider, model, type, label }]` |
 | GET | `/generation/models/detail` | 模型详情（匿名，见 28） | `model?`（兼容 `model_name`）；返回积分定价 + 网关展示元数据 |
@@ -378,19 +374,19 @@
 | POST | `/user/self/deactivate` | 自助注销 | `{ password }`（有密码的账号必填）。管理员不可自助注销；团队所有者需先移除其他成员。动作：作品下架、画布分享关闭、退出团队、邮箱 / 手机号 / 第三方绑定改为 `deleted-<id>-…` 释放、昵称改「已注销用户」、令牌失效、软删除。积分与会员作废不退款 |
 | GET | `/user/notification` | 站内通知 | `unread=1?`，见 1.9 |
 | POST | `/user/notification/read` | 标记已读 | `{ ids?: [] }` |
-| GET | `/user/asset/:id` | 单个资产 | |
+| GET | `/user/asset/:id` | 单个资产 | 从来源或库移除后仍按原授权读取有效资产 |
 
 `GET /user/asset` 的筛选与排序
 
 - 不传 `project_id` 时不限项目，传 0 只看未归属项目的素材。
 - 默认或传 `source=library` 时只取主动收录的记录。可选 `category` 为 `character`、`scene`、`prop`、`style`、`video`、`audio`、`other`。团队共享同一团队空间中的收录结果。分类更新在行锁内校验旧值，重复提交相同结果幂等，过期修改返回 `reason=library_changed`。
-- `source=generated` 含成片导出，`source=upload` 含普通跨空间副本。跨空间新副本不继承来源空间的收录状态。既有记录不按名称猜测用途。
+- `source=generated` 含生成产物和成片导出，`source=upload` 含普通上传和普通跨空间副本。两个列表过滤已移除的来源记录，即使资产仍在库中。跨空间新副本不继承来源空间的收录状态。
 - 上传用途：普通创作原件省略 `source` 或传 `upload`。浏览器导出成片传 `compose`，列在生成历史。创作加工文件传 `media`。头像传 `avatar`（强制个人空间），导演预览图传 `auxiliary`，两者只接受不超过 4 MiB 的图片。技能、作品和风格封面传 `cover`，技能示例及蒸馏视频传 `skill_video`。这些附件不传项目 ID，存为隐藏的 `media/auxiliary`。已有素材按原 ID 选择，不改分类。特殊用途核对媒体文件头，仍遵守统一的单文件上限。
 - 套餐计量：普通上传、生成、成片、主动收录的加工文件按未删除记录的大小计算。首次收录原生加工文件要重新检查剩余额度；取消收录恢复加工用途。未收录加工文件与业务附件不占套餐，上传预占独立计算，每名上传者跨空间合计默认 10 GiB（`INTERNAL_UPLOAD_GB`）。空间摘要 `billable_bytes` 表示该空间计入套餐的素材字节，`project_bytes` 和 `auxiliary_bytes` 分别列出不计套餐的两项。三者之和为 `legacy_bytes`。套餐共享范围、个人提示词配图、预占和零字节导入副本仍按各自规则处理。
 - 加工文件和明确标记的辅助附件满 7 天且无引用后可自动软删除，再保留 30 天。历史记录缺少文件登记时，后台先[核验源文件并补登](docs/asset-reconcile.md#源站自动核验)，无法核实则保留。历史软删的加工文件和附件从独立引用复核通过起另保留 30 天。到期重新检查原件与封面，确认无引用才进入彻底删除队列。普通上传不因当过头像或封面而自动清理。详见[上传与回收](docs/asset-protection.md#上传用途与自动回收)。
-- 收录不改文件、ID、来源或空间，不触发额外上传。取消收录不删除原件或引用。已收录加工文件免于自动回收，用户主动移入回收站仍执行依赖检查。恢复时保留原分类。
+- 收录不改文件、ID、来源或空间，不触发额外上传。取消收录保留原件和引用。原来源已移除的有效资产可从画布重新收录，上传记录或生成历史不会重新出现。已收录加工文件免于自动回收。
 - `keyword` 匹配素材名、当前空间的项目名和当前空间本人任务的提示词。
-- `favorite=1` 只看本人在当前空间收藏的素材。此时省略 `source` 可跨来源查看收藏，隐藏未收录加工文件和辅助图。
+- `favorite=1` 只看本人在当前空间的收藏。省略 `source` 时跨来源列出仍有来源记录或仍被收录的收藏，隐藏未收录加工文件和辅助附件。指定 `source` 时同时满足对应列表条件。
 - `sort` 支持 `newest`（默认）、`oldest`、`largest`、`smallest`，分别按创建时间倒序、正序或文件大小倒序、正序排列。
 
 ### 2.2 公开
@@ -425,7 +421,7 @@
 | POST | `/admin/user/:id/console_access` | 控制台（代登创作台）：返回 `{ ticket, path, expires_in }`，见第 19 节 |
 | GET | `/admin/project` | 全站项目，`user_id?, keyword?` |
 | GET | `/admin/canvas` | 全站画布（不含 graph），`user_id?, project_id?` |
-| GET | `/admin/asset` | 全站资产，`user_id?, type?` |
+| GET | `/admin/asset` | 全站资产，可选 `user_id`、`type`、`source`、`keyword`、`status`。行含 `source_removed_at`（Unix 秒，未移除为 0）和 `library_category`（未收录为空串） |
 | GET | `/admin/asset/storage-activity` | 查询[核验与清理](docs/asset-protection.md#管理端核验与清理)。可选 `id` 匹配资产或文件编号，`user_id` 匹配用户，`status` 筛选明细，`page` 和 `page_size` 分页。返回 `counts`、`released_bytes`、`total`、`items`、`retry_enabled`。明细含 `retryable`、`retry_at`（Unix 秒，无请求为 0） |
 | POST | `/admin/asset/storage-activity/retry` | AdminAuth。提交 `{items:[{status,id,reason,occurred_at}]}`，1 至 20 条。核验未通过传 `unverified` 和资产编号，清理待复核传 `purge_hold` 和文件编号，原因和时间取自原记录。返回 `queued`、`skipped`，暂停时另含 `paused:true`。仅申请重新检查，原有保护期、引用核验和清理队列仍生效 |
 | GET | `/admin/asset/reconciliation` | 分页核对 `uploading`、`unverified`、完成 15 分钟仍未绑定的 `unbound`、文件映射待核的 `unresolved` 和 `items`。单列 `legacy_queue` 数量，不计入 `total`，无自动修复和删除操作 |
@@ -434,8 +430,6 @@
 | DELETE | `/admin/project/:id` | 保护期暂停彻底删除 |
 | PUT | `/admin/canvas/:id/status` | `{ status: 1 \| 2 }` 恢复 / 移入回收站。管理端单独恢复画布会清除旧分享，不联动恢复项目 |
 | DELETE | `/admin/canvas/:id` | 保护期暂停彻底删除 |
-| PUT | `/admin/asset/:id/status` | `{ status: 1 \| 2 }` 恢复 / 移入回收站。恢复按资产原归属核验额度，超额返回 `data.reason=storage_full` |
-| DELETE | `/admin/asset/:id` | 保护期暂停彻底删除 |
 | GET | `/admin/work` | 全站作品（含所有状态），`user_id?, status?, keyword?, category?, featured?, review_status?`；`featured=1` 时按 sort_order 升序 |
 | PUT | `/admin/work/:id` | 编辑：`{ title?, description?, category?, cover_url?, featured? (0/1), sort_order? }`。更换已冻结作品的封面会生成新快照并复用原公开画布。仅改标题无需传封面 |
 | PUT | `/admin/work/:id/status` | `{ status, remark? }` 上下架 |
@@ -455,7 +449,7 @@
 | PUT | `/admin/skill/:id` | 修改（含 `status` 上下架；私有 Skill 只能下架） |
 | DELETE | `/admin/skill/:id` | 删除 |
 
-管理端列表的项目/画布/资产附带 `owner_name`（作者昵称）与 `status`（1 正常 / 2 回收站），画布另附 `node_count`；`?status=1|2` 可按回收站过滤。
+管理端项目、画布和资产列表均附带 `owner_name`（作者昵称）与 `status`，可用 `?status=1|2` 筛选。项目和画布区分正常与回收站，画布另附 `node_count`。资产的 `status` 仅区分有效行（1）和内部软删行（2），不代表来源或收录状态。管理端不提供资产移除、恢复或彻底删除操作。
 
 ### 2.4 提现管理（`/admin/withdraw`）
 
@@ -515,7 +509,7 @@
 | web `/canvas?id=` | `GET /user/canvas/:id`、`PUT /user/canvas/:id`（自动保存；Ctrl+S / 保存按钮带 `snapshot: true`）、无 id 首次保存走 `POST /user/canvas`；「历史」按钮 `GET /user/canvas/:id/versions` + `POST …/versions/:vid/restore` |
 | web 画布对话栏 | `GET /generation/models`（能力列表、文本模型）、`POST /user/task`（type=text）+ 轮询 `GET /user/task/:id`；会话与历史走 `GET/POST/PUT/DELETE /user/canvas/:id/chat`（见上表），按当前用户和画布保存 |
 | web `/settings` 我的作品 | `GET /user/work`（含 status / remark）、`PUT /user/work/:id`（status 1/2）、`DELETE /user/work/:id` |
-| web `/assets` | `GET /user/asset`、`POST /user/asset/upload`、`PUT/DELETE /user/asset/:id`、`POST /user/asset/:id/favorite`、`GET /user/asset/trash` |
+| web `/assets` | `GET /user/asset`、`POST /user/asset/upload`、`PUT /user/asset/:id`、`PUT /user/asset/:id/library`、`POST /user/asset/:id/favorite`、`POST /user/asset/remove` |
 | web 画布 Inspector「生成」 | `GET /generation/models` → `POST /user/task` → 轮询 `GET /user/task/:id` → 结果写回节点 |
 | web `/studio` 信息流、`/watch/:id` | `GET /work`、`GET /work/:id`、`GET /category?scope=work`、`POST /user/work/:id/report` |
 | web `/agent` Skill / 收藏 / 我的 | `GET /skill`（附 favorited）、`GET /user/skill/favorites`、`GET/POST/PUT/DELETE /user/skill`、`POST /user/skill/:id/favorite`；「加入创作台」跳 `/canvas?skill=&prompt=&asset=`，画布用 `GET /skill/:id` 的模板生成文本节点、`GET /user/asset/:id` 放素材节点 |
@@ -532,7 +526,8 @@
 | manage `/category` 内容分类 | `GET/POST/PUT/DELETE /admin/category` |
 | web `/agent`、画布对话面板 | `GET /skill` |
 | manage `/user` | `GET /admin/user`、`GET /admin/user/:id`、`PUT /admin/user/:id/status`、`PUT /admin/user/:id/identity`、`PUT /admin/user/:id/bind`、`POST /admin/user/:id/console_access`、`DELETE /admin/user/:id` |
-| manage `/project` `/canvas` `/asset` `/work` `/skill` | 对应 `/admin/*` 列表 + status / delete |
+| manage `/project` `/canvas` `/work` `/skill` | 对应 `/admin/*` 列表 + status / delete |
+| manage `/asset` | `GET /admin/asset`，异常对账与核验重试见管理端路由 |
 
 ## 4. 环境变量（新增）
 
@@ -796,7 +791,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 - 团队版：并发 = 计划并发 × 席位、存储 = 计划存储 × 席位，团队全体成员共享，用量一起计入。
 - 未开通会员：`FREE_CONCURRENT`（默认 1）、`FREE_STORAGE_GB`（默认 2）。
 - 2026-09-14 起付费主体按请求空间定：个人空间看本人的会员，团队空间看团队 owner 的会员（见 20）。
-- 用户及后台恢复资产时，事务内按资产原归属复核成员、删除状态和大小。非零 `size` 按现行额度计算，计入有效资产、适用的个人提示词配图和未过期上传预占。超额返回 `success=false`、`data.reason=storage_full`，不会解除删除状态。`size=0` 的历史资产或引入副本不另计新增字节。恢复不会推算未知文件大小。
+- 资产从上传记录、生成历史或库移除后，仍按有效资产的原用途计量。普通上传、生成产物和成片不会因移除而立即释放额度。取消收录的加工文件按加工用途计量，零字节导入副本仍不另计新增字节。
 - 超限时 `POST /user/task` / `POST /user/task/:id/retry` 返回「并发已达上限…」，并额外带 `data: { reason: "concurrency", limit, used }`——**并发满属于排队，不是任务失败**，前端应等进行中的任务结束后重试，不要把节点标成失败（成片向导整层提交时会撞到）。`POST /user/asset/upload` 返回「云存储空间不足…」。生成产物落库不受存储限制（已计费），但计入后续用量。
 
 | 方法 | 路径 | 说明 |
@@ -997,7 +992,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 作者的 `/user/skill` 列表、详情显示最新草稿，管理端待审列表显示送审时固定的内容，广场、公开详情和调用继续使用上次通过的版本。`review_status` 表示最近一次送审状态，`is_published` 独立表示当前是否公开，`has_draft` 表示另存有尚未送审的草稿。存在版本记录时返回 `pending_version_id` 或 `published_version_id`。旧版已上架技能没有版本号也可正常展示。审批仅发布指定批次，送审后另存的草稿不会被覆盖。驳回时保留上一线上版本。已下架或已撤销的审核批次不能继续批准。
 
-旧后台下架后仍有 `review_status=2`、`status=2` 且无线上版本号的用户技能按私有技能处理，可编辑、删除或重新送审。送审允许复用当前线上版同一封面或视频的原始绑定，即使原资产已移到回收站。新选择的素材仍须有效，历史 URL 必须能唯一确认来源。
+旧后台下架后仍有 `review_status=2`、`status=2` 且无线上版本号的用户技能按私有技能处理，可编辑、删除或重新送审。送审允许复用当前线上版同一封面或视频的原始绑定，即使原素材已从资产列表移除。新选择的素材仍须有效，历史 URL 必须能唯一确认来源。
 
 作品新发布时返回 `snapshot_id`。制作过程、做同款预览和复制使用当次授权保存的内容。调整公开范围时保存新版本，缩小授权时复用已有的过程快照。作者可向 `PUT /user/work/:id` 单独提交 `{"refresh_snapshot":true}` 按当前授权刷新快照。已发布且 `snapshot_id=0` 的历史作品在关联画布首次实际改图或改名前固定原公开内容。下架后仍无快照且需要公开画布时，作者须主动确认快照或改为仅公开成片。新版快照缺失时拒绝回退到实时画布。下架或删除后公开入口均不可用。
 
@@ -1325,7 +1320,7 @@ F7 原本还有两项没做：技能模板的团队共享、项目评论批注�
 ### 11.2 成片合成
 
 - `POST /user/canvas/:id/compose`：已生成视频节点超过 24 个直接拒绝（原来悄悄只合前 24 个）；`clip_order` 上限同为 24。
-- 有视频节点的资产不可用（已删除 / 不是视频）时拒绝并列出节点 id，不再静默跳过。
+- 有视频节点的资产不可用（原资产失效 / 不是视频）时拒绝并列出节点 id，仅从资产列表移除不影响使用。
 - 本地存储（`/upload/...` 相对地址）的镜头可以合成（直接读盘）；首帧适配、末帧提取、BGM 同样受益。
 - 合成中的任务超过 12 分钟仍是 running（执行进程已不在）由 worker 每分钟回收为失败，error「合成中断（服务重启或超时），请重新合成」，不再永久占用单用户排队名额。
 - 云存储空间已满时拒绝合成。
@@ -1370,7 +1365,7 @@ F7 原本还有两项没做：技能模板的团队共享、项目评论批注�
 `{ no, line, seconds, video, image, voice, character_node_ids }`，其中 `video / image / voice` 为
 `{ node_id, asset_id, url, cover_url, duration, task_status, candidates[] }`（image / voice 可为 null）。
 分镜图取 `data.refNodeId`，没有则取连进视频的第一个图片节点；配音按「视频 → 配音」连线，没有按镜号。
-`candidates` 是该节点生成成功且资产未删除的历史产物（`{ task_id, node_id, asset_id, url, cover_url, duration, model, prompt, created_at }`，新的在前，每节点最多 8 条）。
+`candidates` 是该节点生成成功且资产仍有效的历史产物（`{ task_id, node_id, asset_id, url, cover_url, duration, model, prompt, created_at }`，新的在前，每节点最多 8 条）。仅从资产列表移除仍可作为节点候选。
 `generation_task` 新增联合索引 `idx_task_canvas_node(canvas_id, node_id)`。
 
 ### 12.2 时间线 `GET / PUT /user/canvas/:id/timeline`
@@ -1425,15 +1420,23 @@ worker 每轮：
 
 ## 14. 素材生命周期与可复刻模板（产品建议第 3 期，2026-09-14）
 
-### 14.1 素材引用与安全删除
+### 14.1 素材引用与列表移除
 
-- 查询引用、单条及批量删除、恢复和彻底删除仅限当前空间本人的资产。批量操作把其他空间和其他用户的资产归入 `missing`。
-- `GET /user/asset/:id/refs` → `{ refs: [{ type: canvas|subject|work|timeline, id, name, node_ids? }] }`，最多 20 处。仅资产所有者可查。画布查本人及当前团队项目下的活动画布，按节点数据中的 `assetId / asset_id / *AssetId` 精确匹配。主体查当前空间的封面、参考图、造型和音色。作品和时间线只查本人，时间线包括候选片段和背景音乐。查询失败返回错误。此列表仅展示可见位置，能否回收以清理预览和实际操作时的保护检查为准。
-- `DELETE /user/asset/:id` 在素材受保护时返回 `success=false` 和 `data={ reason: 'asset_protected' }`。传 `?force=1` 也无法跳过检查。
-- `POST /user/asset/delete` 接受 `{ ids, force? }`，一次最多 100 条。返回 `{ trashed, protected, missing, in_use: [] }`。前三项均为 ID 列表，受保护项保留在库中。旧 `force` 参数不再放宽限制。
-- 预览、单删或批量删除时，若引用查询超时、候选数据超限或解析失败，返回 `success=false` 和 `data={ reason: 'asset_check_incomplete' }`。本批次不会移入回收站，客户端应提示稍后重试。此结果不能用于判断哪些素材确实在使用。
-- 新画布填写的素材 ID 需要核对作者、项目空间或有效共享关系。其他用户在图中填入无授权的编号，不能阻止原作者回收素材。历史文档仍保留对跨作者依赖的核验。拼图任务按完整素材列表检查，包括旧的逗号分隔编号和数字字符串。
-- 用户或管理员删除作品时，同一事务解除该作品各版本对原资产行的保留要求，文件记录仍保留。若仍有其他作品、画布或任务等依赖，素材仍受保护。
+`POST /user/asset/remove` 单条与批量使用同一接口。仅能操作当前空间本人名下的记录，团队查看者不可操作。传入 1 到 100 个互不重复的正整数 ID 和一个有效的 `scope`。缺少范围、范围不支持、空数组、超限、非正整数或重复 ID 均拒绝整次请求。
+
+| `scope` | 移除范围 | 保留内容 |
+| --- | --- | --- |
+| `library` | 清空 `library_category`，取消收录 | 上传记录或生成历史的原状态 |
+| `upload` | 普通上传及普通引入副本，记录 `source_removed_at` | 原有收录和分类 |
+| `generated` | 生成产物及成片导出，记录 `source_removed_at` | 原有收录和分类 |
+
+例如提交 `{"scope":"generated","ids":[42,51]}`。若 42 是本人的生成记录，51 不在该列表，成功响应的 `data` 为 `{"removed":[42],"missing":[51]}`。`missing` 也包括已从该范围移除、其他用户、其他空间或不存在的 ID。两项均为数组，无结果时为空数组。
+
+- 画布或任务仍在用的素材也能移除。移除不写 `deleted_at`，不删除文件、画布节点、历史版本或生成任务。原有权限下仍可按 ID 读取有效素材并用于生成。资产没有回收站或恢复接口。
+- `GET /user/asset/:id/refs` → `{ refs: [{ type: canvas|subject|work|timeline, id, name, node_ids? }] }`，最多 20 处。仅资产所有者可查。画布查本人及当前团队项目下的活动画布，按节点数据中的 `assetId / asset_id / *AssetId` 精确匹配。主体查当前空间的封面、参考图、造型和音色。作品和时间线只查本人，时间线包括候选片段和背景音乐。查询失败返回错误。此列表只展示可见位置，不限制用户移除列表记录。
+- 来源已移除且未收录的普通资产自两个条件同时满足起至少保留 30 天。重新收录会阻止回收，再次取消收录后重新计时。到期由后台核验强绑定、历史依赖和文件身份，仍有依赖或核验不完整时保留。文件清理规则见[资产保护说明](docs/asset-protection.md)。
+- 新画布填写的素材 ID 需要核对作者、项目空间或有效共享关系。其他用户在图中填入无授权的编号，不能阻止后台回收素材。历史文档仍保留对跨作者依赖的核验。拼图任务按完整素材列表检查，包括旧的逗号分隔编号和数字字符串。
+- 用户或管理员删除作品时，同一事务解除该作品各版本对原资产行的保留要求，文件记录仍保留。若仍有其他作品、画布或任务等依赖，后台仍保留原资产。
 - 公开作品依赖的画布或其项目移入回收站时，返回 `published_canvas`。须先关闭作品相关公开选项或下架。
 
 **项目和画布恢复**
@@ -1441,7 +1444,7 @@ worker 每轮：
 1. 项目作者或有权代管该团队项目的管理员调用 `POST /user/project/:id/restore`。后台通过 `PUT /admin/project/:id/status` 传 `{"status":1}`。首次省略 `canvas_ids`。有删除批次的项目只联动恢复同批画布，禁止另传画布选项。此前单独移除的画布保持原状。
 2. 无批次的历史项目若存在可选画布，首次返回 `success=false` 和 `data={reason:"choose_canvases",canvases:[{id,name,deleted_at}]}`，项目仍在回收站。列表只含该项目内已删除且无批次的候选画布。若无候选则直接恢复项目。
 3. 用户确认后原接口重试，例如 `{"canvas_ids":[12,15]}`。管理端传 `{"status":1,"canvas_ids":[12,15]}`。有候选时至少选一张，重复 ID、无权、已恢复或不属于候选集的 ID 会导致整次回滚。成功时 `restored` 为本次恢复的画布数，不含项目和素材。未选画布仍可在画布回收站单独恢复。
-4. 恢复的画布均关闭旧分享。项目及画布恢复提交后再尝试恢复图中可用的加工文件，普通库内资产需通过资产恢复接口单独处理。
+4. 恢复的画布均关闭旧分享。项目及画布恢复提交后再尝试恢复图中可用的加工文件，不改变普通资产的来源或收录状态。
 
 ### 14.2 主体版本
 
@@ -1655,8 +1658,9 @@ worker 每轮：
 | GET | `/user/asset` | 个人空间只查自己的 `team_id=0` 记录，团队空间查 `team_id=该团队` 的成员记录。默认只列已收录素材，生成历史和上传记录按来源切换，行带 `team_id`、`user_id` |
 | POST | `/user/asset/upload` | 带 `project_id` 时要求有项目编辑权限并按项目确定空间，否则用请求空间。预占、重试和入库均复核权限及空间 |
 | GET | `/user/asset/:id` | 自己的，或当前团队空间里的团队资产 |
+| POST | `/user/asset/remove` | 当前空间本人名下的记录，团队内要求编辑权限。仅移除指定列表中的记录，见 14.1 |
 
-- 用户端删除、恢复、回收站、引用查询仅限当前空间本人名下的资产。
+- 引用查询仅限当前空间本人名下的资产。移除列表记录不会改变素材所有权或授权。
 - 生成任务的输入素材（`inputs`）：自己的，或任务所在团队空间的资产；个人空间任务只能用自己的。
 - 合成 / 镜头视图在画布上找资产：作者的，或画布项目团队空间的资产（个人项目只认作者）。
 
@@ -1700,7 +1704,7 @@ worker 每轮：
 ### 20.10 未覆盖 / 保持原样
 
 - 团队管理接口不依赖请求空间头，素材复制策略见 6.7。签到仍属个人。
-- 画布列表 `GET /user/canvas`、项目和画布回收站按作者列出各空间记录。资产回收站仅列当前空间本人名下记录。
+- 画布列表 `GET /user/canvas`、项目和画布回收站按作者列出各空间记录。资产列表按当前空间查询。
 - 分享复制画布、作品「做同款」新建的项目仍在个人空间。
 - 策划案扣费没有月度额度校验（与之前一致）。
 - 项目画布中排队或执行中的任务、暂停中的生成批次会阻止移动，须等任务结束或取消后重新预览。已有任务的空间和扣费记录保持原样。
@@ -2924,7 +2928,7 @@ seedance 曾因网关账户欠费（402「预估扣费 $0.61，当前余额 $-0.
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/user/canvas/:id/node-candidates?node_ids=a,b` | 画布可读即可（队友只读也行）。`node_ids` 逗号分隔，1–50 个。返回 `{ candidates: { "<node_id>": [{ task_id, node_id, asset_id, url, cover_url, duration, model, prompt, type, created_at, review? }] } }`，新的在前，每个节点最多 8 条；产物资产已删的不返回；没有结果的节点不在对象里 |
+| GET | `/user/canvas/:id/node-candidates?node_ids=a,b` | 画布可读即可（队友只读也行）。`node_ids` 逗号分隔，1–50 个。返回 `{ candidates: { "<node_id>": [{ task_id, node_id, asset_id, url, cover_url, duration, model, prompt, type, created_at, review? }] } }`，新的在前，每个节点最多 8 条。只过滤失效产物，从资产列表移除不影响节点候选。没有结果的节点不在对象里 |
 
 结构与镜头视图的 `candidates`（12.1）相同，多一个 `type`。前端把节点切回某条历史结果只改节点的 `assetId / content`，不产生任务、不扣分。
 

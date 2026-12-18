@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"easytv-api/common"
@@ -36,56 +35,11 @@ func AutomaticRecycleEnabled() bool {
 	return !common.IsDevInstance() && purgeEnabled() && !common.GetEnvOrDefaultBool("ASSET_AUTO_PURGE_DISABLED", false)
 }
 
-func PurgeAssets(ctx context.Context, userID, teamID int, ids []int) (*model.AssetPurgeResult, error) {
-	if !purgeEnabled() {
-		return nil, model.ErrPurgePaused
-	}
-	result, err := model.PurgeUserAssets(ctx, userID, teamID, ids, false, canPurgeFile)
-	if err == nil && len(result.PendingFileIDs) > 0 {
-		wakeFilePurge(result.PendingFileIDs)
-	}
-	return result, err
-}
-
-// 不让联调或隔离进程代领其他实例的待清理文件。并发请求合并到本机的单一协程，
-// 避免漏唤醒，持久授权仍以事务提交的 purge_pending 状态为准。
-var purgeWorker = struct {
-	sync.Mutex
-	ids    []int
-	active bool
-}{}
-
-func wakeFilePurge(ids []int) {
-	purgeWorker.Lock()
-	defer purgeWorker.Unlock()
-	purgeWorker.ids = append(purgeWorker.ids, ids...)
-	if purgeWorker.active {
-		return
-	}
-	purgeWorker.active = true
-	go func() {
-		for {
-			purgeWorker.Lock()
-			if len(purgeWorker.ids) == 0 {
-				purgeWorker.active = false
-				purgeWorker.ids = nil
-				purgeWorker.Unlock()
-				return
-			}
-			n := min(len(purgeWorker.ids), 16)
-			batch := purgeWorker.ids[:n:n]
-			purgeWorker.ids = purgeWorker.ids[n:]
-			purgeWorker.Unlock()
-			collectFiles(context.Background(), batch)
-		}
-	}()
-}
-
-func collectFiles(ctx context.Context, ids []int) {
+func collectFiles(ctx context.Context) {
 	if !purgeEnabled() {
 		return
 	}
-	_, held, err := model.CollectPendingFiles(ctx, removeVerifiedFile, ids)
+	_, held, err := model.CollectPendingFiles(ctx, removeVerifiedFile, nil)
 	if err != nil {
 		common.SysError("资产文件回收核验失败，保留队列等待复核")
 	}
@@ -153,7 +107,7 @@ func RunAssetExpiry(ctx context.Context) {
 	go runStorageRetries(ctx)
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
-	cursor, mediaCursor, reviewCursor, historyCursor := 0, 0, 0, 0
+	cursor, sourceCursor, mediaCursor, reviewCursor, historyCursor := 0, 0, 0, 0, 0
 	var historyResume time.Time
 	for {
 		if purgeEnabled() {
@@ -161,7 +115,11 @@ func RunAssetExpiry(ctx context.Context) {
 				next, err := model.PurgeExpiredUserTrash(ctx, cursor, canPurgeFile)
 				cursor = next
 				if err != nil {
-					common.SysError("部分回收站素材暂未能核验，已保留")
+					common.SysError("部分历史软删除素材暂未能核验，已保留")
+				}
+				sourceCursor, err = model.PurgeRemovedAssetSources(ctx, sourceCursor, canPurgeFile)
+				if err != nil {
+					common.SysError("已移除来源的素材暂未能核验，已保留")
 				}
 				mediaCursor, err = model.PurgeExpiredMedia(ctx, mediaCursor, func(f model.StorageFile) bool {
 					return confirmHistoricalFile(ctx, configuredStorage(), f)
@@ -174,7 +132,7 @@ func RunAssetExpiry(ctx context.Context) {
 					common.SysError("历史加工文件或附件未通过复核，已保留")
 				}
 			}
-			collectFiles(ctx, nil)
+			collectFiles(ctx)
 			// 补登排在本轮复核与消费之后，不能直接签发清理凭证。
 			if AutomaticRecycleEnabled() && !time.Now().Before(historyResume) {
 				historyCursor = reconcileHistory(ctx, historyCursor)

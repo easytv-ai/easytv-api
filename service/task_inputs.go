@@ -33,7 +33,7 @@ func prepareTaskInputs(task *model.GenerationTask) error {
 	}
 	// 旧的自动回收机制可能清走首帧适配图或蒙版。仅按既有权限恢复加工文件，
 	// 普通素材不自动恢复。恢复失败或不可读取时不入队，不产生扣费。
-	unavailable := errors.New("任务输入素材已不可用，请恢复或重新选择素材")
+	unavailable := errors.New("任务输入素材已不可用，请重新选择素材")
 	if !queueScopeAvailable(task.UserId, task.TeamId) {
 		return unavailable
 	}

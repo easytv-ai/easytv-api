@@ -90,12 +90,16 @@ func ImportAssets(userId, teamId int, ids []int) (*AssetImportResult, error) {
 		if err != nil {
 			return err
 		}
+		var reused []int
 		for _, id := range unique {
 			a := sources[id]
 			item := AssetImportItem{From: id, Status: assetImportDecision(a, userId, teamId, memberTeamId)}
 			switch item.Status {
 			case AssetImportSame:
 				item.To = id
+				if a.SourceRemovedAt > 0 {
+					reused = append(reused, id)
+				}
 			case "copy":
 				from := importOrigin(a)
 				if copyId := existing[from]; copyId != 0 {
@@ -115,7 +119,7 @@ func ImportAssets(userId, teamId int, ids []int) (*AssetImportResult, error) {
 			}
 			res.Items = append(res.Items, item)
 		}
-		return nil
+		return model.HoldRemovedSources(tx, reused)
 	})
 	if errors.Is(err, model.ErrNotTeamMember) {
 		return nil, model.ErrNotTeamMember

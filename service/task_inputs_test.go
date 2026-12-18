@@ -87,6 +87,48 @@ func TestQueueInputsRetryRejectsTrashedAndOtherSpace(t *testing.T) {
 	}
 }
 
+func TestQueueInputsRemovedSourcesRespectOwnership(t *testing.T) {
+	old := model.DB
+	m := mockDB(t)
+	t.Cleanup(func() { model.SwapDBForTest(old) })
+	task := &model.GenerationTask{UserId: 8, Inputs: `[{"asset_id":7,"role":"reference"}]`}
+	const removedAt = int64(1712345678)
+	for _, c := range []struct {
+		source      string
+		owner, team int
+		allowed     bool
+	}{
+		{"upload", 8, 0, true},
+		{"generated", 8, 0, true},
+		{"upload", 19, 0, false},
+		{"generated", 8, 3, false},
+	} {
+		row := func() *sqlmock.Rows {
+			return sqlmock.NewRows([]string{"id", "user_id", "team_id", "type", "url", "source", "source_removed_at", "library_category", "deleted_at"}).
+				AddRow(7, c.owner, c.team, "image", "/upload/image", c.source, removedAt, "", nil)
+		}
+		// 入队和实际提交均按 ID 取原资产，不应追加来源列表的可见性条件。
+		m.ExpectQuery(`SELECT .* FROM .asset. WHERE id IN \(\?\)$`).WithArgs(7).WillReturnRows(row())
+		if err := prepareTaskInputs(task); (err == nil) != c.allowed {
+			t.Fatalf("prepareTaskInputs(%+v): %v", c, err)
+		}
+		m.ExpectQuery(`SELECT .* FROM .asset. WHERE id = \? ORDER BY`).WithArgs(7).WillReturnRows(row())
+		asset, err := ResolveTaskInputAsset(task, 7)
+		if !c.allowed {
+			if err == nil || asset != nil {
+				t.Fatalf("越权读取已移除的素材: %+v", c)
+			}
+			continue
+		}
+		if err != nil || asset == nil || asset.Id != 7 || asset.Url != "/upload/image" || asset.SourceRemovedAt != removedAt {
+			t.Fatalf("ResolveTaskInputAsset(%+v): asset=%+v err=%v", c, asset, err)
+		}
+	}
+	if err := m.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestQueueInputsComposePreservesLegacyURLAndChecksMusic(t *testing.T) {
 	old := model.DB
 	m := mockDB(t)

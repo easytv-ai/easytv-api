@@ -43,7 +43,7 @@ func RegisterStorageTracking(db *gorm.DB) error {
 }
 
 var ErrPublishedCanvas = errors.New("公开作品仍依赖该画布，请先关闭作品的制作过程和做同款，或下架作品")
-var ErrAssetInTrash = errors.New("引用素材已在回收站，请先恢复")
+var ErrAssetInTrash = errors.New("引用素材已不可用，请重新选择")
 
 // Project trash cascades to canvases in the same transaction. Lock the
 // matching work until commit, including when an admin initiated the delete.

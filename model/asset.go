@@ -30,8 +30,10 @@ type Asset struct {
 	Duration    float64 `json:"duration" gorm:"default:0;comment:时长秒（音视频）"`
 	Source      string  `json:"source" gorm:"type:varchar(20);default:'upload';comment:来源：upload/generated"`
 	// 来源保留生产方式。用途随跨空间副本传递，收录分类只属于当前空间中的这条记录。
-	Purpose          string `json:"purpose,omitempty" gorm:"type:varchar(16);default:null"`
-	LibraryCategory  string `json:"library_category,omitempty" gorm:"type:varchar(20);default:null"`
+	Purpose         string `json:"purpose,omitempty" gorm:"type:varchar(16);default:null"`
+	LibraryCategory string `json:"library_category,omitempty" gorm:"type:varchar(20);default:null"`
+	// SourceRemovedAt 仅移除上传/生成记录，不能用 DeletedAt 表示，否则画布和任务将无法按 ID 读取。
+	SourceRemovedAt  int64  `json:"source_removed_at,omitempty" gorm:"index;default:null"`
 	RecycleAfter     int64  `json:"-" gorm:"index;default:null"`
 	MediaPurgeProof  string `json:"-" gorm:"type:char(64);default:null"`
 	MediaReviewedAt  int64  `json:"-" gorm:"default:null"`
@@ -190,25 +192,13 @@ func GetUserAsset(userId, id int) (*Asset, error) {
 	return a, nil
 }
 
-// 资产在团队中可共同浏览，改名、查看引用、移入回收站等操作只允许本人。
+// 资产在团队中可共同浏览，改名、查看引用、移除记录等操作只允许本人。
 func ownedSpaceAssets(userId, teamId int) *gorm.DB {
 	return DB.Model(&Asset{}).Where("user_id = ? AND team_id = ?", userId, teamId)
 }
 
 func RequireOwnedSpaceAsset(userId, teamId, id int) error {
 	return wrapNotFound(ownedSpaceAssets(userId, teamId).Select("id").First(&Asset{}, id).Error)
-}
-
-func GetOwnedSpaceAssets(userId, teamId int, ids []int) (map[int]*Asset, error) {
-	var rows []*Asset
-	if err := ownedSpaceAssets(userId, teamId).Select("id, name").Where("id IN ?", ids).Find(&rows).Error; err != nil {
-		return nil, err
-	}
-	out := make(map[int]*Asset, len(rows))
-	for _, row := range rows {
-		out[row.Id] = row
-	}
-	return out, nil
 }
 
 func RenameAsset(userId, teamId, id int, name string) error {
@@ -267,15 +257,10 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 		if filter.LibraryCategory != "" {
 			query = query.Where("library_category = ?", filter.LibraryCategory)
 		}
-	} else if sources := LibrarySources(filter.Source); sources != nil {
-		query = query.Where("source IN ?", sources)
-		if filter.Source == AssetSourceUpload {
-			query = query.Where("COALESCE(purpose, '') NOT IN ('project','auxiliary')")
-		}
 	} else if filter.Source != "" {
-		query = query.Where("source = ? AND COALESCE(purpose, '') NOT IN ('project','auxiliary')", filter.Source)
+		query = assetSourceRows(query, filter.Source)
 	} else {
-		query = visibleAssets(query)
+		query = favoriteAssets(query)
 	}
 	if filter.Keyword != "" {
 		like := "%" + filter.Keyword + "%"
@@ -311,7 +296,7 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	return list, total, err
 }
 
-// DeleteUserAsset 内部任务与单个用户删除共用同一套引用保护。
+// DeleteUserAsset 兼容旧软删除的引用保护。前台移除记录由 RemoveAssetRecords 处理。
 func DeleteUserAsset(userId, teamId, id int) error {
 	if userId <= 0 {
 		return ErrNotFound
@@ -321,7 +306,7 @@ func DeleteUserAsset(userId, teamId, id int) error {
 
 // ===== 管理端 =====
 
-// GetAssetsAdmin 管理端列表；trashed: "" 全部 / "1" 正常 / "2" 回收站。
+// GetAssetsAdmin 管理端列表，兼容旧状态筛选（1 正常，2 历史软删除）。
 func GetAssetsAdmin(filter AssetFilter, trashed string, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
 	query := DB.Unscoped().Model(&Asset{})
 	switch trashed {
@@ -364,21 +349,7 @@ func GetAssetByIdUnscoped(id int) (*Asset, error) {
 // AdminTrashAsset 管理员同样不能强制移除仍有旧业务依赖的记录。
 func AdminTrashAsset(id int) error { return trashOneAsset(0, 0, id) }
 
-// AdminRestoreAsset 管理端恢复。
-func AdminRestoreAsset(id int) error {
-	result := DB.Unscoped().Model(&Asset{}).Where("id = ? AND deleted_at IS NOT NULL", id).Update("deleted_at", nil)
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-func AdminDeleteAsset(id int) error { return ErrPurgePaused }
-
-// GetUserTrashAssets 已收录加工素材显式删除后也能找回。
+// GetUserTrashAssets 仅查询历史软删除记录，不包含已移除的来源记录。
 func GetUserTrashAssets(userId, teamId int, source string, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
 	query := visibleAssets(ownedSpaceAssets(userId, teamId).Unscoped().Where("deleted_at IS NOT NULL"))
 	if source == AssetLibrary {
@@ -398,17 +369,6 @@ func GetUserTrashAssets(userId, teamId int, source string, pageInfo *common.Page
 	return list, total, err
 }
 
-// PurgeUserAsset 保留原有归属和回收站校验。兼容期只读，不移除资产行或返回可删文件。
-func PurgeUserAsset(userId, teamId, id int) (string, error) {
-	var asset Asset
-	err := visibleAssets(ownedSpaceAssets(userId, teamId).Unscoped().Select("id").
-		Where("id = ? AND deleted_at IS NOT NULL", id)).First(&asset).Error
-	if err != nil {
-		return "", wrapNotFound(err)
-	}
-	return "", ErrPurgePaused
-}
-
 // RestoreAsset 用户恢复资产。
 func RestoreAsset(userId, teamId, id int) error {
 	result := ownedSpaceAssets(userId, teamId).Unscoped().Where("id = ? AND deleted_at IS NOT NULL", id).Update("deleted_at", nil)
@@ -420,8 +380,6 @@ func RestoreAsset(userId, teamId, id int) error {
 	}
 	return nil
 }
-
-func PurgeTrashedAssetsBefore(cutoff int64) ([]string, error) { return nil, ErrPurgePaused }
 
 // assetUrlStillReferenced 除 exceptId 外是否还有资产行用着这个地址。
 // 回收站里的行也算：它还能被恢复，文件删了恢复回来就是裂图。

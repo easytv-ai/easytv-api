@@ -55,8 +55,6 @@ func SetAdminRouter(router *gin.Engine) {
 		adminRouter.GET("/asset/reconciliation", controller.AdminStorageReconciliation)
 		adminRouter.GET("/asset/storage-activity", controller.AdminStorageActivity)
 		adminRouter.POST("/asset/storage-activity/retry", controller.AdminRetryStorageActivity)
-		adminRouter.PUT("/asset/:id/status", controller.AdminSetAssetStatus)
-		adminRouter.DELETE("/asset/:id", controller.AdminDeleteAsset)
 
 		// 创作域：任务
 		adminRouter.GET("/task", controller.AdminGetTasks)

@@ -303,64 +303,25 @@ func AdminGetAssets(c *gin.Context) {
 	items := make([]gin.H, 0, len(list))
 	for _, a := range list {
 		items = append(items, gin.H{
-			"id":         a.Id,
-			"user_id":    a.UserId,
-			"owner_name": names[a.UserId],
-			"project_id": a.ProjectId,
-			"type":       a.Type,
-			"name":       a.Name,
-			"url":        a.Url,
-			"cover_url":  a.CoverUrl,
-			"mime":       a.Mime,
-			"size":       a.Size,
-			"source":     a.Source,
-			"task_id":    a.TaskId,
-			"status":     trashedStatus(a.DeletedAt.Valid),
-			"created_at": a.CreatedAt,
+			"id":                a.Id,
+			"user_id":           a.UserId,
+			"owner_name":        names[a.UserId],
+			"project_id":        a.ProjectId,
+			"type":              a.Type,
+			"name":              a.Name,
+			"url":               a.Url,
+			"cover_url":         a.CoverUrl,
+			"mime":              a.Mime,
+			"size":              a.Size,
+			"source":            a.Source,
+			"source_removed_at": a.SourceRemovedAt,
+			"library_category":  a.LibraryCategory,
+			"task_id":           a.TaskId,
+			"status":            trashedStatus(a.DeletedAt.Valid),
+			"created_at":        a.CreatedAt,
 		})
 	}
 	pagedResponse(c, items, total)
-}
-
-// AdminSetAssetStatus 移入回收站 / 恢复（PUT /admin/asset/:id/status {status:1|2}）。
-func AdminSetAssetStatus(c *gin.Context) {
-	id := paramInt(c, "id")
-	if id == 0 {
-		common.ApiErrorMsg(c, "无效的资产 ID")
-		return
-	}
-	var req struct {
-		Status int `json:"status"`
-	}
-	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
-		common.ApiErrorMsg(c, "无效的参数")
-		return
-	}
-	var err error
-	switch req.Status {
-	case 1:
-		err = service.RestoreLibraryAsset(0, 0, id, true)
-	case 2:
-		err = model.AdminTrashAsset(id)
-	default:
-		common.ApiErrorMsg(c, "无效的状态")
-		return
-	}
-	if err != nil {
-		respondModelError(c, err, "更新失败")
-		return
-	}
-	common.ApiSuccess(c, nil)
-}
-
-// AdminDeleteAsset 保留旧接口，保护期拒绝物理删除。
-func AdminDeleteAsset(c *gin.Context) {
-	id := paramInt(c, "id")
-	if id == 0 {
-		common.ApiErrorMsg(c, "无效的资产 ID")
-		return
-	}
-	respondModelError(c, model.ErrPurgePaused, "删除失败")
 }
 
 // ----- 任务 -----

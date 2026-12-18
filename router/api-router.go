@@ -179,12 +179,10 @@ func SetApiRouter(router *gin.Engine) {
 
 				// 资产
 				selfRoute.GET("/asset", controller.GetMyAssets)
-				selfRoute.GET("/asset/trash", controller.GetMyTrashAssets)
 				selfRoute.GET("/asset/storage-summary", controller.AssetStorageSummary)
-				selfRoute.POST("/asset/delete-preview", controller.PreviewAssetTrash)
 				selfRoute.POST("/asset/upload", controller.UploadAsset)
 				selfRoute.POST("/asset/import", controller.ImportMyAssets) // 跨空间引入（API.md 36.1）
-				selfRoute.POST("/asset/delete", controller.TrashMyAssets)  // 多选进回收站
+				selfRoute.POST("/asset/remove", controller.RemoveMyAssets)
 				selfRoute.GET("/asset/:id", controller.GetMyAsset)
 				selfRoute.PUT("/asset/:id", controller.RenameMyAsset)
 				selfRoute.PUT("/asset/:id/library", controller.SetMyAssetLibrary)
@@ -192,10 +190,6 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/asset/:id/refs", controller.GetMyAssetRefs)
 				selfRoute.POST("/asset/:id/extend", middleware.UserCriticalRateLimit("task"), controller.ExtendMyAsset)
 				selfRoute.POST("/asset/:id/upscale", middleware.UserCriticalRateLimit("task"), controller.UpscaleMyTask)
-				selfRoute.POST("/asset/:id/restore", controller.RestoreMyAsset)
-				selfRoute.DELETE("/asset/:id/purge", controller.PurgeMyAsset)
-				selfRoute.POST("/asset/batch-purge", controller.BatchPurgeMyAssets)
-				selfRoute.DELETE("/asset/:id", controller.DeleteMyAsset)
 
 				// 生成任务
 				selfRoute.POST("/task", middleware.UserCriticalRateLimit("task"), controller.GuardClientChatFree(), controller.CreateTask)

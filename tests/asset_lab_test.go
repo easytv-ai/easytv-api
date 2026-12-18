@@ -8,6 +8,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"net/textproto"
 	"os"
 	"path/filepath"
@@ -16,11 +17,13 @@ import (
 	"testing"
 	"time"
 
+	"easytv-api/service/providers"
+
 	"github.com/joho/godotenv"
 )
 
 // Opt in only for the dedicated local lab account and database. All forms
-// operate on fresh fixtures. Purge testing additionally requires a dedicated opt-in.
+// operate on fresh fixtures. Project purging additionally requires a dedicated opt-in.
 func TestAssetLabHTTP(t *testing.T) {
 	dir := os.Getenv("EASYTV_ASSET_LAB")
 	if dir == "" {
@@ -28,7 +31,9 @@ func TestAssetLabHTTP(t *testing.T) {
 	}
 	cfg, err := godotenv.Read(filepath.Join(dir, "lab.env"))
 	upgrade := strings.Contains(cfg["SQL_DSN"], "@tcp(127.0.0.1:19386)/easytv_asset_lab?") && cfg["ROOT_USERNAME"] == "audit@demo.test"
-	if err != nil || (!upgrade && (!strings.Contains(cfg["SQL_DSN"], "@tcp(127.0.0.1:33378)/easytv_asset_lab?") || cfg["ROOT_USERNAME"] != "labadmin")) {
+	fresh := cfg["ROOT_USERNAME"] == "labadmin" && (strings.Contains(cfg["SQL_DSN"], "@tcp(127.0.0.1:33378)/easytv_asset_lab?") ||
+		strings.Contains(cfg["SQL_DSN"], "@tcp(127.0.0.1:33379)/easytv_asset_lab?"))
+	if err != nil || (!upgrade && !fresh) {
 		t.Fatal("invalid lab configuration")
 	}
 	if cfg["UPLOAD_BASE_URL"] != "" {
@@ -139,6 +144,35 @@ func TestAssetLabHTTP(t *testing.T) {
 	conflict[len(conflict)-1] ^= 1
 	call(u, "POST", "/user/asset/upload", conflict, false, key)
 	t.Log("passed idempotent upload and conflicting retry")
+	remove := func(scope string, ids ...any) {
+		t.Helper()
+		result := call(u, "POST", "/user/asset/remove", obj{"scope": scope, "ids": ids}, true)
+		removed := result["removed"].([]any)
+		if len(removed) != len(ids) || len(result["missing"].([]any)) != 0 {
+			t.Fatalf("unexpected %s removal: %v", scope, result)
+		}
+		for i, id := range ids {
+			if removed[i] != id {
+				t.Fatalf("unexpected %s id: got %v, want %v", scope, removed[i], id)
+			}
+		}
+	}
+	lookup := func(query string, asset obj, expected bool) {
+		t.Helper()
+		res := call(u, "GET", "/user/asset?page=1&page_size=100"+query, nil, true)
+		rows, _ := res["items"].([]any)
+		for _, row := range rows {
+			if row.(obj)["id"] == asset["id"] {
+				if !expected {
+					t.Fatalf("hidden file appeared in %s", query)
+				}
+				return
+			}
+		}
+		if expected {
+			t.Fatalf("file missing in %s", query)
+		}
+	}
 	{
 		mediaKey := "crop-" + suffix
 		crop := call(u, "POST", "/user/asset/upload", raw, true, mediaKey, "media")
@@ -146,22 +180,6 @@ func TestAssetLabHTTP(t *testing.T) {
 		call(u, "POST", "/user/asset/upload", raw, false, mediaKey, "auxiliary")
 		if crop["source"] != "media" || aux["purpose"] != "auxiliary" {
 			t.Fatal("upload purpose missing")
-		}
-		lookup := func(query string, asset obj, expected bool) {
-			t.Helper()
-			res := call(u, "GET", "/user/asset?page=1&page_size=100"+query, nil, true)
-			rows, _ := res["items"].([]any)
-			for _, row := range rows {
-				if row.(obj)["id"] == asset["id"] {
-					if !expected {
-						t.Fatalf("hidden file appeared in %s", query)
-					}
-					return
-				}
-			}
-			if expected {
-				t.Fatalf("file missing in %s", query)
-			}
 		}
 		lookup("", crop, false)
 		lookup("", aux, false)
@@ -194,7 +212,6 @@ func TestAssetLabHTTP(t *testing.T) {
 		}
 		t.Log("passed library opt-in, filters, auxiliary isolation, retry and revision checks")
 	}
-	ref := fmt.Sprint(cover["id"])
 	title := "本地验证 " + suffix
 	video, err := os.ReadFile(os.Getenv("EASYTV_ASSET_LAB_CLIP"))
 	if err != nil {
@@ -202,7 +219,7 @@ func TestAssetLabHTTP(t *testing.T) {
 	}
 	asset := call(u, "POST", "/user/asset/upload", video, true)
 	// Reject stale local storage settings before creating a submission in the plaza.
-	checkBytes := func(url any, want []byte) {
+	checkBytes := func(url any, want []byte) []byte {
 		t.Helper()
 		path := fmt.Sprint(url)
 		if !strings.HasPrefix(path, "/upload/") {
@@ -217,44 +234,73 @@ func TestAssetLabHTTP(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("media readback failed, HTTP %d", resp.StatusCode)
 		}
+		return got
 	}
 	checkBytes(cover["url"], raw)
 	checkBytes(asset["url"], video)
+	{
+		// Only remove records created here. Both views point to the same asset ID.
+		source := call(u, "POST", "/user/asset/upload", raw, true, "reference-"+suffix)
+		id := source["id"]
+		assetPath := "/user/asset/" + fmt.Sprint(id)
+		save := obj{"category": "scene", "previous_category": ""}
+		call(u, "PUT", assetPath+"/library", save, true)
+		node := obj{"kind": "image", "assetId": id, "content": source["url"]}
+		graph := obj{"nodes": []obj{{"id": "ref", "data": node}}, "edges": []any{}}
+		canvas := call(u, "POST", "/user/canvas", obj{"name": "引用验证 " + suffix, "graph": graph}, true)
+		canvasPath := "/user/canvas/" + fmt.Sprint(canvas["id"])
+		reopen := func() obj {
+			t.Helper()
+			view := call(u, "GET", canvasPath, nil, true)
+			data := view["graph"].(obj)["nodes"].([]any)[0].(obj)["data"].(obj)
+			if data["assetId"] != id || data["content"] != source["url"] {
+				t.Fatal("canvas lost its reference after removal")
+			}
+			return data
+		}
+		remove("library", id)
+		lookup("", source, false)
+		lookup("&source=upload", source, true)
+		reopen()
+		call(u, "PUT", assetPath+"/library", save, true)
+		res := call(admin, "POST", "/user/asset/remove", obj{"scope": "upload", "ids": []any{id}}, true)
+		if len(res["removed"].([]any)) != 0 || len(res["missing"].([]any)) != 1 {
+			t.Fatal("foreign source removal did not respect ownership", res)
+		}
+		remove("upload", id)
+		lookup("&source=upload", source, false)
+		lookup("", source, true)
+		remove("library", id)
+		lookup("", source, false)
+		lookup("&source=upload", source, false)
+		reopen()
+		node["prompt"] = "重新使用原图"
+		call(u, "PUT", canvasPath, obj{"graph": graph, "version": canvas["version"], "snapshot": true}, true)
+		call(u, "DELETE", canvasPath, nil, true)
+		call(u, "GET", canvasPath, nil, false)
+		call(u, "POST", canvasPath+"/restore", nil, true)
+		data := reopen()
+		if data["prompt"] != node["prompt"] {
+			t.Fatal("canvas edit missing after restore")
+		}
+		// Lab servers disable model registration. Resolve the persisted input using
+		// the authenticated asset endpoint, then send its bytes only to a local fake.
+		input := call(u, "GET", "/user/asset/"+fmt.Sprint(data["assetId"]), nil, true)
+		if input["url"] != data["content"] {
+			t.Fatal("restored canvas resolves to a different file")
+		}
+		checkLabImageEdit(t, checkBytes(input["url"], raw), data["prompt"].(string))
+		lookup("&source=upload", source, false)
+		t.Log("passed independent source/library removal, canvas save, restore and reference readback")
+	}
 	if os.Getenv("EASYTV_LAB_PURGE") == "fresh-fixtures-only" {
-		// Never select an existing item from a listing. Only target files created here.
-		fresh := call(u, "POST", "/user/asset/upload", raw, true, "purge-"+suffix)
-		checkBytes(fresh["url"], raw)
-		ids := obj{"ids": []any{fresh["id"]}}
-		freshPath := "/user/asset/" + fmt.Sprint(fresh["id"])
-		call(u, "DELETE", freshPath+"/purge", nil, false)
-		call(u, "POST", "/user/asset/delete", ids, true)
-		call(admin, "DELETE", freshPath+"/purge", nil, false)
-		result := call(u, "POST", "/user/asset/batch-purge", ids, true)
-		if len(result["purged"].([]any)) != 1 || len(result["queued"].([]any)) != 1 {
-			t.Fatal("exclusive file not queued for deletion")
-		}
-		for i := 0; ; i++ {
-			resp, err := client.Get(host + fmt.Sprint(fresh["url"]))
-			if err != nil {
-				t.Fatal(err)
-			}
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusNotFound {
-				break
-			}
-			if i >= 50 {
-				t.Fatal("asset file was not removed")
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		call(u, "POST", freshPath+"/restore", nil, false)
 		p := call(u, "POST", "/user/project", obj{"name": "purge-" + suffix}, true)
 		projectPath := "/user/project/" + fmt.Sprint(p["id"])
 		call(u, "POST", "/user/canvas", obj{"project_id": p["id"], "name": "purge-test", "graph": obj{"nodes": []any{}, "edges": []any{}}}, true)
 		call(u, "DELETE", projectPath, nil, true)
 		call(u, "DELETE", projectPath+"/purge", nil, true)
 		call(u, "POST", projectPath+"/restore", nil, false)
-		t.Log("passed physical removal, owner isolation and project purge")
+		t.Log("passed project purge")
 	}
 	skill := call(u, "POST", "/user/skill", obj{"title": title, "guide": "生成分镜示例", "cover_url": cover["url"], "video_asset_id": asset["id"]}, true)
 	id := fmt.Sprint(skill["id"])
@@ -284,11 +330,8 @@ func TestAssetLabHTTP(t *testing.T) {
 	token = reviewToken()
 	call(u, "PUT", skillPath, obj{"title": "尝试直接覆盖"}, false)
 	call(u, "PUT", skillPath, obj{"title": "独立草稿 " + suffix, "save_as_draft": true}, true)
-	preview := call(u, "POST", "/user/asset/delete-preview", obj{"ids": []any{cover["id"]}}, true)
-	if preview["releasable_bytes"] != float64(0) || len(preview["trashed"].([]any)) != 1 {
-		t.Fatal("unexpected impact", preview)
-	}
-	call(u, "POST", "/user/asset/delete", obj{"ids": []any{cover["id"]}}, true)
+	call(u, "PUT", "/user/asset/"+fmt.Sprint(cover["id"])+"/library", obj{"category": "scene", "previous_category": ""}, true)
+	remove("library", cover["id"])
 	call(admin, "PUT", "/admin/skill/"+id+"/review", obj{"action": "approve", "review_token": token}, true)
 	current := call(nil, "GET", "/skill/"+id, nil, true)
 	if current["title"] != title || current["cover_url"] != cover["url"] {
@@ -298,11 +341,9 @@ func TestAssetLabHTTP(t *testing.T) {
 	if call(u, "GET", skillPath, nil, true)["title"] != "独立草稿 "+suffix {
 		t.Fatal("draft lost on approval")
 	}
-	call(u, "POST", "/user/asset/"+ref+"/restore", nil, true)
-	removed := call(u, "POST", "/user/asset/delete", obj{"ids": []any{cover["id"], asset["id"]}}, true)
-	if len(removed["trashed"].([]any)) != 2 {
-		t.Fatal("post-approval library cleanup blocked", removed)
-	}
+	remove("upload", cover["id"], asset["id"])
+	lookup("&source=upload", cover, false)
+	lookup("&source=upload", asset, false)
 	published := call(nil, "GET", "/skill/"+id, nil, true)
 	checkBytes(published["cover_url"], raw)
 	checkBytes(published["video_url"], video)
@@ -340,9 +381,7 @@ func TestAssetLabHTTP(t *testing.T) {
 	call(admin, "PUT", "/admin/skill/"+id+"/review", obj{"action": "unpublish"}, false)
 	call(admin, "PUT", "/admin/skill/"+id+"/review", obj{"action": "unpublish", "published_version_id": previousLive, "pending_version_id": 0}, false)
 	call(u, "POST", unpublish(previousLive), nil, false)
-	call(u, "POST", "/user/asset/"+ref+"/restore", nil, true)
-	call(u, "POST", "/user/asset/"+fmt.Sprint(asset["id"])+"/restore", nil, true)
-	t.Log("passed post-approval trash of cover and example video, both files identical")
+	t.Log("passed post-approval removal of cover and example video, both files identical")
 	call(u, "POST", skillPath+"/withdraw?target=published", nil, false)
 	call(u, "POST", unpublish(updated["published_version_id"]), nil, true)
 	call(nil, "GET", "/skill/"+id, nil, false)
@@ -358,30 +397,24 @@ func TestAssetLabHTTP(t *testing.T) {
 		sharedID := fmt.Sprint(shared["id"])
 		call(u, "POST", "/user/skill/"+sharedID+"/submit", nil, true)
 		call(admin, "PUT", "/admin/skill/"+sharedID+"/review", obj{"action": "approve", "review_token": reviewTokenFor(shared["id"])}, true)
-		call(u, "POST", "/user/asset/delete", obj{"ids": []any{img["id"]}}, true)
-		result := call(u, "DELETE", "/user/asset/"+fmt.Sprint(img["id"])+"/purge", nil, true)
-		if len(result["retained"].([]any)) != 1 || len(result["queued"].([]any)) != 0 {
-			t.Fatal("published cover was not retained")
-		}
+		remove("upload", img["id"])
+		lookup("&source=upload", img, false)
 		live := call(nil, "GET", "/skill/"+sharedID, nil, true)
 		if live["cover_url"] != img["url"] {
 			t.Fatal("published cover URL changed")
 		}
 		checkBytes(live["cover_url"], raw)
 		call(u, "POST", "/user/skill/"+sharedID+"/withdraw?target=published&published_version_id="+fmt.Sprint(live["published_version_id"])+"&pending_version_id=0", nil, true)
-		t.Log("passed published cover byte comparison after permanent library removal")
+		t.Log("passed published cover byte comparison after upload record removal")
 	}
-	t.Log("passed legacy URL, stale approval, pending media trash, byte comparison, independent draft, restore and unpublish")
+	t.Log("passed legacy URL, stale approval, pending media removal, byte comparison, independent draft and unpublish")
 	project := call(u, "POST", "/user/project", obj{"name": "本地测试 " + suffix}, true)
 	cv := call(u, "POST", "/user/canvas", obj{"name": "验证画布", "project_id": project["id"], "graph": obj{"nodes": []obj{{"id": "n1", "data": obj{"kind": "image", "prompt": "旧内容", "assetId": cover["id"], "content": cover["url"]}}}, "edges": []any{}}}, true)
 	work := call(u, "POST", "/user/work", obj{"title": title, "asset_id": asset["id"], "cover_asset_id": cover["id"], "project_id": project["id"], "canvas_id": cv["id"], "show_process": true, "open_source": 1}, true)
 	path := "/work/" + fmt.Sprint(work["id"])
 	before := call(nil, "GET", path+"/process", nil, true)
-	check := call(u, "POST", "/user/asset/delete-preview", obj{"ids": []any{cover["id"], asset["id"]}}, true)
-	if len(check["protected"].([]any)) != 2 {
-		t.Fatal("protection missed", check)
-	}
-	call(u, "DELETE", "/user/asset/"+ref+"?force=1", nil, false)
+	lookup("&source=upload", cover, false)
+	lookup("&source=upload", asset, false)
 	call(u, "PUT", "/user/canvas/"+fmt.Sprint(cv["id"]), obj{"graph": obj{"nodes": []any{}, "edges": []any{}}, "version": cv["version"]}, true)
 	after := call(nil, "GET", path+"/process", nil, true)
 	a, _ := json.Marshal(before)
@@ -408,11 +441,41 @@ func TestAssetLabHTTP(t *testing.T) {
 	call(u, "PUT", "/user"+path, obj{"status": 2}, true)
 	call(nil, "GET", path+"/process", nil, false)
 	call(u, "POST", "/user"+path+"/clone", nil, false)
-	t.Log("passed force guard, process and clone after source edit, project trash, restore and unlisting")
+	t.Log("passed process and clone after source edit, project trash, restore and unlisting")
 	summary := call(u, "GET", "/user/asset/storage-summary", nil, true)
 	if summary["tracked_bytes"].(float64) < float64(len(video)+len(raw)) {
 		t.Fatal("insufficient tracked bytes", summary)
 	}
 	report := call(admin, "GET", "/admin/asset/reconciliation?page=1&page_size=20", nil, true)
 	t.Logf("tracked=%v unresolved=%v unverified=%v", summary["tracked_bytes"], report["unresolved"], report["unverified"])
+}
+
+func checkLabImageEdit(t *testing.T, data []byte, prompt string) {
+	t.Helper()
+	const output = "bGFi"
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/images/edits" {
+			http.NotFound(w, r)
+			return
+		}
+		file, _, err := r.FormFile("image")
+		if err != nil {
+			http.Error(w, "missing reference", http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
+		got, err := io.ReadAll(file)
+		if err != nil || !bytes.Equal(got, data) || r.FormValue("prompt") != prompt {
+			http.Error(w, "invalid reference", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"data":[{"b64_json":"%s"}]}`, output)
+	}))
+	defer gateway.Close()
+	p := providers.NewEasyAPIProvider(gateway.URL, "lab-only", nil)
+	_, b64, err := p.EditImage("gpt-image-1", prompt, "1024x1024", "", []providers.ImageFile{{Name: "ref.png", Data: data}}, nil, nil)
+	if err != nil || b64 != output {
+		t.Fatalf("lab image edit did not consume the restored canvas reference: %v", err)
+	}
 }

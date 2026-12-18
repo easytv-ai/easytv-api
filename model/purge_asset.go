@@ -76,6 +76,7 @@ type purgeMode uint8
 const (
 	purgeManual purgeMode = iota
 	purgeExpiredTrash
+	purgeRemovedSource
 	purgeMedia
 	reviewMedia
 )
@@ -119,13 +120,18 @@ func purgeAssets(ctx context.Context, userID, teamID int, ids []int, mode purgeM
 			}
 		}
 		var assets []Asset
-		q := tx.Unscoped().Clauses(lock).Where("user_id=? AND team_id=? AND id IN ? AND deleted_at IS NOT NULL", userID, teamID, ids)
+		q := tx.Unscoped().Clauses(lock).Where("user_id=? AND team_id=? AND id IN ?", userID, teamID, ids)
+		if mode != purgeRemovedSource {
+			q = q.Where("deleted_at IS NOT NULL")
+		}
 		now := time.Now()
 		switch mode {
 		case purgeManual:
 			q = visibleAssets(q)
 		case purgeExpiredTrash:
 			q = expiredTrash(visibleAssets(q), now)
+		case purgeRemovedSource:
+			q = expiredRemovedSources(q, now)
 		case purgeMedia:
 			q = expiredMedia(q, now)
 		case reviewMedia:
@@ -257,7 +263,13 @@ func purgeAssets(ctx context.Context, userID, teamID int, ids []int, mode purgeM
 				return err
 			}
 		}
-		res := tx.Unscoped().Where("id IN ? AND deleted_at IS NOT NULL AND user_id=? AND team_id=?", result.Purged, userID, teamID).Delete(&Asset{})
+		remove := tx.Unscoped()
+		if mode == purgeRemovedSource {
+			remove = expiredRemovedSources(remove, now).Where("id IN ? AND user_id=? AND team_id=?", result.Purged, userID, teamID)
+		} else {
+			remove = remove.Where("id IN ? AND deleted_at IS NOT NULL AND user_id=? AND team_id=?", result.Purged, userID, teamID)
+		}
+		res := remove.Delete(&Asset{})
 		if res.Error != nil {
 			return res.Error
 		}
@@ -388,11 +400,30 @@ func changePurgeState(tx *gorm.DB, f StorageFile, next string) error {
 	return nil
 }
 
+// 两处都移除且保护期已满，才进入与旧回收流程相同的文件身份和业务引用核验。
+// 候选查询、持锁复查、最终移除共用条件，重新收录或刚刚取消收录都会阻止本次回收。
+func expiredRemovedSources(tx *gorm.DB, now time.Time) *gorm.DB {
+	return tx.Where("deleted_at IS NULL AND source_removed_at > 0 AND source_removed_at <= ? AND recycle_after > 0 AND recycle_after <= ?",
+		now.Add(-trashRetention).Unix(), now.Unix()).
+		Where("COALESCE(library_category,'') = '' AND COALESCE(purpose,'') = '' AND source IN ?",
+			[]string{AssetSourceUpload, AssetSourceImport, AssetSourceGenerated, AssetSourceCompose})
+}
+
+func PurgeRemovedAssetSources(ctx context.Context, after int, canRemove func(StorageFile) bool) (int, error) {
+	q := expiredRemovedSources(DB.WithContext(ctx).Where("id>?", after), time.Now())
+	return purgeAssetPage(ctx, q, after, purgeRemovedSource, canRemove)
+}
+
 // 限量、按 ID 前进，避免受保护的条目长期占满第一页。用户原有回收站没有过期凭证。
 func PurgeExpiredUserTrash(ctx context.Context, after int, canRemove func(StorageFile) bool) (int, error) {
+	q := expiredTrash(visibleAssets(DB.WithContext(ctx).Unscoped().Where("id>?", after)), time.Now())
+	return purgeAssetPage(ctx, q, after, purgeExpiredTrash, canRemove)
+}
+
+func purgeAssetPage(ctx context.Context, q *gorm.DB, after int, mode purgeMode, canRemove func(StorageFile) bool) (int, error) {
 	const limit = 32
 	var assets []Asset
-	if err := expiredTrash(visibleAssets(DB.WithContext(ctx).Unscoped().Where("id>?", after)), time.Now()).Select("id,user_id,team_id").Order("id").Limit(limit).Find(&assets).Error; err != nil {
+	if err := q.Select("id,user_id,team_id").Order("id").Limit(limit).Find(&assets).Error; err != nil {
 		return after, err
 	}
 	groups := map[[2]int][]int{}
@@ -402,7 +433,7 @@ func PurgeExpiredUserTrash(ctx context.Context, after int, canRemove func(Storag
 	}
 	var failure error
 	for scope, ids := range groups {
-		if _, err := PurgeUserAssets(ctx, scope[0], scope[1], ids, true, canRemove); err != nil && !errors.Is(err, ErrNotFound) {
+		if _, err := purgeAssets(ctx, scope[0], scope[1], ids, mode, canRemove); err != nil && !errors.Is(err, ErrNotFound) {
 			failure = err
 		}
 	}

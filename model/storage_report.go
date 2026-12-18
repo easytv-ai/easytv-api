@@ -1,56 +1,11 @@
 package model
 
 import (
-	"errors"
 	"time"
 
 	"easytv-api/common"
 	"gorm.io/gorm"
 )
-
-type AssetImpact struct {
-	*AssetTrashResult
-	LegacyBytes     int64 `json:"legacy_bytes"`
-	RetainedBytes   int64 `json:"retained_bytes"`
-	UnresolvedCount int64 `json:"unresolved_count"`
-	ReleasableBytes int64 `json:"releasable_bytes"`
-}
-
-// Size describes logical rows. No promise of reclaiming shared or historical
-// files is made while physical collection is disabled.
-func PreviewAssetImpact(userId, teamId int, ids []int) (*AssetImpact, error) {
-	result, err := PreviewUserAssets(userId, teamId, ids)
-	if err != nil {
-		return nil, err
-	}
-	info := &AssetImpact{AssetTrashResult: result}
-	owned := append(append([]int{}, result.Trashed...), result.Protected...)
-	if len(owned) == 0 {
-		return info, nil
-	}
-	var rows []Asset
-	err = ownedSpaceAssets(userId, teamId).Select("id", "size", "file_id").Where("id IN ?", owned).Find(&rows).Error
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) != len(owned) {
-		return nil, errors.New("asset selection changed")
-	}
-	locked := map[int]bool{}
-	for _, id := range result.Protected {
-		locked[id] = true
-	}
-	for _, a := range rows {
-		info.LegacyBytes += a.Size
-		if locked[a.Id] {
-			info.RetainedBytes += a.Size
-		}
-		if a.FileId <= 0 {
-			info.UnresolvedCount++
-		}
-	}
-	return info, nil
-}
 
 type StorageSummary struct {
 	BillableBytes   int64 `json:"billable_bytes"`
@@ -58,7 +13,6 @@ type StorageSummary struct {
 	AuxiliaryBytes  int64 `json:"auxiliary_bytes"`
 	LegacyBytes     int64 `json:"legacy_bytes"`
 	TrackedBytes    int64 `json:"tracked_bytes"`
-	TrashBytes      int64 `json:"trash_bytes"`
 	UnresolvedCount int64 `json:"unresolved_count"`
 	ProtectedCount  int64 `json:"protected_count"`
 }
@@ -84,7 +38,6 @@ func SpaceStorage(userId, teamId int) (StorageSummary, error) {
 	err := DB.Table("(?) summary", groups).Select(`COALESCE(SUM(raw_size),0) AS legacy_bytes,
  COALESCE(SUM(project_size),0) AS project_bytes,COALESCE(SUM(auxiliary_size),0) AS auxiliary_bytes,
  COALESCE(SUM(IF(live=1,file_size,0)),0) AS tracked_bytes,
- COALESCE(SUM(IF(live=0,file_size,0)),0) AS trash_bytes,
  COALESCE(SUM(missing),0) AS unresolved_count,COALESCE(SUM(protected_rows),0) AS protected_count`).Scan(&info).Error
 	info.BillableBytes = info.LegacyBytes - info.ProjectBytes - info.AuxiliaryBytes
 	return info, err

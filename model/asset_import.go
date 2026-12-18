@@ -135,7 +135,8 @@ func ImportedAssetIds(tx *gorm.DB, userId, teamId int, origins []int) (map[int]i
 	if len(origins) == 0 {
 		return existing, nil
 	}
-	query := tx.Select("id", "import_from").Where("source = ? AND import_from IN ? AND team_id = ?", AssetSourceImport, origins, teamId)
+	query := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "import_from", "source_removed_at").
+		Where("source = ? AND import_from IN ? AND team_id = ?", AssetSourceImport, origins, teamId)
 	if teamId == 0 {
 		query = query.Where("user_id = ?", userId)
 	}
@@ -143,10 +144,14 @@ func ImportedAssetIds(tx *gorm.DB, userId, teamId int, origins []int) (map[int]i
 	if err := query.Order("id").Find(&rows).Error; err != nil {
 		return nil, err
 	}
+	var reused []int
 	for _, row := range rows {
 		if existing[row.ImportFrom] == 0 {
 			existing[row.ImportFrom] = row.Id
+			if row.SourceRemovedAt > 0 {
+				reused = append(reused, row.Id)
+			}
 		}
 	}
-	return existing, nil
+	return existing, HoldRemovedSources(tx, reused)
 }

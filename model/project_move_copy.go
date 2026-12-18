@@ -41,7 +41,7 @@ func (s *projectMoveScan) importCurrent(tx *gorm.DB) (map[int]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	existing, err := ImportedAssetIds(tx.Clauses(clause.Locking{Strength: "UPDATE"}), p.UserId, s.target, ids)
+	existing, err := ImportedAssetIds(tx, p.UserId, s.target, ids)
 	if err != nil {
 		return nil, err
 	}

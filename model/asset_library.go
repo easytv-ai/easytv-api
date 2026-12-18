@@ -50,9 +50,39 @@ func (filter AssetFilter) IsLibrary() bool {
 	return filter.Source == AssetLibrary || (filter.Source == "" && !filter.Favorite)
 }
 
-// 收藏和回收站共用同一可见性条件，兼容未写用途的旧记录。
+// 旧数据的内部清理仍按原有用途判断，不依赖前台列表是否显示。
 func visibleAssets(db *gorm.DB) *gorm.DB {
 	return db.Where("((source <> ? AND COALESCE(purpose,'') <> 'project') OR library_category <> '') AND COALESCE(purpose,'') <> 'auxiliary'", AssetSourceMedia)
+}
+
+// 明确来源的查询（包括 compose/import 等旧客户端精确筛选）共享删除条件。
+func assetSourceRows(db *gorm.DB, source string) *gorm.DB {
+	db = db.Where("source_removed_at IS NULL AND COALESCE(purpose, '') NOT IN ('project','auxiliary')")
+	if sources := LibrarySources(source); sources != nil {
+		return db.Where("source IN ?", sources)
+	}
+	return db.Where("source = ?", source)
+}
+
+func favoriteAssets(db *gorm.DB) *gorm.DB {
+	return visibleAssets(db).Where("(source_removed_at IS NULL OR library_category <> '')")
+}
+
+func lockAssetEditor(tx *gorm.DB, userID, teamID int) error {
+	if teamID == 0 {
+		return nil
+	}
+	member, err := LockTeamMembership(tx, teamID, userID)
+	if errors.Is(err, ErrNotTeamMember) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if member.EffectivePermission() == TeamPermViewer {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // SetLibraryCategoryTx 只改变当前空间中本人已有的记录，不创建文件或副本。
@@ -61,15 +91,8 @@ func SetLibraryCategoryTx(tx *gorm.DB, userID, teamID, id int, previous, categor
 	if userID <= 0 || teamID < 0 || id <= 0 || (category != "" && !ValidLibraryCategory(category)) {
 		return ErrNotFound
 	}
-	if teamID > 0 {
-		var member TeamMember
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("team_id=? AND user_id=?", teamID, userID).Take(&member).Error
-		if err != nil {
-			return wrapNotFound(err)
-		}
-		if member.EffectivePermission() == TeamPermViewer {
-			return ErrNotFound
-		}
+	if err := lockAssetEditor(tx, userID, teamID); err != nil {
+		return err
 	}
 	var a Asset
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND user_id=? AND team_id=?", id, userID, teamID).Take(&a).Error
@@ -94,8 +117,8 @@ func SetLibraryCategoryTx(tx *gorm.DB, userID, teamID, id int, previous, categor
 		}
 	}
 	fields := map[string]any{"library_category": category}
-	if a.RecycleAfter > 0 && category == "" {
-		fields["recycle_after"] = common.GetTimestamp() + MediaRetentionSeconds
+	if category == "" {
+		fields = unlistLibraryFields(common.GetTimestamp())
 	}
 	return tx.Model(&a).Updates(fields).Error
 }

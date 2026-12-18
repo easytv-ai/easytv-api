@@ -332,29 +332,6 @@ func ToggleAssetFavorite(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{"favorited": favorited})
 }
 
-// DeleteMyAsset 仅将当前空间本人拥有的资产移入回收站。
-func DeleteMyAsset(c *gin.Context) {
-	userId := c.GetInt("id")
-	id := paramInt(c, "id")
-	if id == 0 {
-		common.ApiErrorMsg(c, "无效的资产 ID")
-		return
-	}
-	teamId := teamIdOf(c)
-	if err := model.RequireOwnedSpaceAsset(userId, teamId, id); err != nil {
-		respondModelError(c, err, "查询失败")
-		return
-	}
-	// force 仍可传入，但不能绕过旧业务和新绑定保护。
-	if err := model.DeleteUserAsset(userId, teamId, id); err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	common.ApiSuccess(c, nil)
-}
-
-const assetTrashBatchLimit = 100
-
 // normalizeAssetIds 去掉非法和重复的 id，保持原顺序。
 func normalizeAssetIds(ids []int) []int {
 	seen := make(map[int]struct{}, len(ids))
@@ -372,108 +349,23 @@ func normalizeAssetIds(ids []int) []int {
 	return out
 }
 
-// TrashMyAssets 多选进回收站（POST /user/asset/delete { ids, force }）。
-// 保留 force 参数的兼容性，但有依赖的记录只在 protected 返回 ID，避免暴露其它空间内容。
-func TrashMyAssets(c *gin.Context) {
+// RemoveMyAssets 必须明确指定列表，旧客户端不能凭 ID 同时删掉多个入口。
+func RemoveMyAssets(c *gin.Context) {
 	var req struct {
-		Ids []int `json:"ids"`
+		IDs   []int  `json:"ids"`
+		Scope string `json:"scope"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		common.ApiErrorMsg(c, "无效的参数")
+	if c.ShouldBindJSON(&req) != nil || !model.ValidAssetRemovalScope(req.Scope) ||
+		len(req.IDs) == 0 || len(req.IDs) > model.AssetRemovalLimit || len(normalizeAssetIds(req.IDs)) != len(req.IDs) {
+		common.ApiErrorMsg(c, "请指定资产列表并选择 1 至 100 条不同的记录")
 		return
 	}
-	ids := normalizeAssetIds(req.Ids)
-	if len(ids) == 0 {
-		common.ApiErrorMsg(c, "请选择要删除的素材")
-		return
-	}
-	if len(ids) > assetTrashBatchLimit {
-		common.ApiErrorMsg(c, "一次最多删除 100 条素材")
-		return
-	}
-	userId := c.GetInt("id")
-	teamId := teamIdOf(c)
-	result, err := model.TrashUserAssets(userId, teamId, ids)
+	result, err := model.RemoveAssetRecords(c.GetInt("id"), teamIdOf(c), req.Scope, req.IDs)
 	if err != nil {
-		respondModelError(c, err, "删除失败")
+		respondModelError(c, err, "移除资产记录失败")
 		return
 	}
 	common.ApiSuccess(c, result)
-}
-
-// GetMyTrashAssets 资产回收站（GET /user/asset/trash?source=）。
-func GetMyTrashAssets(c *gin.Context) {
-	list, total, err := model.GetUserTrashAssets(c.GetInt("id"), teamIdOf(c), strings.TrimSpace(c.Query("source")), parsePageInfo(c))
-	if err != nil {
-		respondModelError(c, err, "查询失败")
-		return
-	}
-	pagedResponse(c, list, total)
-}
-
-// PurgeMyAsset 彻底删除当前空间本人的回收站记录。单条拒绝保留明确的失败原因。
-func PurgeMyAsset(c *gin.Context) {
-	id := paramInt(c, "id")
-	if id == 0 {
-		common.ApiErrorMsg(c, "无效的资产 ID")
-		return
-	}
-	if !model.StorageTrackingEnabled(model.DB) {
-		_, err := model.PurgeUserAsset(c.GetInt("id"), teamIdOf(c), id)
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	purgeAssets(c, []int{id}, true)
-}
-
-func BatchPurgeMyAssets(c *gin.Context) {
-	var req struct {
-		IDs []int `json:"ids"`
-	}
-	if c.ShouldBindJSON(&req) != nil || len(req.IDs) == 0 || len(req.IDs) > assetTrashBatchLimit {
-		common.ApiErrorMsg(c, "一次请选择 1 至 100 条回收站素材")
-		return
-	}
-	ids := normalizeAssetIds(req.IDs)
-	if len(ids) == 0 {
-		common.ApiErrorMsg(c, "无效的资产 ID")
-		return
-	}
-	purgeAssets(c, ids, false)
-}
-
-func purgeAssets(c *gin.Context, ids []int, single bool) {
-	result, err := service.PurgeAssets(c.Request.Context(), c.GetInt("id"), teamIdOf(c), ids)
-	if err != nil {
-		respondModelError(c, err, "无法核验回收站素材")
-		return
-	}
-	if single && len(result.Purged) == 0 {
-		switch {
-		case len(result.Missing) > 0:
-			common.ApiErrorData(c, "素材已不存在或不在当前回收站", gin.H{"reason": "not_found"})
-		case len(result.Protected) > 0:
-			common.ApiErrorData(c, "素材仍被使用，无法彻底删除", gin.H{"reason": "asset_protected"})
-		default:
-			common.ApiErrorData(c, "原始文件或封面尚未完成核验，已保留在回收站", gin.H{"reason": "asset_check_incomplete"})
-		}
-		return
-	}
-	common.ApiSuccess(c, result)
-}
-
-// RestoreMyAsset 恢复资产（POST /user/asset/:id/restore）。
-func RestoreMyAsset(c *gin.Context) {
-	id := paramInt(c, "id")
-	if id == 0 {
-		common.ApiErrorMsg(c, "无效的资产 ID")
-		return
-	}
-	if err := service.RestoreLibraryAsset(c.GetInt("id"), teamIdOf(c), id, false); err != nil {
-		respondModelError(c, err, "恢复失败")
-		return
-	}
-	common.ApiSuccess(c, nil)
 }
 
 // queryIntFromString 表单字段转正整数，非法返回 0。
