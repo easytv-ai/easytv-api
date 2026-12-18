@@ -520,7 +520,7 @@ type AgentParams struct {
 	// 老任务没有这两字段，按空读，回放时提示词与当时没选技能一样。
 	SkillTitle string `json:"skill_title,omitempty"`
 	SkillGuide string `json:"skill_guide,omitempty"`
-	// ImageIds 本轮用户附带的图片，最多 4 张。
+	// ImageIds 本轮用户附带的图片，最多 agentMaxImages 张。
 	ImageIds []int `json:"image_ids,omitempty"`
 	// ImageModel / VideoModel 这一轮实际用的向导默认图片、视频模型。
 	ImageModel string `json:"image_model,omitempty"`
@@ -545,7 +545,7 @@ type AgentRequest struct {
 	// SkillId 选中的一个技能。SkillIds 可带多个，选一个加一个。都空表示没选。
 	SkillId  int   `json:"skill_id"`
 	SkillIds []int `json:"skill_ids"`
-	// ImageIds 本轮附带的图片资产，最多 4 张。
+	// ImageIds 本轮附带的图片资产，最多 agentMaxImages 张。
 	ImageIds []int `json:"image_ids"`
 	// ImageModel / VideoModel 用户指定的出图、出视频模型。空表示 Auto，用向导默认。
 	ImageModel string `json:"image_model"`
@@ -744,19 +744,22 @@ func loadAgentSkills(userId, teamId int, ids []int) (title, guide, pins string, 
 	return strings.Join(titles, "、"), clipRunes(strings.Join(guides, "\n\n"), 8000), model.TaskSkillPins(skills...), nil
 }
 
-// loadAgentImages 校验本轮附带的图片。最多 4 张，必须是本人的图片。
+// agentMaxImages 规划模型一次能看到的上传图。爆款图复刻最多 5 张商品图加 1 张复刻图。
+const agentMaxImages = 6
+
+// loadAgentImages 校验本轮附带的图片。最多 agentMaxImages 张，必须是本人的图片。
 func loadAgentImages(userId int, ids []int) ([]int, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
 	seen := map[int]bool{}
-	kept := make([]int, 0, 4)
+	kept := make([]int, 0, agentMaxImages)
 	for _, id := range ids {
 		if id <= 0 || seen[id] {
 			continue
 		}
 		seen[id] = true
-		if len(kept) >= 4 {
+		if len(kept) >= agentMaxImages {
 			break
 		}
 		asset, err := model.GetUserAsset(userId, id)
@@ -771,7 +774,7 @@ func loadAgentImages(userId int, ids []int) ([]int, error) {
 func agentImageAssets(userId int, ids []int) []*model.Asset {
 	out := make([]*model.Asset, 0, len(ids))
 	for _, id := range ids {
-		if len(out) >= 4 {
+		if len(out) >= agentMaxImages {
 			break
 		}
 		asset, err := model.GetUserAsset(userId, id)

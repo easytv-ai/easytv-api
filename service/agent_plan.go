@@ -100,6 +100,7 @@ type AgentPlan struct {
 	Memory          *AgentMemory        `json:"memory,omitempty"`
 	Direction       *AgentDirection     `json:"direction,omitempty"`
 	ReferenceNodes  []string            `json:"reference_nodes"`
+	ImageSlots      []AgentImageSlot    `json:"image_slots,omitempty"`
 	Validate        AgentValidateReport `json:"validate"`
 	Estimate        AgentEstimate       `json:"estimate"`
 	Dropped         int                 `json:"dropped"`
@@ -119,6 +120,13 @@ type AgentParseOptions struct {
 	MaxChanges int // 默认 8
 }
 
+// AgentImageSlot 把本轮第 index 张上传图放进 apply_graph 里的节点。index 从 1 开始。
+// 这些节点是用户原图，编译后会清掉 prompt 和 model，前端只展示、不重新生成。
+type AgentImageSlot struct {
+	Node  string `json:"node"`
+	Index int    `json:"index"`
+}
+
 type AgentParseResult struct {
 	Kind           string    // tool / plan / text
 	Reply          string    // Kind==plan/text 时的说明
@@ -126,6 +134,7 @@ type AgentParseResult struct {
 	Memory         *AgentMemory
 	Direction      *AgentDirection
 	ReferenceNodes []string
+	ImageSlots     []AgentImageSlot
 	Tool           string                 // Kind==tool 时的工具名
 	Args           json.RawMessage        // Kind==tool 时的参数
 	Changes        []AssistChange         // Kind==plan 时解析出的动作（apply_graph 里 Graph 是模型原始图，未编译）
@@ -333,6 +342,7 @@ func ParseAgentReply(raw string, nodes map[string]assistNodeRef, opts AgentParse
 		Memory         json.RawMessage   `json:"memory"`
 		Direction      json.RawMessage   `json:"direction"`
 		ReferenceNodes []string          `json:"reference_nodes"`
+		ImageSlots     []AgentImageSlot  `json:"image_slots"`
 	}
 	if err := json.Unmarshal([]byte(body), &parsed); err != nil {
 		res.Kind, res.Reply = "text", text
@@ -372,6 +382,7 @@ func ParseAgentReply(raw string, nodes map[string]assistNodeRef, opts AgentParse
 			}
 		}
 	}
+	res.ImageSlots = normalizeAgentImageSlots(parsed.ImageSlots)
 	maxChanges := opts.MaxChanges
 	if maxChanges <= 0 {
 		maxChanges = assistMaxChanges
@@ -477,6 +488,26 @@ func parseAgentSmallChange(rc rawAgentChange, action string, nodes map[string]as
 		return c, false
 	}
 	return c, true
+}
+
+func normalizeAgentImageSlots(raw []AgentImageSlot) []AgentImageSlot {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]AgentImageSlot, 0, len(raw))
+	seen := map[string]bool{}
+	for _, slot := range raw {
+		node := clipRunes(strings.TrimSpace(slot.Node), 64)
+		if node == "" || slot.Index < 1 || slot.Index > 6 || seen[node] || len(out) >= 6 {
+			continue
+		}
+		seen[node] = true
+		out = append(out, AgentImageSlot{Node: node, Index: slot.Index})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func agentHasIssue(issues []AgentIssue, code string) bool {
@@ -594,6 +625,8 @@ func BuildAgentPlan(parsed *AgentParseResult, opts AgentValidateOptions, pricer 
 		plan.Changes = append(plan.Changes, c)
 	}
 
+	plan.ImageSlots = parsed.ImageSlots
+	dropAgentSourceSlots(plan)
 	plan.Estimate = plan.Validate.Estimate
 	for _, c := range plan.Changes {
 		plan.EstimatedPoints += c.Points
@@ -643,6 +676,7 @@ func GetAgentPlan(userId int, cv *model.Canvas, taskId int) (*AgentPlan, error) 
 	plan.Thinking = stored.Thinking
 	plan.Ask = stored.Ask
 	plan.Memory, plan.ReferenceNodes = stored.Memory, stored.ReferenceNodes
+	plan.ImageSlots = stored.ImageSlots
 	plan.Direction = stored.Direction
 	if stored.Changes != nil {
 		plan.Changes = stored.Changes
@@ -777,6 +811,91 @@ func agentPinnedModelText(image, video string) string {
 	return strings.Join(lines, "\n")
 }
 
+// dropAgentSourceSlots 商品图和复刻图是用户原图。清掉生成字段，报价里也不再算它们。
+func dropAgentSourceSlots(plan *AgentPlan) {
+	if plan == nil || len(plan.ImageSlots) == 0 {
+		return
+	}
+	ids := map[string]bool{}
+	for _, slot := range plan.ImageSlots {
+		if slot.Node != "" {
+			ids[slot.Node] = true
+		}
+	}
+	strip := func(g *CanvasWorkflowGraph) {
+		if g == nil {
+			return
+		}
+		for i := range g.Nodes {
+			if !ids[g.Nodes[i].Id] || g.Nodes[i].Data == nil {
+				continue
+			}
+			delete(g.Nodes[i].Data, "prompt")
+			delete(g.Nodes[i].Data, "model")
+		}
+	}
+	seen := map[*CanvasWorkflowGraph]bool{}
+	for i := range plan.Changes {
+		g := plan.Changes[i].Graph
+		if g == nil || seen[g] {
+			continue
+		}
+		seen[g] = true
+		strip(g)
+	}
+	if g := plan.Validate.Normalized; g != nil && !seen[g] {
+		strip(g)
+	}
+	kept := make([]AgentEstimateItem, 0, len(plan.Validate.Estimate.Items))
+	points := 0
+	for _, item := range plan.Validate.Estimate.Items {
+		if ids[item.NodeId] {
+			continue
+		}
+		kept = append(kept, item)
+		points += item.Points
+	}
+	plan.Validate.Estimate.Items = kept
+	plan.Validate.Estimate.Points = points
+}
+
+// agentViralImageRules 爆款图复刻的出图规则。写在技能手册之后，两边冲突时以这里为准。
+func agentViralImageRules(title, question string) string {
+	if !strings.Contains(title+"\n"+question, "爆款图复刻") {
+		return ""
+	}
+	return `【爆款图复刻】这一段覆盖技能手册里相反的说法。
+用户已经上传了商品图和复刻图。图片顺序写在用户要求里，从 1 开始，和你看到的图片顺序一致：前面是商品图，最后一张是复刻图。
+只出一张成片。用一个 apply_graph，不要先写文本节点，不要根据文字重画一张新商品。
+图里只有三类图片节点：
+- 每个商品图一个节点，label 用「商品图」。prompt 写「原图」，model 用当前图片模型。
+- 复刻图一个节点，label 用「复刻图」。prompt 写「原图」，model 用当前图片模型。
+- 复刻结果一个节点，label 用「复刻结果」。只有这个节点会被生成。
+用 edges 把复刻图和商品图连到复刻结果。edges 里复刻图在最前，商品图排在后面。连线顺序就是成片模型看到的参考图顺序：前面是版式，后面是要换上去的商品。
+reference_nodes 只填复刻结果的节点 id。
+image_slots 把上传的图放回对应节点：index 是用户图片编号，node 是商品图或复刻图的节点 id。不要给复刻结果写 image_slots。
+两种程度必须写出不同的复刻结果 prompt。prompt 开头写：「前面的图是复刻图，只保留版式和区块位置。后面的图是商品实物，商品的外形、颜色、材质、包装比例和细节必须与商品图一致，不能保留复刻图里的原商品。复刻图上的原商品名、口味、水果、品类和对应食材画面都要换成这个商品，不能留下原商品文案。参考图顺序以这句话为准。」
+接着按商品图逐项写看得见的细节：形状、颜色、材质、盖子或膏体切面、包装上的字。不要只写「换成商品图里的那一件」。商品都换成商品图里的那一件，外形、颜色、包装都用商品图的，不要留下复刻图里的原商品。
+用户写「高度复刻」时：版式、区块种类和位置贴着复刻图，标题区、角标、商品主体、底部左右两块还在原位。商品换成商品图。标题、主题和画面里凡是在说原来那个商品的，都改成现在这个商品：原商品名、口味、水果、品类、食材画面都不能留。例如海报是苹果汁、商品是柠檬茶，标题不能再写苹果或鲜果冷压，背景也不能再堆苹果，要换成柠檬茶和柠檬。跟商品无关的促销可以留在原位，但字里不能出现原商品。prompt 里写上「版式不动，原商品文案和食材画面都换成这个商品」。没有用户 logo 时不放 logo。
+用户写「参考风格」时：只借用复刻图的海报结构，块的种类和数量还在（有标题区、角标、商品主体、特写、色号小图、底部左右两块，就都要有，不能收成一条，也不能变成一张没有字的棚拍）。标题、角标、色号和底部文案必须按这个商品重写，禁止出现复刻图上的原句。配色和装饰往商品本身靠，不要照搬复刻图的底色。prompt 里写上「这是一张新海报：结构借鉴复刻图，所有文字都重写」。成片如果和高度复刻一样、只换了商品，参考风格就失败了。
+复刻图上如果有品牌 logo，而用户没有另外上传 logo：这一轮不要出图。changes 给 []，ask 写成 {"question":"参考图上有品牌 logo，要换成你的吗？","options":["我来上传 logo","不上传，成片不要 logo"]}。用户选上传后，下一轮用 {"ask":{"kind":"image","question":"请上传你的 logo"}} 收图，收到后再搭图，把这张放进 logo 节点并连到复刻结果，成片 logo 只用这一张，放在复刻图 logo 的位置。用户选不上传，或已经说过不要 logo：成片不要出现任何 logo，也不要留下复刻图上的原品牌标志。已经问过就不要再问。
+失败的成片还有三种：一张没有标题和版式的商品棚拍；海报还是复刻图里的原商品；高度复刻只换了瓶子，标题或背景仍是原商品主题（苹果汁海报换成柠檬茶后，标题还写苹果、背景还是苹果）。底部两块被合成一条，也算失败。
+画面比例：用户给了具体比例就用那个；用户写跟随复刻图时，按复刻图的宽高比就近选 21:9、16:9、9:16、4:3、3:4、1:1。写在复刻结果的 params.ratio。`
+}
+
+// agentViralVideoRules 爆款视频复刻的提问和出片规则。写在技能手册之后，两边冲突时以这里为准。
+func agentViralVideoRules(title, question string) string {
+	if !strings.Contains(title+"\n"+question, "爆款视频复刻") {
+		return ""
+	}
+	return `【爆款视频复刻】这一段覆盖技能手册里相反的说法。
+用户表单里的目标平台、复刻方向、配音语言、字幕、人种、画面比例、视频时长、生成数量都已经确定，不要再问这些。
+素材角色以用户要求里的编号为准。商品图是要替换进成片的商品。指定模特是出镜的人。指定背景是场景。人物和背景都不是商品，不要让用户在这几张图里选「换成哪个商品」，也不要说「第一张」「第二张」。
+复刻视频是节奏和镜头的参照，消息里能看到这条视频。高度复刻：镜头顺序、景别、动作和节奏贴着参考视频，只把商品换成商品图；有指定模特就换人，有指定背景就换场景。参考结构：保留钩子和段落，文案和表演按这个商品重写。
+参考视频没抽到画面时，不要停下来，也不要说自己不能编镜头然后出一道看不懂的选择题。按用户已经写明的要求和你能看到的图片直接出方案。reply 用一句人话说明打算怎么拍，点名具体东西，例如「用你这瓶冰柠檬茶替换参考视频里的商品，人物用你上传的模特，按原片节奏做成抖音竖屏」。
+只有缺了必填素材才提问。问题写成用户能直接看懂的一句完整话，选项也是能直接回的完整话，例如「就这样拍」「只换商品，人物跟着原视频」。不要用「换成第一张冰柠檬茶瓶」这种说法。`
+}
+
 // BuildAgentPrompt 拼提示词：系统说明 → 可用 kind → 可用模型 → 可复用模板 → 画布上下文 → 对话 → 上一轮问题 → 工具结果 → 平台知识 → 平台事实 → 这次的问题。
 func BuildAgentPrompt(in AgentPromptInput) string {
 	parts := []string{AgentSystemPrompt}
@@ -859,6 +978,12 @@ func BuildAgentPrompt(in AgentPromptInput) string {
 	}
 	if section := formatAgentSkill(in.SkillTitle, in.SkillGuide); section != "" {
 		parts = append(parts, section)
+	}
+	if extra := agentViralImageRules(in.SkillTitle, in.Question); extra != "" {
+		parts = append(parts, extra)
+	}
+	if extra := agentViralVideoRules(in.SkillTitle, in.Question); extra != "" {
+		parts = append(parts, extra)
 	}
 	if in.HasImages {
 		parts = append(parts, "【用户附带的图片】本轮消息里带了图片，画面已经给你。按看到的内容说，不要说自己看不到图。")

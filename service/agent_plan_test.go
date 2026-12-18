@@ -461,3 +461,71 @@ func TestBuildAgentPlanKeepsModeOnModelSwitch(t *testing.T) {
 		t.Fatalf("时长 / 分辨率不该沿用到新模型：%+v", params)
 	}
 }
+
+func TestParseAgentImageSlots(t *testing.T) {
+	raw := `{"reply":"复刻","image_slots":[{"node":"p1","index":1},{"node":" ","index":2},{"node":"r1","index":0},{"node":"r1","index":2}],"reference_nodes":["out"],"changes":[]}`
+	res := agentParse(t, raw)
+	if len(res.ImageSlots) != 2 || res.ImageSlots[0].Node != "p1" || res.ImageSlots[0].Index != 1 || res.ImageSlots[1].Node != "r1" || res.ImageSlots[1].Index != 2 {
+		t.Fatalf("slots = %+v", res.ImageSlots)
+	}
+	if len(res.ReferenceNodes) != 1 || res.ReferenceNodes[0] != "out" {
+		t.Fatalf("reference_nodes = %+v", res.ReferenceNodes)
+	}
+}
+
+func TestDropAgentSourceSlots(t *testing.T) {
+	graph := &CanvasWorkflowGraph{Nodes: []WorkflowNode{
+		{Id: "p1", Kind: "image", Data: map[string]any{"prompt": "原图", "model": "gpt-image-2"}},
+		{Id: "out", Kind: "image", Data: map[string]any{"prompt": "换成商品", "model": "gpt-image-2"}},
+	}}
+	plan := &AgentPlan{
+		ImageSlots: []AgentImageSlot{{Node: "p1", Index: 1}, {Node: "r1", Index: 2}},
+		Changes:    []AssistChange{{Action: AssistActionApplyGraph, Graph: graph}},
+		Validate: AgentValidateReport{Estimate: AgentEstimate{Points: 30, Items: []AgentEstimateItem{
+			{NodeId: "p1", Points: 10},
+			{NodeId: "out", Points: 20},
+		}}, Normalized: graph},
+	}
+	dropAgentSourceSlots(plan)
+	if _, ok := graph.Nodes[0].Data["prompt"]; ok || graph.Nodes[0].Data["model"] != nil {
+		t.Fatalf("source node should not be generated: %+v", graph.Nodes[0].Data)
+	}
+	if graph.Nodes[1].Data["prompt"] != "换成商品" || graph.Nodes[1].Data["model"] != "gpt-image-2" {
+		t.Fatalf("result node should stay: %+v", graph.Nodes[1].Data)
+	}
+	if plan.Validate.Estimate.Points != 20 || len(plan.Validate.Estimate.Items) != 1 || plan.Validate.Estimate.Items[0].NodeId != "out" {
+		t.Fatalf("estimate = %+v", plan.Validate.Estimate)
+	}
+}
+
+func TestAgentViralImageRules(t *testing.T) {
+	prompt := BuildAgentPrompt(AgentPromptInput{
+		Question:   "爆款图复刻\n复刻程度：参考风格",
+		SkillTitle: "爆款图复刻",
+		SkillGuide: "先写一段文案再生成图片",
+	})
+	for _, want := range []string{"【爆款图复刻】", "参考风格", "高度复刻", "image_slots", "所有文字都重写", "不能留下原商品文案", "原商品文案和食材画面都换成这个商品", "没有标题和版式的商品棚拍", "不上传，成片不要 logo", "左右两块", "复刻图在最前", "不能保留复刻图里的原商品", "膏体切面"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("missing %s", want)
+		}
+	}
+	if strings.Contains(BuildAgentPrompt(AgentPromptInput{Question: "画一只猫"}), "【爆款图复刻】") {
+		t.Fatal("ordinary question should not get viral rules")
+	}
+}
+
+func TestAgentViralVideoRules(t *testing.T) {
+	prompt := BuildAgentPrompt(AgentPromptInput{
+		Question:   "爆款视频复刻\n复刻方向：高度复刻",
+		SkillTitle: "爆款视频复刻",
+		SkillGuide: "先问用户要换成哪张图",
+	})
+	for _, want := range []string{"【爆款视频复刻】", "不要说「第一张」「第二张」", "指定模特", "指定背景", "没抽到画面", "就这样拍"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("missing %s", want)
+		}
+	}
+	if strings.Contains(BuildAgentPrompt(AgentPromptInput{Question: "画一只猫"}), "【爆款视频复刻】") {
+		t.Fatal("ordinary question should not get viral video rules")
+	}
+}
