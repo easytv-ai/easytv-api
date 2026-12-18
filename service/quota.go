@@ -163,9 +163,32 @@ func CheckStorage(userId, teamId int, addBytes int64) error {
 	return checkStorageWithHolds(model.DB, q, userId, teamId, addBytes, common.GetTimestamp())
 }
 
+// 加工及业务附件独立限额，按上传者合并所有空间，不能靠切换用途或并发预占绕过。
+func checkAssetStorage(tx *gorm.DB, q Quota, userID, teamID int, size int64, internal bool, now int64) error {
+	if !internal {
+		return checkStorageWithHolds(tx, q, userID, teamID, size, now)
+	}
+	limit := int64(common.GetEnvOrDefault("INTERNAL_UPLOAD_GB", 10)) << 30
+	var used, held int64
+	if err := tx.Model(&model.Asset{}).Scopes(model.InternalAssets).Where("user_id = ?", userID).
+		Select("COALESCE(SUM(size),0)").Scan(&used).Error; err != nil || used < 0 {
+		return errStorageCheck
+	}
+	if model.StorageTrackingEnabled(tx) {
+		if err := tx.Model(&model.StorageReservation{}).Where("user_id = ? AND internal = 1 AND state = ? AND expires_at > ?", userID, model.ReservationHeld, now).
+			Select("COALESCE(SUM(bytes),0)").Scan(&held).Error; err != nil || held < 0 {
+			return errStorageCheck
+		}
+	}
+	if size < 0 || limit <= 0 || used > limit || held > limit-used || size > limit-used-held {
+		return fmt.Errorf("加工素材和业务附件已达到独立容量上限，请稍后重试")
+	}
+	return nil
+}
+
 func checkStorageWithHolds(tx *gorm.DB, q Quota, userId, teamId int, addBytes, now int64) error {
 	var used int64
-	if err := tx.Model(&model.Asset{}).Select("COALESCE(SUM(size), 0)").Where("user_id IN ?", q.userIds).Scan(&used).Error; err != nil || used < 0 {
+	if err := tx.Model(&model.Asset{}).Scopes(model.BillableAssets).Select("COALESCE(SUM(size), 0)").Where("user_id IN ?", q.userIds).Scan(&used).Error; err != nil || used < 0 {
 		return errStorageCheck
 	}
 	// 个人提示词配图不属于资产库，也不计入团队空间的用量。

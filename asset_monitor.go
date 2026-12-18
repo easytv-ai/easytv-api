@@ -3,6 +3,7 @@ package main
 import (
 	"easytv-api/common"
 	"easytv-api/model"
+	"easytv-api/service"
 	"fmt"
 	"time"
 )
@@ -12,7 +13,18 @@ import (
 func monitorAssetStorage() {
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
+	cursor := 0
 	for t := range ticker.C {
+		if service.AutomaticRecycleEnabled() {
+			next, count, recycleErr := model.RecycleUnusedMedia(cursor)
+			cursor = next
+			if recycleErr != nil {
+				common.SysError("加工文件回收核验未完成，相关文件已保留")
+			}
+			if count > 0 {
+				common.SysLog(fmt.Sprintf("已软回收 %d 个无引用的加工文件或附件", count))
+			}
+		}
 		if n, err := model.QuarantineInterruptedUploads(t.Unix()); err != nil {
 			common.SysError("文件上传对账失败")
 		} else if n > 0 {

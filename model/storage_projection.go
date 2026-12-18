@@ -15,6 +15,7 @@ import (
 // Use a narrow projection of the persisted values. Never serialize the whole
 // owner (which may contain customer content) into the reconciliation log.
 var storageFields = map[string]string{
+	"user":                  "setting",
 	"asset":                 "user_id team_id source import_from file_id cover_file_id url cover_url deleted_at",
 	"skill":                 "user_id team_id shared review_status review_revision status cover_asset_id video_asset_id cover_url video_url graph deleted_at",
 	"skill_version":         "user_id cover_asset_id video_asset_id cover_url video_url graph",
@@ -31,13 +32,15 @@ var storageFields = map[string]string{
 	"generation_batch_item": "batch_id status inputs depends params trim_asset_id asset_id",
 	"media_job":             "user_id team_id status source_asset_id params output_asset_id output_url outputs",
 	"compose_job":           "user_id team_id status clips bgm_asset_id output_asset_id output_url package_json",
-	"style":                 "cover_url deleted_at",
+	"style":                 "cover_url ref_urls deleted_at",
 	"prompt":                "cover_url result_url deleted_at",
 	"banner":                "cover_url video_url status deleted_at",
 	"campaign":              "banner_url deleted_at",
 }
 
 type storageProjection struct {
+	Setting                                                                                                   string
+	RefUrls                                                                                                   string
 	ProjectId, SubjectId, BatchId                                                                             int
 	priorAssets                                                                                               map[int]bool
 	SnapshotId                                                                                                int
@@ -118,6 +121,18 @@ func (b bindingSet) collect(value any, key string) {
 
 func (p *storageProjection) bindings(table string) (bindingSet, bool) {
 	b := bindingSet{}
+	if table == "user" {
+		// 头像只有 URL，写入也必须与清理竞争同一文件锁。格式异常时保留旧引用。
+		avatar, valid := parseSettingAvatar(p.Setting)
+		if !valid {
+			return b, true
+		}
+		b.put("avatar", 0, avatar, false)
+		if i := strings.IndexAny(avatar, "?#"); i > 0 {
+			b.put("avatar.base", 0, avatar[:i], false)
+		}
+		return b, false
+	}
 	// Trash for projects/canvases/assets remains recoverable. Never drop
 	// those bindings merely because the owner is hidden from the library.
 	if p.DeletedAt.Valid && table != "asset" && table != "project" && table != "canvas" {
@@ -140,6 +155,15 @@ func (p *storageProjection) bindings(table string) (bindingSet, bool) {
 	// A completed job can own several files in addition to the first result.
 	// Keep those files bound without retaining all inputs of a finished job.
 	incomplete := false
+	if p.RefUrls != "" {
+		var urls []string
+		if json.Unmarshal([]byte(p.RefUrls), &urls) != nil {
+			incomplete = true
+		}
+		for _, url := range urls {
+			b.put("reference."+digest(url), 0, url, false)
+		}
+	}
 	for _, raw := range []string{p.Outputs, p.PackageJSON} {
 		if raw == "" {
 			continue
@@ -376,10 +400,17 @@ func (p *storageProjection) resolveFileRefs(tx *gorm.DB, table string, refs bind
 	byURL := map[string]int{}
 	if len(hashes) > 0 {
 		var files []StorageFile
-		if err := tx.Select("id", "url_hash").Where("url_hash IN ? AND state = ?", hashes, FileReady).Find(&files).Error; err != nil {
+		// 引用写入与回收按相同顺序锁定文件。等待回收事务结束后必须读取最新状态，
+		// 不能把已进入回收的 URL 当作未登记的历史地址重新写入。
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "url_hash", "state").
+			Where("url_hash IN ? AND state IN (?, 'purge_pending','purged','purge_hold')", hashes, FileReady).
+			Order("id").Find(&files).Error; err != nil {
 			return err
 		}
 		for _, f := range files {
+			if f.State == FilePurgePending || f.State == FilePurged || f.State == FilePurgeHold {
+				return ErrAssetInTrash
+			}
 			if _, duplicate := byURL[f.URLHash]; duplicate {
 				byURL[f.URLHash] = 0
 			} else {

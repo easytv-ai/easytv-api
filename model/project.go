@@ -103,7 +103,11 @@ func GetUserProjects(userId int, keyword string, pageInfo *common.PageInfo) (lis
 
 // GetUserTrashProjects 用户回收站项目。
 func GetUserTrashProjects(userId int, pageInfo *common.PageInfo) (list []*Project, total int64, err error) {
-	query := DB.Unscoped().Model(&Project{}).Where("user_id = ? AND deleted_at IS NOT NULL", userId)
+	return GetTrashProjectsInSpace(userId, 0, pageInfo)
+}
+
+func GetTrashProjectsInSpace(userId, teamId int, pageInfo *common.PageInfo) (list []*Project, total int64, err error) {
+	query := DB.Unscoped().Model(&Project{}).Where("user_id = ? AND team_id = ? AND deleted_at IS NOT NULL", userId, teamId)
 	if err = query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
@@ -470,7 +474,7 @@ func AdminRestoreProject(id int) error {
 	return setProjectTrash(0, id, false, &ProjectRecovery{})
 }
 
-func PurgeUserProject(userId, id int) error { return ErrPurgePaused }
+func PurgeUserProject(userId, id int) error { return PurgeDeletedProject(userId, 0, id) }
 
 func AdminDeleteProject(id int) error { return ErrPurgePaused }
 

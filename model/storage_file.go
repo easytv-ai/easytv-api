@@ -22,6 +22,16 @@ type StorageFile struct {
 	Checksum       string `gorm:"type:char(64)"`
 	Size           int64
 	State          string `gorm:"size:24;index"`
+	// 自动补登时记录源站对象代次的摘要，物理清理时再次比对。
+	HistoricalStamp string `json:"-" gorm:"type:char(64);default:null"`
+	PurgeMediaId    int    `json:"-" gorm:"default:null"`
+	// 只保留定位清理记录所需的编号和受控原因码。文件行在清理成功后仍然存在。
+	PurgeAssetId   int    `json:"-" gorm:"default:null"`
+	PurgeUserId    int    `json:"-" gorm:"default:null"`
+	PurgeTeamId    int    `json:"-" gorm:"default:null"`
+	PurgeSlot      string `json:"-" gorm:"size:16;default:null"`
+	PurgeReason    string `json:"-" gorm:"size:32;default:null"`
+	StorageRetryAt int64  `json:"-" gorm:"index;default:null"`
 	CreatedAt      int64
 	UpdatedAt      int64
 }
@@ -87,10 +97,14 @@ func digest(value string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func BeginStorageFile(db *gorm.DB, provider, instance, bucket, key string) (*StorageFile, error) {
-	f := &StorageFile{Provider: provider, Instance: instance, Bucket: bucket, StorageKey: key,
+func NewStorageFile(provider, instance, bucket, key string) StorageFile {
+	return StorageFile{Provider: provider, Instance: instance, Bucket: bucket, StorageKey: key,
 		ObjectIdentity: digest(strings.Join([]string{provider, instance, bucket, key}, "\x00")), State: FileUploading}
-	return f, db.Create(f).Error
+}
+
+func BeginStorageFile(db *gorm.DB, provider, instance, bucket, key string) (*StorageFile, error) {
+	f := NewStorageFile(provider, instance, bucket, key)
+	return &f, db.Create(&f).Error
 }
 
 func FinishStorageFile(db *gorm.DB, id int, url, hash string, size int64, verified bool) error {

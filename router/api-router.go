@@ -194,6 +194,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/asset/:id/upscale", middleware.UserCriticalRateLimit("task"), controller.UpscaleMyTask)
 				selfRoute.POST("/asset/:id/restore", controller.RestoreMyAsset)
 				selfRoute.DELETE("/asset/:id/purge", controller.PurgeMyAsset)
+				selfRoute.POST("/asset/batch-purge", controller.BatchPurgeMyAssets)
 				selfRoute.DELETE("/asset/:id", controller.DeleteMyAsset)
 
 				// 生成任务

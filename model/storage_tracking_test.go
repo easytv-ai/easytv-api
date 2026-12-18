@@ -37,7 +37,7 @@ func trackingDB(t *testing.T) (*gorm.DB, sqlmock.Sqlmock) {
 
 func TestTrackedProjectionMatchesSchema(t *testing.T) {
 	db, _ := trackingDB(t)
-	models := []any{&Asset{}, &Skill{}, &SkillVersion{}, &Work{}, &WorkVersion{}, &Canvas{}, &CanvasVersion{}, &CanvasWorkflow{}, &Project{}, &Subject{}, &SubjectVersion{}, &GenerationTask{}, &GenerationBatchItem{}, &ComposeJob{}, &MediaJob{}, &Style{}, &Banner{}, &Campaign{}, &Prompt{}, &CanvasTimeline{}}
+	models := []any{&User{}, &Asset{}, &Skill{}, &SkillVersion{}, &Work{}, &WorkVersion{}, &Canvas{}, &CanvasVersion{}, &CanvasWorkflow{}, &Project{}, &Subject{}, &SubjectVersion{}, &GenerationTask{}, &GenerationBatchItem{}, &ComposeJob{}, &MediaJob{}, &Style{}, &Banner{}, &Campaign{}, &Prompt{}, &CanvasTimeline{}}
 	for _, m := range models {
 		stmt := gorm.Statement{DB: db}
 		if err := stmt.Parse(m); err != nil {

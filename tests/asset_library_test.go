@@ -26,6 +26,32 @@ func checkAssetResult(t *testing.T, mock sqlmock.Sqlmock, resp map[string]any, w
 	}
 }
 
+func TestAssetLibraryDefaultAndHistory(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		where string
+	}{
+		{"", "library_category <> '' AND COALESCE.*purpose.*<> 'auxiliary'"},
+		{"?source=library", "library_category <> '' AND COALESCE.*purpose.*<> 'auxiliary'"},
+		{"?category=scene", "library_category <> ''.*library_category = "},
+		{"?source=generated", "source IN "},
+	} {
+		t.Run("list"+tc.query, func(t *testing.T) {
+			mock := initMockDB(t)
+			expectAuthUser(mock)
+			where := "FROM `asset` WHERE .*user_id = .*team_id = 0.*" + tc.where
+			count := mock.ExpectQuery("SELECT count.*" + where)
+			if tc.query == "?source=generated" {
+				count.WithArgs(1, "generated", "compose")
+			}
+			count.WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+			mock.ExpectQuery("SELECT .*" + where).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+			_, resp := do(t, initTestRouter(), "GET", "/user/asset"+tc.query, "", authHeaders())
+			checkAssetResult(t, mock, resp, true)
+		})
+	}
+}
+
 func TestAssetLibrarySearchScope(t *testing.T) {
 	mock := initMockDB(t)
 	authAssetTeam(mock)

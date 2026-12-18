@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"easytv-api/common"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -42,6 +43,7 @@ const (
 	explicitTrash assetTrashMode = iota
 	previewTrash
 	temporaryMediaTrash
+	expiredMediaTrash
 )
 
 func TrashTemporaryMedia(userId, teamId int, ids []int) error {
@@ -105,14 +107,33 @@ func inspectAssets(userId, teamId int, ids []int, mode assetTrashMode) (*AssetTr
 		// 加锁后读取当前分类，持有行锁直至软删除完成。头像、导演卡片等辅助
 		// 文件可能只保留 URL，不能因为找不到资产 ID 引用就允许手动移除。
 		var rows []Asset
-		if err := candidates.Select("id", "source", "purpose", "library_category").Find(&rows).Error; err != nil {
+		automatic := mode == temporaryMediaTrash || mode == expiredMediaTrash
+		columns := []string{"id", "source", "purpose", "library_category"}
+		if automatic {
+			columns = append(columns, "user_id", "team_id", "file_id", "url", "storage_key", "size", "import_from", "created_at", "recycle_after")
+		}
+		if err := candidates.Select(columns).Find(&rows).Error; err != nil {
 			return fmt.Errorf("%w: 无法读取待核验素材: %w", ErrAssetCheckIncomplete, err)
 		}
 		protected := make(map[int]bool, len(rows))
 		owned := make([]int, 0, len(rows))
 		for i := range rows {
 			a := &rows[i]
-			if a.IsAuxiliary() || (mode == temporaryMediaTrash && !a.IsTemporaryMedia()) {
+			if automatic {
+				now := common.GetTimestamp()
+				if a.UserId != userId || a.TeamId != teamId || !a.dueForRecycle(now, mode == expiredMediaTrash) {
+					protected[a.Id] = true
+					continue
+				}
+				ok, err := recycleProof(tx, a, now)
+				if err != nil {
+					return fmt.Errorf("%w: %w", ErrAssetCheckIncomplete, err)
+				}
+				if !ok {
+					protected[a.Id] = true
+					continue
+				}
+			} else if a.IsAuxiliary() {
 				protected[a.Id] = true
 				continue
 			}
@@ -155,6 +176,13 @@ func inspectAssets(userId, teamId int, ids []int, mode assetTrashMode) (*AssetTr
 		}
 		if res.RowsAffected != int64(len(result.Trashed)) {
 			return ErrAssetCheckIncomplete
+		}
+		// 两种凭证不可通用。管理员移除和历史软删均不补发凭证。
+		if automatic {
+			return markMediaTrash(tx, userId, teamId, result.Trashed)
+		}
+		if mode == explicitTrash && userId > 0 && StorageTrackingEnabled(tx) {
+			return markUserTrash(tx, teamId, result.Trashed)
 		}
 		return nil
 	}, &sql.TxOptions{ReadOnly: preview})
@@ -202,7 +230,7 @@ func legacyDocCondition(table string, docs, numbers []string, tracked bool) stri
 	return condition
 }
 
-// 只查依赖 asset_id 的旧读取路径。纯 URL 资源由全局物理删除暂停保护。
+// 只查依赖 asset_id 的旧读取路径。纯 URL 资源还要在文件回收时单独核验。
 // 兼容期包含回收站与历史版本，不按当前成员过滤（例如队友的画布或前成员素材）。
 // 数据库按整批候选 ID 粗筛，逐行解析，避免每个文件重复查询全部历史记录。
 func legacyAssetProtection(tx *gorm.DB, ids []int, protected map[int]bool) error {

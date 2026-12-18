@@ -16,7 +16,7 @@
 - **分页**：请求 `?page=1&page_size=20`（上限 100）；响应 `data = { "items": [], "total": 123 }`。
 - **时间**　一般为 Unix 秒（int64）。`deleted_at` 为空表示未删除。直接返回模型的删除时间及旧项目恢复候选使用 RFC 3339 时间字符串，画布回收站列表使用 Unix 秒。
 - **归属**　个人资源按当前用户校验。团队项目与画布的协作权限见第 15 和 20 节。资源查询通常以「资源不存在」合并无权和不存在两种情况。
-- **软删和回收站**　允许移除的对象通过 `DELETE` 进回收站，`/restore` 恢复。保护期暂停按天清理。
+- **软删和回收站**　允许移除的对象通过 `DELETE` 进回收站，`/restore` 恢复。资产的自动清理须单独核验本次删除的凭证和引用。
 - **启动兼容**　普通 API 启动时，`SKIP_LEGACY_BACKFILLS=true` 跳过历史充值单可开票金额和旧项目来源作品编号两项回填。默认仍执行这两项。开关不跳过旧积分表改名或 `AutoMigrate`，也不触发存量资产迁移。详见[资产保护说明](docs/asset-protection.md)。
 
 ### 0.1 耗时 AI 操作（可选异步模式）
@@ -145,7 +145,7 @@
 - 图片没传 `size` 时按实际提交网关的尺寸归档（`clarity:"2K"` 即 2K 档）；长边 ≥ 2048 也算 2K 档。风格库追加的参考图计入输入图数量。
 - 按参考视频秒数计费的模型：参考视频没记时长时服务端现量并回写，量不到则拒绝提交。
 - 加工文件（`source=media`）在项目或画布恢复、画布保存及版本回滚后按引用尝试恢复，仍需通过归属和额度校验。画布操作成功不保证全部加工文件已恢复。生成任务复核输入时，必需的加工文件无法恢复会按输入不可用处理。
-- 资产保护期暂停彻底删除和过期清理。业务数据沿用原 ID 和地址，新增的文件身份及引用记录不向客户端授予权限。详见 [保护期说明](docs/asset-protection.md)。
+- 资产彻底删除和过期清理共用文件核验队列。业务数据沿用原 ID 和地址，新增的文件身份及引用记录不向客户端授予权限。详见 [保护期说明](docs/asset-protection.md)。
 - 行删掉之后文件没删成（对象存储超时等）的，记进 `storage_garbage` 表由后台每 10 分钟重试：间隔从 10 分钟起翻倍、封顶一天，试满 20 次停下并打日志，`next_at = 0` 的行需要人工处理。新表由启动时的自动迁移建出。
 - `POST /admin/upload`（role ≥ 10，表单字段 `file`）：后台运营素材上传，只收图片和视频（不含 SVG），只存文件、不建资产行，返回 `{ url, mime, size }`。后台的 Banner、活动图、各类封面都走它，不再走 `/user/asset/upload`。
 - 鉴权失败的响应带 `code`：`invalid_token` / `not_logged_in` / `user_header_missing` / `user_header_invalid` / `user_mismatch` / `user_disabled` / `insufficient_role`。前端按 `code` 判断是否退出重登，不要按 `message` 的字眼判断。
@@ -321,7 +321,7 @@
 | PUT | `/user/project/:id` | 改名/描述/封面 | `{ name?, description?, cover_url? }` |
 | DELETE | `/user/project/:id` | 进回收站（级联其画布） | |
 | POST | `/user/project/:id/restore` | 恢复项目 | 首次不传请求体或传 `{}`。仅当返回 `choose_canvases` 时提交 `{ canvas_ids: number[] }`。成功返回 `{ restored }`，详见 14.1 |
-| DELETE | `/user/project/:id/purge` | 保护期暂停彻底删除 | 返回 `purge_paused` |
+| DELETE | `/user/project/:id/purge` | 彻底删除当前空间回收站内的项目和同批画布 | 原作者或有权限的团队管理员操作。批次不明、有分享、关联内容或未完成作业时返回 `project_purge_blocked`。独立素材保留 |
 | GET | `/user/canvas` | 画布列表 | `project_id?, page, page_size` |
 | GET | `/user/canvas/trash` | 画布回收站 | 本人各空间已删除画布，按删除时间倒序分页。包含 `project_id`、`deleted_at`（Unix 秒），不含 `graph` |
 | POST | `/user/canvas/:id/restore` | 恢复本人单张画布 | 同一作者的所属项目若在回收站也一并恢复，其余画布留在回收站。原分享链接失效 |
@@ -341,13 +341,14 @@
 | PUT | `/user/asset/:id/library` | 收录、调整分类或取消收录 | 必传 `{category, previous_category}`。首次收录时旧值传空串，取消时新值传空串。仅当前空间本人有效记录，团队查看者及辅助图片不可操作 |
 | PUT | `/user/asset/:id` | 重命名当前空间本人的资产 | `{ name }`，去掉首尾空白后 1 到 200 字符，无控制字符。返回 `{ name }`，不移动文件 |
 | POST | `/user/asset/:id/favorite` | 切换本人收藏，可收藏当前团队其他人的素材 | 返回 `{ favorited }`。移入回收站时保留收藏，永久删除时清理 |
-| POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`、`source=media`（加工文件，默认 `upload`），返回 asset。请求体限制为 `UPLOAD_MAX_MB` 加 1 MB 表单余量，超限拒绝。可选请求头 `Idempotency-Key` 最长 256 字节，同键同内容重试返回原资产，冲突拒绝。上传预占有效期 30 分钟，写入资产时重新核验项目权限和空间 |
+| POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`、`source`（默认 `upload`，用途见下文），返回 asset。请求体限制为 `UPLOAD_MAX_MB` 加 1 MB 表单余量，超限拒绝。可选请求头 `Idempotency-Key` 最长 256 字节，同键同内容重试返回原资产，冲突拒绝。上传预占有效期 30 分钟，写入资产时重新核验项目权限和空间 |
 | DELETE | `/user/asset/:id` | 移入回收站，保护期保留文件 | 仅当前空间本人且未受保护的资产 |
 | GET | `/user/asset/trash` | 当前空间本人的回收站 | 分页，可选 `source`，分组与列表相同，不含加工文件 |
 | POST | `/user/asset/delete-preview` | 清理影响预览 | `{ids:number[]}` 去重后最多 100 条。返回可移入回收站的 `trashed`、`protected`、`missing`、`in_use`，所选记录的 `legacy_bytes`、受保护的 `retained_bytes`、缺少文件映射的 `unresolved_count`。保护期 `releasable_bytes` 为 0。执行时重新校验 |
 | GET | `/user/asset/storage-summary` | 当前空间用量核对 | `legacy_bytes` 为库内有效行大小之和，`tracked_bytes` 按有效文件 ID 去重，`trash_bytes` 仅统计此空间只有回收站条目的已确认文件。`unresolved_count` 含回收站，`protected_count` 只计已知强依赖，最终以实时预览为准 |
 | POST | `/user/asset/:id/restore` | 恢复资产 | 仅当前空间本人已删除的资产。超额返回 `data.reason=storage_full`，资产留在回收站，见 6.9 |
-| DELETE | `/user/asset/:id/purge` | 保护期暂停彻底删除 | 返回 `purge_paused` |
+| DELETE | `/user/asset/:id/purge` | 彻底删除本人回收站记录 | 核验依赖和文件身份，仍被共享的对象保留。暂停时返回 `purge_paused` |
+| POST | `/user/asset/batch-purge` | 批量彻底删除本人在当前空间的回收站记录 | `{ids:number[]}` 每次 1 至 100 条。按资产 ID 返回已移除的 `purged`，其中保留文件的 `retained`、文件排队的 `queued`，以及未移除的 `protected`、`missing`、`unresolved`。入队不代表物理删除已完成 |
 | POST | `/user/self/mobile` | 绑定 / 换绑手机号 | `{ mobile, code }`，验证码走 `GET /sms/verification`；短信注册账号的 username 同步改为新号 |
 | GET | `/generation/models` | 可用模型（匿名） | 返回 `[{ provider, model, type, label }]` |
 | GET | `/generation/models/detail` | 模型详情（匿名，见 28） | `model?`（兼容 `model_name`）；返回积分定价 + 网关展示元数据 |
@@ -382,12 +383,14 @@
 `GET /user/asset` 的筛选与排序
 
 - 不传 `project_id` 时不限项目，传 0 只看未归属项目的素材。
-- Web 资产页默认请求 `source=library`，只取主动收录的记录。可选 `category` 为 `character`、`scene`、`prop`、`style`、`video`、`audio`、`other`。团队共享同一团队空间中的收录结果。分类更新在行锁内校验旧值，重复提交相同结果幂等，过期修改返回 `reason=library_changed`。
-- 不传 `source` 返回全部记录，包括历史记录和主动收录的加工素材，隐藏未收录加工文件和辅助图。`source=generated` 含成片导出，`source=upload` 含普通跨空间副本。跨空间新副本不继承来源空间的收录状态。既有记录不按名称猜测用途。
-- 上传时 `source=avatar` 强制使用个人空间，`source=auxiliary` 用于当前空间的预览图。两个入口均限非项目、小于等于 4 MiB 的图片，按原有规则校验容量。容量摘要 `project_bytes` 和 `auxiliary_bytes` 是当前空间未删除记录大小中的加工素材和辅助图分项，已计入 `legacy_bytes`。不可相加重复计费。
+- 默认或传 `source=library` 时只取主动收录的记录。可选 `category` 为 `character`、`scene`、`prop`、`style`、`video`、`audio`、`other`。团队共享同一团队空间中的收录结果。分类更新在行锁内校验旧值，重复提交相同结果幂等，过期修改返回 `reason=library_changed`。
+- `source=generated` 含成片导出，`source=upload` 含普通跨空间副本。跨空间新副本不继承来源空间的收录状态。既有记录不按名称猜测用途。
+- 上传用途：普通创作原件省略 `source` 或传 `upload`。浏览器导出成片传 `compose`，列在生成历史。创作加工文件传 `media`。头像传 `avatar`（强制个人空间），导演预览图传 `auxiliary`，两者只接受不超过 4 MiB 的图片。技能、作品和风格封面传 `cover`，技能示例及蒸馏视频传 `skill_video`。这些附件不传项目 ID，存为隐藏的 `media/auxiliary`。已有素材按原 ID 选择，不改分类。特殊用途核对媒体文件头，仍遵守统一的单文件上限。
+- 套餐计量：普通上传、生成、成片、主动收录的加工文件按未删除记录的大小计算。首次收录原生加工文件要重新检查剩余额度；取消收录恢复加工用途。未收录加工文件与业务附件不占套餐，上传预占独立计算，每名上传者跨空间合计默认 10 GiB（`INTERNAL_UPLOAD_GB`）。空间摘要 `billable_bytes` 表示该空间计入套餐的素材字节，`project_bytes` 和 `auxiliary_bytes` 分别列出不计套餐的两项。三者之和为 `legacy_bytes`。套餐共享范围、个人提示词配图、预占和零字节导入副本仍按各自规则处理。
+- 加工文件和明确标记的辅助附件满 7 天且无引用后可自动软删除，再保留 30 天。历史记录缺少文件登记时，后台先[核验源文件并补登](docs/asset-reconcile.md#源站自动核验)，无法核实则保留。历史软删的加工文件和附件从独立引用复核通过起另保留 30 天。到期重新检查原件与封面，确认无引用才进入彻底删除队列。普通上传不因当过头像或封面而自动清理。详见[上传与回收](docs/asset-protection.md#上传用途与自动回收)。
 - 收录不改文件、ID、来源或空间，不触发额外上传。取消收录不删除原件或引用。已收录加工文件免于自动回收，用户主动移入回收站仍执行依赖检查。恢复时保留原分类。
 - `keyword` 匹配素材名、当前空间的项目名和当前空间本人任务的提示词。
-- `favorite=1` 只看本人在当前空间收藏的素材。
+- `favorite=1` 只看本人在当前空间收藏的素材。此时省略 `source` 可跨来源查看收藏，隐藏未收录加工文件和辅助图。
 - `sort` 支持 `newest`（默认）、`oldest`、`largest`、`smallest`，分别按创建时间倒序、正序或文件大小倒序、正序排列。
 
 ### 2.2 公开
@@ -423,6 +426,8 @@
 | GET | `/admin/project` | 全站项目，`user_id?, keyword?` |
 | GET | `/admin/canvas` | 全站画布（不含 graph），`user_id?, project_id?` |
 | GET | `/admin/asset` | 全站资产，`user_id?, type?` |
+| GET | `/admin/asset/storage-activity` | 查询[核验与清理](docs/asset-protection.md#管理端核验与清理)。可选 `id` 匹配资产或文件编号，`user_id` 匹配用户，`status` 筛选明细，`page` 和 `page_size` 分页。返回 `counts`、`released_bytes`、`total`、`items`、`retry_enabled`。明细含 `retryable`、`retry_at`（Unix 秒，无请求为 0） |
+| POST | `/admin/asset/storage-activity/retry` | AdminAuth。提交 `{items:[{status,id,reason,occurred_at}]}`，1 至 20 条。核验未通过传 `unverified` 和资产编号，清理待复核传 `purge_hold` 和文件编号，原因和时间取自原记录。返回 `queued`、`skipped`，暂停时另含 `paused:true`。仅申请重新检查，原有保护期、引用核验和清理队列仍生效 |
 | GET | `/admin/asset/reconciliation` | 分页核对 `uploading`、`unverified`、完成 15 分钟仍未绑定的 `unbound`、文件映射待核的 `unresolved` 和 `items`。单列 `legacy_queue` 数量，不计入 `total`，无自动修复和删除操作 |
 | GET | `/admin/task` | 全站任务，`user_id?, status?, type?` |
 | PUT | `/admin/project/:id/status` | `{ status: 1 \| 2, canvas_ids? }` 恢复 / 移入回收站。恢复时与用户端使用相同的旧画布选择流程，重试仍传 `status: 1` |
@@ -974,7 +979,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 - **网关 429 / 503 自动重试（2026-09-28）**：所有网关调用（文本 / 图片 / 视频 / 转写）在 429 或 503 时最多重试 2 次，间隔认 `Retry-After`（封顶 10 秒），没有则 1.5 秒、3 秒；只挑这两个「网关没受理」的状态码，502 / 504 可能上游已建任务，不重发。重试写 SysLog `gateway 429 <path>: retry n/2 after …`。实测 gpt-4o-mini 常因限流回 429，定风格 / 提示词优化 / agent 一次即败，重试后成功率明显改善；重试用尽仍回「模型当前排队较多」。
 - **已知网关侧故障（不是本仓库的问题）**：`seedance-2.0-fast` 的图生视频连续三次返回 `502 cloudsway returned HTTP 500`，同模型同参数的**文生视频正常**（实测出片 5 秒）。需要找 EasyAPI 侧排查；在修好之前建议把 `ComposeVideoModel` 配成 `hailuo-02`（图生视频实测可用）。
 
-合成 worker（`service/compose.go`）：并发 2，ffmpeg 拼接（统一 1280×720 / 30fps，按目标 `aspect`）、烧录 SRT 字幕、BGM 混音（-14 dB，淡出）、免费用户右下角水印「EasyTV.ai」（`ComposeWatermarkEnabled` 且 `!IsMemberForPricing`）；输出 mp4 上传 OSS，入资产库 `source=compose`，封面走抽帧；超过 10 分钟标失败；事件 `compose_ok` / `compose_fail`。合成不计积分。
+合成 worker（`service/compose.go`）：并发 2，ffmpeg 拼接（统一 1280×720 / 30fps，按目标 `aspect`）、烧录 SRT 字幕、BGM 混音（-14 dB，淡出）、免费用户右下角水印「EasyTV.ai」（`ComposeWatermarkEnabled` 且 `!IsMemberForPricing`）；输出 mp4 上传 OSS，进入生成历史 `source=compose`，封面走抽帧；超过 10 分钟标失败；事件 `compose_ok` / `compose_fail`。合成不计积分。
 
 ### 8.3 技能上架与创作者分成
 
@@ -1172,12 +1177,12 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/user/task/:id/retake` | 同参数重跑，`retake_of` 记原任务；成功后前端把节点结果替换。请求可带 `{ prompt?, params?, model? }`：面板改了提示词 / 参数 / 模型就传；传了 `params` 时按「只覆盖传来的键」合并到原任务参数上，不传则完全沿用原任务 |
-| POST | `/user/task/:id/extend` | 续写：取原视频末帧作首帧建新视频任务，`parent_task_id` 记原任务；请求可带 `{ prompt?, seconds?, node_id? }`。**`node_id` 必须传新建节点的 id**，否则任务会记在源节点上；末帧图片入资产库后作为 `first_frame` 输入 |
+| POST | `/user/task/:id/extend` | 续写：取原视频末帧作首帧建新视频任务，`parent_task_id` 记原任务；请求可带 `{ prompt?, seconds?, node_id? }`。**`node_id` 必须传新建节点的 id**，否则任务会记在源节点上；末帧图片保存为加工素材后作为 `first_frame` 输入 |
 | POST | `/user/task/:id/upscale` | 超分（工具条「高清」）：请求 `{ asset_id?, model?, resolution?, scale? }`。不传 `asset_id` 时取 `:id` 任务的产物；模型不传按 `upscale` 能力位挑（`model_price.abilities`，没打标签时按模型名含 `upscale` / `超分` 推断） |
 
 超分未接入模型时返回「暂未接入超分模型，请联系运营」，面板指定的模型不具备 `upscale` 能力时返回「模型 X 不支持超分」，与 `GET /user/media/actions` 的可用性口径一致（见第 23 章）。
 
-末帧提取复用 `service/cover.go` 的 ffmpeg 能力（新增 `ExtractLastFrame`），产物入资产库 `source=generated`，再作为 `first_frame` 输入。
+末帧提取复用 `service/cover.go` 的 ffmpeg 能力（新增 `ExtractLastFrame`），产物作为加工素材保存 `source=media`，再作为 `first_frame` 输入。
 
 ### 10.4 字幕与多语言（F5）
 
@@ -1245,7 +1250,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 `sora-2` 图生视频会回 `400 Inpaint image must match the requested width and height`：它要求首帧图与输出尺寸逐像素一致，而我们的分镜图是按比例生成的（16:9 → 1792x1024），和 720P 的 1280x720 对不上。
 
-- `service.FitTaskFirstFrame` 在 `POST /user/task` 预扣之后、入库之前执行：只对 `frame_match=1` 的模型动手，把 `role=first_frame`（含兼容的 `image`）素材按目标尺寸「铺满后居中裁切」成一张新图片资产（`source=generated`），并改写任务 `inputs`。首帧加黑边会直接出现在成片第一帧，所以用裁切而不是补边。
+- `service.FitTaskFirstFrame` 在 `POST /user/task` 预扣之后、入库之前执行：只对 `frame_match=1` 的模型动手，把 `role=first_frame`（含兼容的 `image`）素材按目标尺寸「铺满后居中裁切」成一张加工图片（`source=media`），并改写任务 `inputs`。首帧加黑边会直接出现在成片第一帧，所以用裁切而不是补边。
 - 目标尺寸由 `service.TargetVideoSize(ratio, resolution, size)` 推导：显式 `size` 优先，否则用分辨率数字做短边、比例定方向，边长取偶数。推不出来就跳过适配，交给网关判断。
 - 原图尺寸已经等于目标尺寸时直接复用，不多造资产。适配失败只记日志不阻断提交（失败照样全额退分）。
 - 实测：`sora-2` + 16:9 720P + 8 秒，首帧 1792x1024 被裁成 1280x720 后提交成功，输出 1280x720 / 8.3 秒。
@@ -1647,7 +1652,7 @@ worker 每轮：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/user/asset` | 个人空间：自己 `team_id=0` 的资产；团队空间：`team_id=该团队` 的全部资产（队友上传 / 生成的都在），行带 `team_id`、`user_id` |
+| GET | `/user/asset` | 个人空间只查自己的 `team_id=0` 记录，团队空间查 `team_id=该团队` 的成员记录。默认只列已收录素材，生成历史和上传记录按来源切换，行带 `team_id`、`user_id` |
 | POST | `/user/asset/upload` | 带 `project_id` 时要求有项目编辑权限并按项目确定空间，否则用请求空间。预占、重试和入库均复核权限及空间 |
 | GET | `/user/asset/:id` | 自己的，或当前团队空间里的团队资产 |
 
@@ -2004,8 +2009,8 @@ AI 动作按「能力位」接模型（运营配了模型即上线，没配就�
 
 - 抽帧一次最多 `24` 张；源素材下载上限 `1GB`；本地动作整体超时 `10` 分钟、并发 `4`。
 - 进程重启或崩溃导致作业卡在处理中：超过「超时 + 2 分钟」由 `ResetStaleMediaJobs` 标失败，不做断点续跑。
-- 逐帧拉片的解读任务受文本模型单次带图上限约束，最多读取前 4 帧（抽出来的帧本身都会进资产库）。
-- 本地产物入资产库 `source=media`，视频自动抽封面、音视频自动补时长（ffprobe）。
+- 逐帧拉片的解读任务受文本模型单次带图上限约束，最多读取前 4 帧（抽帧默认不收录到资产库）。
+- 本地产物作为加工素材保存 `source=media`，视频自动抽封面、音视频自动补时长（ffprobe）。
 - 处理失败会推一条站内通知（`NotificationTypeTask`），点进去落在 `/create?media=<job_id>`。
 
 ### 23.8 真·片段重拍 `retake_segment`（engine=pipeline，2026-09-16）
@@ -2030,9 +2035,9 @@ POST /user/media/jobs
 
 流程（服务端）：① ffmpeg 取 `start` 处一帧作首帧、`end` 处一帧作末帧（`end` 到结尾时不取末帧）→ ② 建一条视频生成任务
 （`mode=fl2v`，`duration` 取模型 `durations` 里 ≥ 段长的最小档，没声明档位时取 `ceil(段长)` 且 ≥ 3 秒，`inputs` 带 `first_frame`/`last_frame`，`retake_of` 记源任务）
-→ ③ 任务成功后 worker 把新片段按段长裁切并缩放到源尺寸，与 `[0,start)`、`[end,总长)` 拼成整条，原声按 `keep_audio` 处理，产物入资产库。
+→ ③ 任务成功后 worker 把新片段按段长裁切并缩放到源尺寸，与 `[0,start)`、`[end,总长)` 拼成整条，原声按 `keep_audio` 处理，产物默认不收录到资产库。
 
-- 响应同 23.2，`engine=pipeline`；状态：任务排队 / 生成中映射为 `0 / 1`，任务失败 → `-1`（积分已按生成任务退回），拼接失败 → `-1`（`error` 写明，生成的片段仍进资产库不丢）。
+- 响应同 23.2，`engine=pipeline`；状态：任务排队 / 生成中映射为 `0 / 1`，任务失败 → `-1`（积分已按生成任务退回），拼接失败 → `-1`（`error` 写明，已生成的片段仍保留在生成历史中）。
 - `outputs[0]` = 整条成片 `{type:"video", label:"重拍成片"}`，`outputs[1]` = 重拍的片段 `{type:"video", label:"重拍片段"}`；`task_id` 为生成任务。视频一旦进入生成就不能取消、不退积分。
 - 生成任务参数：同模型沿用源任务参数，换模型只保留画幅；**音频开关（`audio` / `generate_audio`）一律不带**（hailuo 等模型会 400）。任务失败且带了末帧时，worker 自动去掉 `last_frame` 重提一次（不少模型不收末帧），只重试一次。
 - 计费：只有生成任务那一段按模型定价扣分；拼接免费。队列：与本地动作共用 `MediaJobMaxPerUser` / `MediaJobMaxQueue`。

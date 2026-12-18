@@ -505,7 +505,7 @@ func MemberUsage(userIds []int, since int64) map[int]MemberUsageRow {
 		UserId int
 		Bytes  int64
 	}
-	DB.Model(&Asset{}).Select("user_id, COALESCE(SUM(size), 0) AS bytes").Where("user_id IN ?", userIds).Group("user_id").Scan(&sizes)
+	DB.Model(&Asset{}).Scopes(BillableAssets).Select("user_id, COALESCE(SUM(size), 0) AS bytes").Where("user_id IN ?", userIds).Group("user_id").Scan(&sizes)
 	for _, s := range sizes {
 		row := out[s.UserId]
 		row.StorageBytes = s.Bytes

@@ -67,17 +67,23 @@ func (User) TableName() string { return "user" }
 
 // SettingAvatar 从用户 setting JSON 里取出头像地址。创作台把头像写在 setting.avatar。
 func SettingAvatar(raw string) string {
+	avatar, _ := parseSettingAvatar(raw)
+	return avatar
+}
+
+// 引用跟踪需要区分用户清空头像和旧设置无法解析。
+func parseSettingAvatar(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return ""
+		return "", true
 	}
 	var parsed struct {
 		Avatar string `json:"avatar"`
 	}
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return ""
+		return "", false
 	}
-	return strings.TrimSpace(parsed.Avatar)
+	return strings.TrimSpace(parsed.Avatar), true
 }
 
 // FillSettingAvatar 仅在 setting.avatar 为空时写入头像，已有头像不覆盖。

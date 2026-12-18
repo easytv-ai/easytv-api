@@ -39,7 +39,7 @@ func uploadReservationRow(asset *model.Asset, key string, source io.ReadSeeker) 
 	if len(key) > 256 {
 		return nil, errors.New("上传请求标识过长")
 	}
-	row := &model.StorageReservation{UserId: asset.UserId, TeamId: asset.TeamId, ProjectId: asset.ProjectId, Bytes: asset.Size, State: model.ReservationHeld, Attempt: uploadDigest(asset.StorageKey)}
+	row := &model.StorageReservation{UserId: asset.UserId, TeamId: asset.TeamId, ProjectId: asset.ProjectId, Bytes: asset.Size, Internal: asset.InternalStorage(), State: model.ReservationHeld, Attempt: uploadDigest(asset.StorageKey)}
 	row.RequestHash = uploadDigest("attempt:" + asset.StorageKey)
 	if key != "" {
 		hash := sha256.New()
@@ -69,7 +69,7 @@ func ReserveUpload(asset *model.Asset, key string, source io.ReadSeeker) (*Uploa
 		return nil, nil, errStorageCheck
 	}
 	if !model.StorageTrackingEnabled(model.DB) {
-		return &UploadReservation{}, nil, CheckStorage(asset.UserId, asset.TeamId, asset.Size)
+		return &UploadReservation{}, nil, checkAssetStorage(model.DB, QuotaFor(asset.UserId, asset.TeamId), asset.UserId, asset.TeamId, asset.Size, asset.InternalStorage(), common.GetTimestamp())
 	}
 	row, err := uploadReservationRow(asset, key, source)
 	if err != nil {
@@ -189,7 +189,7 @@ func reserveUploadTx(tx *gorm.DB, q Quota, row *model.StorageReservation) (*mode
 			return nil, errStorageCheck
 		}
 	}
-	if err := checkStorageWithHolds(tx, q, row.UserId, row.TeamId, row.Bytes, now); err != nil {
+	if err := checkAssetStorage(tx, q, row.UserId, row.TeamId, row.Bytes, row.Internal, now); err != nil {
 		return nil, err
 	}
 	row.ExpiresAt = now + int64(uploadReservationTTL/time.Second)
@@ -198,12 +198,28 @@ func reserveUploadTx(tx *gorm.DB, q Quota, row *model.StorageReservation) (*mode
 			return nil, errStorageCheck
 		}
 	} else {
-		r := tx.Model(&previous).Updates(map[string]any{"state": model.ReservationHeld, "attempt": row.Attempt, "expires_at": row.ExpiresAt})
+		r := tx.Model(&previous).Updates(map[string]any{"state": model.ReservationHeld, "attempt": row.Attempt, "expires_at": row.ExpiresAt, "internal": row.Internal})
 		if r.Error != nil || r.RowsAffected != 1 {
 			return nil, errStorageCheck
 		}
 	}
 	return nil, nil
+}
+
+// SetLibraryCategory 先锁定同一批额度所有者，再以行锁下的实际分类核对新增用量。
+func SetLibraryCategory(userID, teamID, id int, previous, category string) error {
+	q := QuotaFor(userID, teamID)
+	return model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockUploadScope(tx, &model.StorageReservation{UserId: userID, TeamId: teamID}, q.userIds); err != nil {
+			return err
+		}
+		return model.SetLibraryCategoryTx(tx, userID, teamID, id, previous, category, func(size int64) error {
+			if size <= 0 {
+				return errStorageCheck
+			}
+			return checkStorageWithHolds(tx, q, userID, teamID, size, common.GetTimestamp())
+		})
+	})
 }
 
 // RestoreLibraryAsset 与上传统一锁序，取得锁后再次校验所有权、状态及本次恢复的大小。
@@ -254,11 +270,15 @@ func restoreAsset(userID, teamID, id int, admin, temporaryOnly bool) error {
 			return model.ErrNotFound
 		}
 		if locked.Size != 0 {
-			if err = checkStorageWithHolds(tx, quota, a.UserId, a.TeamId, locked.Size, common.GetTimestamp()); err != nil {
+			if err = checkAssetStorage(tx, quota, a.UserId, a.TeamId, locked.Size, locked.InternalStorage(), common.GetTimestamp()); err != nil {
 				return err
 			}
 		}
-		return tx.Unscoped().Model(&locked).Update("deleted_at", nil).Error
+		updates := map[string]any{"deleted_at": nil, "media_purge_proof": nil, "media_reviewed_at": nil, "storage_check": nil, "storage_checked_at": nil, "storage_retry_at": nil}
+		if locked.RecycleAfter > 0 || locked.MediaReviewedAt > 0 || locked.IsAuxiliary() {
+			updates["recycle_after"] = common.GetTimestamp() + model.MediaRetentionSeconds
+		}
+		return tx.Unscoped().Model(&locked).Updates(updates).Error
 	})
 }
 
@@ -274,7 +294,7 @@ func (r *UploadReservation) Commit(asset *model.Asset) error {
 			return asset.InsertTx(tx)
 		})
 	}
-	if asset.UserId != row.UserId || asset.TeamId != row.TeamId || asset.ProjectId != row.ProjectId || asset.Size != row.Bytes || uploadDigest(asset.StorageKey) != row.Attempt {
+	if asset.UserId != row.UserId || asset.TeamId != row.TeamId || asset.ProjectId != row.ProjectId || asset.Size != row.Bytes || asset.InternalStorage() != row.Internal || uploadDigest(asset.StorageKey) != row.Attempt {
 		return errUploadExpired
 	}
 	err := model.DB.Transaction(func(tx *gorm.DB) error {

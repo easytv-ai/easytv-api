@@ -52,7 +52,7 @@ func GetMyProjects(c *gin.Context) {
 // GetMyTrashProjects 回收站（GET /user/project/trash）。
 func GetMyTrashProjects(c *gin.Context) {
 	userId := c.GetInt("id")
-	list, total, err := model.GetUserTrashProjects(userId, parsePageInfo(c))
+	list, total, err := model.GetTrashProjectsInSpace(userId, teamIdOf(c), parsePageInfo(c))
 	if err != nil {
 		respondModelError(c, err, "查询失败")
 		return
@@ -201,7 +201,7 @@ func TrashProject(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
-// PurgeProject 保留旧接口与归属校验，保护期拒绝物理删除。
+// PurgeProject 在删除事务中复核当前空间、操作人及项目回收批次。
 func PurgeProject(c *gin.Context) {
 	userId := c.GetInt("id")
 	id := paramInt(c, "id")
@@ -209,10 +209,16 @@ func PurgeProject(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的项目 ID")
 		return
 	}
-	if _, ok := projectOwnerForAdmin(c, userId, id, true); !ok {
+	err := model.PurgeDeletedProject(userId, teamIdOf(c), id)
+	if err == model.ErrProjectPurgeBlocked {
+		common.ApiErrorData(c, err.Error(), gin.H{"reason": "project_purge_blocked"})
 		return
 	}
-	respondModelError(c, model.ErrPurgePaused, "删除失败")
+	if err != nil {
+		respondModelError(c, err, "彻底删除项目失败")
+		return
+	}
+	common.ApiSuccess(c, nil)
 }
 
 // RestoreProject 从回收站恢复（POST /user/project/:id/restore）。

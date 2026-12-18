@@ -53,7 +53,7 @@ func collectAssetIds(v any, out map[int]struct{}) {
 	}
 }
 
-// ReleaseDroppedMedia 画布保存后：从这张图上拿掉的加工文件，没有别处再用就进回收站。
+// ReleaseDroppedMedia 画布保存后：从这张图上拿掉的加工文件，过保护期并确认没有引用时才软回收。
 func ReleaseDroppedMedia(ownerUserId int, oldGraph, newGraph string) {
 	ReleaseMediaAssets(ownerUserId, RemovedGraphAssetIds(oldGraph, newGraph))
 }
@@ -160,7 +160,7 @@ func (s mediaScope) owns(a *model.Asset) bool {
 	return s.teamId > 0 && a.TeamId == s.teamId
 }
 
-// ReleaseTaskInputMedia 生成成功后：这次用掉的蒙版、临时片段，没有摆在画布上就进回收站。
+// ReleaseTaskInputMedia 生成成功后：这次用掉的蒙版、临时片段，到期且确认没有引用才软回收。
 // 失败或已取消的任务不在这里清，重试还要读原文件。
 func ReleaseTaskInputMedia(taskUserId, canvasId int, inputsJSON string) {
 	ReleaseMediaAssets(canvasOwnerId(canvasId, taskUserId), taskInputAssetIds(inputsJSON))

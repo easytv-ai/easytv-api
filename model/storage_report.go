@@ -53,6 +53,7 @@ func PreviewAssetImpact(userId, teamId int, ids []int) (*AssetImpact, error) {
 }
 
 type StorageSummary struct {
+	BillableBytes   int64 `json:"billable_bytes"`
 	ProjectBytes    int64 `json:"project_bytes"`
 	AuxiliaryBytes  int64 `json:"auxiliary_bytes"`
 	LegacyBytes     int64 `json:"legacy_bytes"`
@@ -85,6 +86,7 @@ func SpaceStorage(userId, teamId int) (StorageSummary, error) {
  COALESCE(SUM(IF(live=1,file_size,0)),0) AS tracked_bytes,
  COALESCE(SUM(IF(live=0,file_size,0)),0) AS trash_bytes,
  COALESCE(SUM(missing),0) AS unresolved_count,COALESCE(SUM(protected_rows),0) AS protected_count`).Scan(&info).Error
+	info.BillableBytes = info.LegacyBytes - info.ProjectBytes - info.AuxiliaryBytes
 	return info, err
 }
 
@@ -100,13 +102,15 @@ type StorageIssue struct {
 }
 
 type StorageReport struct {
-	Uploading   int64          `json:"uploading"`
-	Unverified  int64          `json:"unverified"`
-	Unbound     int64          `json:"unbound"`
-	Unresolved  int64          `json:"unresolved"`
-	LegacyQueue int64          `json:"legacy_queue"`
-	Total       int64          `json:"total"`
-	Items       []StorageIssue `json:"items" gorm:"-"`
+	PurgePending int64          `json:"purge_pending"`
+	PurgeHold    int64          `json:"purge_hold"`
+	Uploading    int64          `json:"uploading"`
+	Unverified   int64          `json:"unverified"`
+	Unbound      int64          `json:"unbound"`
+	Unresolved   int64          `json:"unresolved"`
+	LegacyQueue  int64          `json:"legacy_queue"`
+	Total        int64          `json:"total"`
+	Items        []StorageIssue `json:"items" gorm:"-"`
 }
 
 // Derive incidents from the same database snapshot. Pending uploads are
@@ -115,7 +119,7 @@ func StorageIncidents(page *common.PageInfo, now int64) (StorageReport, error) {
 	report := StorageReport{Items: []StorageIssue{}}
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		issues := `SELECT f.id, f.state, f.provider, f.size, f.created_at, IF(f.state='ready','unbound',f.state) AS reason, '' AS owner_type, 0 AS owner_id
-  FROM storage_file f WHERE f.state IN ('uploading','unverified') OR
+  FROM storage_file f WHERE f.state IN ('uploading','unverified','purge_pending','purge_hold') OR
   (f.state='ready' AND f.updated_at<=? AND NOT EXISTS
   (SELECT 1 FROM storage_file_ref r WHERE r.file_id=f.id AND r.active=1))
   UNION ALL SELECT id,'unresolved','',0,updated_at,'unresolved',owner_type,owner_id
@@ -123,6 +127,7 @@ func StorageIncidents(page *common.PageInfo, now int64) (StorageReport, error) {
 		cutoff := now - int64((15 * time.Minute).Seconds())
 		if err := tx.Raw(`SELECT COALESCE(SUM(reason='uploading'),0) AS uploading,
     COALESCE(SUM(reason='unverified'),0) AS unverified,COALESCE(SUM(reason='unbound'),0) AS unbound,
+    COALESCE(SUM(reason='purge_pending'),0) AS purge_pending, COALESCE(SUM(reason='purge_hold'),0) AS purge_hold,
     COALESCE(SUM(reason='unresolved'),0) AS unresolved,COUNT(*) AS total
     FROM (`+issues+`) AS i`, cutoff).Scan(&report).Error; err != nil {
 			return err

@@ -21,9 +21,7 @@ func TestTemporaryMediaRechecksCollectionUnderLock(t *testing.T) {
 			AddRow(8, "media", "auxiliary", nil).
 			AddRow(9, "import", "project", nil).
 			AddRow(10, "media", nil, nil))
-	// 只对旧版未收录的加工文件继续做全部引用检查。
-	m.ExpectQuery("SELECT DISTINCT .* FROM .storage_file_ref. WHERE ").WithArgs(10, true, true).
-		WillReturnRows(sqlmock.NewRows([]string{"asset_id"}).AddRow(10))
+	// 未登记回收期限和文件归属的存量素材也必须保留。
 	m.ExpectCommit()
 	if err := TrashTemporaryMedia(1, 3, []int{7, 8, 9, 10}); err != nil {
 		t.Fatal(err)

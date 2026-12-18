@@ -13,6 +13,7 @@ type StorageReservation struct {
 	TeamId      int
 	ProjectId   int `gorm:"default:0"`
 	Bytes       int64
+	Internal    bool   `gorm:"default:false"`
 	State       string `gorm:"type:varchar(16);index:idx_storage_lease"`
 	ExpiresAt   int64  `gorm:"index:idx_storage_lease"`
 	AssetId     int
@@ -33,6 +34,6 @@ const (
 func ReservedStorageBytes(tx *gorm.DB, userIds []int, now int64) (int64, error) {
 	var held int64
 	err := tx.Model(&StorageReservation{}).Select("COALESCE(SUM(bytes), 0)").
-		Where("user_id IN ? AND state = ? AND expires_at > ?", userIds, ReservationHeld, now).Scan(&held).Error
+		Where("COALESCE(internal,0) = 0 AND user_id IN ? AND state = ? AND expires_at > ?", userIds, ReservationHeld, now).Scan(&held).Error
 	return held, err
 }

@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"easytv-api/common"
@@ -24,6 +25,7 @@ type Storage interface {
 }
 
 var (
+	storageConfigMu sync.RWMutex
 	// DefaultStorage 当前生效的存储实现。
 	DefaultStorage Storage
 	// UploadDir 本地上传目录（供 main.go 挂静态路由）。
@@ -48,6 +50,8 @@ func InitStorage() error {
 // ApplyStorageConfig 按当前配置重建 DefaultStorage（启动时与配置热更新后调用）。
 // 优先级：OSS（env）> 七牛（DB setting）> 本地磁盘；UploadBaseUrl 来自 setting（回退 env）。
 func ApplyStorageConfig() {
+	storageConfigMu.Lock()
+	defer storageConfigMu.Unlock()
 	UploadBaseUrl = strings.TrimRight(setting.GetUploadBaseUrl(), "/")
 	if oss := NewOSSStorageFromEnv(common.GetEnvOrDefaultString, common.GetEnvOrDefaultBool); oss != nil {
 		DefaultStorage = oss
@@ -61,6 +65,12 @@ func ApplyStorageConfig() {
 	}
 	DefaultStorage = &LocalStorage{Dir: UploadDir, BaseUrl: UploadBaseUrl}
 	common.SysLog("storage: local disk " + UploadDir)
+}
+
+func configuredStorage() Storage {
+	storageConfigMu.RLock()
+	defer storageConfigMu.RUnlock()
+	return DefaultStorage
 }
 
 // LocalStorage 本地磁盘存储。

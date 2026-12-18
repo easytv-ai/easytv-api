@@ -17,6 +17,9 @@ func TestAssetLabLibraryCategory(t *testing.T) {
 		t.Fatal(tx.Error)
 	}
 	DB = tx
+	setCategory := func(user, team, id int, old, next string) error {
+		return SetLibraryCategoryTx(tx, user, team, id, old, next, func(int64) error { return nil })
+	}
 	defer func() { tx.Rollback(); DB = db }()
 	must := func(err error) {
 		t.Helper()
@@ -52,7 +55,7 @@ func TestAssetLabLibraryCategory(t *testing.T) {
 	page := &common.PageInfo{Page: 1, PageSize: 100}
 	list := func(user, space int, source, category string, want ...int) {
 		t.Helper()
-		rows, total, err := GetAssets(AssetFilter{UserId: user, TeamId: space, Space: true, OmitMedia: source == "", Source: source, LibraryCategory: category}, page)
+		rows, total, err := GetAssets(AssetFilter{UserId: user, TeamId: space, Space: true, Source: source, LibraryCategory: category}, page)
 		must(err)
 		expectIDs(rows, total, want...)
 	}
@@ -64,7 +67,7 @@ func TestAssetLabLibraryCategory(t *testing.T) {
 	}
 	denied := func(user, space, id int, previous, category string) {
 		t.Helper()
-		if err := SetLibraryCategory(user, space, id, previous, category); !errors.Is(err, ErrNotFound) {
+		if err := setCategory(user, space, id, previous, category); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("unexpected classification result for user=%d team=%d asset=%d: %v", user, space, id, err)
 		}
 	}
@@ -87,7 +90,7 @@ func TestAssetLabLibraryCategory(t *testing.T) {
 	for _, a := range []*Asset{imported, projectCopy, auxCopy} {
 		must(a.InsertTx(tx))
 	}
-	list(uid, 0, "", "", upload.Id, generated.Id, compose.Id, imported.Id)
+	list(uid, 0, "", "")
 	list(uid, 0, AssetSourceUpload, "", upload.Id, imported.Id)
 	list(uid, 0, AssetSourceGenerated, "", generated.Id, compose.Id)
 	list(uid, 0, AssetLibrary, "")
@@ -96,12 +99,12 @@ func TestAssetLabLibraryCategory(t *testing.T) {
 	denied(uid, 0, upload.Id, "", "invalid")
 	denied(owner, 0, upload.Id, "", "character")
 
-	must(SetLibraryCategory(uid, 0, media.Id, "", "scene"))
-	must(SetLibraryCategory(uid, 0, media.Id, "", "scene")) // 同一请求重试
-	must(SetLibraryCategory(uid, 0, projectCopy.Id, "", "scene"))
-	must(SetLibraryCategory(uid, 0, generated.Id, "", "character"))
-	must(SetLibraryCategory(uid, 0, generated.Id, "character", "prop"))
-	if err := SetLibraryCategory(uid, 0, generated.Id, "character", ""); !errors.Is(err, ErrLibraryChanged) {
+	must(setCategory(uid, 0, media.Id, "", "scene"))
+	must(setCategory(uid, 0, media.Id, "", "scene")) // 同一请求重试
+	must(setCategory(uid, 0, projectCopy.Id, "", "scene"))
+	must(setCategory(uid, 0, generated.Id, "", "character"))
+	must(setCategory(uid, 0, generated.Id, "character", "prop"))
+	if err := setCategory(uid, 0, generated.Id, "character", ""); !errors.Is(err, ErrLibraryChanged) {
 		t.Fatalf("stale removal must not overwrite the new category: %v", err)
 	}
 	list(uid, 0, AssetLibrary, "", media.Id, projectCopy.Id, generated.Id)
@@ -109,12 +112,12 @@ func TestAssetLabLibraryCategory(t *testing.T) {
 	list(uid, 0, AssetLibrary, "prop", generated.Id)
 	list(uid, 0, AssetSourceUpload, "", upload.Id, imported.Id)
 	list(uid, 0, AssetSourceGenerated, "", generated.Id, compose.Id)
-	list(uid, 0, "", "", upload.Id, generated.Id, compose.Id, imported.Id, media.Id, projectCopy.Id)
-	must(SetLibraryCategory(uid, 0, generated.Id, "prop", ""))
-	must(SetLibraryCategory(uid, 0, media.Id, "scene", ""))
+	list(uid, 0, "", "", media.Id, projectCopy.Id, generated.Id)
+	must(setCategory(uid, 0, generated.Id, "prop", ""))
+	must(setCategory(uid, 0, media.Id, "scene", ""))
 	list(uid, 0, AssetLibrary, "", projectCopy.Id)
-	list(uid, 0, "", "", upload.Id, generated.Id, compose.Id, imported.Id, projectCopy.Id)
-	must(SetLibraryCategory(uid, 0, media.Id, "", "style"))
+	list(uid, 0, "", "", projectCopy.Id)
+	must(setCategory(uid, 0, media.Id, "", "style"))
 
 	// 团队成员可查看已收录素材，但只有仍在该团队且可编辑的上传者能修改分类。
 	viewerAsset := add(viewer, team.Id, AssetSourceUpload, "")
@@ -123,7 +126,7 @@ func TestAssetLabLibraryCategory(t *testing.T) {
 	denied(former, team.Id, formerAsset.Id, "", "style")
 	denied(uid, 0, teamMedia.Id, "", "style")
 	denied(uid, team.Id, media.Id, "style", "")
-	must(SetLibraryCategory(uid, team.Id, teamMedia.Id, "", "video"))
+	must(setCategory(uid, team.Id, teamMedia.Id, "", "video"))
 	denied(owner, team.Id, teamMedia.Id, "video", "")
 	list(viewer, team.Id, AssetLibrary, "video", teamMedia.Id)
 	list(uid, 0, AssetLibrary, "video")
@@ -132,8 +135,8 @@ func TestAssetLabLibraryCategory(t *testing.T) {
 	must(TrashTemporaryMedia(uid, 0, []int{temporary.Id, media.Id, projectCopy.Id, aux.Id}))
 	var hidden int64
 	must(tx.Model(&Asset{}).Where("id = ?", temporary.Id).Count(&hidden).Error)
-	if hidden != 0 {
-		t.Fatal("unused temporary media was not retired")
+	if hidden != 1 {
+		t.Fatal("young media without confirmed file identity must be retained")
 	}
 	must(tx.First(&Asset{}, aux.Id).Error)
 	trash("")

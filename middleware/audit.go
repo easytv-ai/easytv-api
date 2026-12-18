@@ -56,8 +56,9 @@ var auditRouteActions = map[string]string{
 	"DELETE /admin/canvas/:id":     "canvas.delete",
 
 	// ---- 创作域：资产 ----
-	"PUT /admin/asset/:id/status": "asset.status_change",
-	"DELETE /admin/asset/:id":     "asset.delete",
+	"POST /admin/asset/storage-activity/retry": "asset.storage_retry",
+	"PUT /admin/asset/:id/status":              "asset.status_change",
+	"DELETE /admin/asset/:id":                  "asset.delete",
 
 	// ---- 创作域：作品 ----
 	"PUT /admin/work/:id":        "work.update",

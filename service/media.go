@@ -520,9 +520,12 @@ func setMediaProgress(j *model.MediaJob, p int) {
 // discardMediaAssets 只回收已确认由调用方管理、无依赖的加工文件。按归属分组复用整批核验，
 // 不销毁任何存储对象，普通素材或借来的资产不属于这里的清理范围。
 func discardMediaAssets(list []*model.Asset) {
+	if !AutomaticRecycleEnabled() {
+		return
+	}
 	byScope := make(map[mediaScope][]int)
 	for _, a := range list {
-		if !a.IsTemporaryMedia() || a.Id <= 0 {
+		if !a.IsTemporaryMedia() || a.Id <= 0 || a.RecycleAfter <= 0 || a.RecycleAfter > common.GetTimestamp() {
 			continue
 		}
 		scope := mediaScope{userId: a.UserId, teamId: a.TeamId}

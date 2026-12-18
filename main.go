@@ -288,8 +288,8 @@ func startBackgroundTasks() {
 			time.Sleep(24 * time.Hour)
 		}
 	}()
-	// 兼容期保留回收站和历史存储队列，等文件归属及旧引用核验完成后再另行放行。
-	common.SysLog("asset protection active: trash purge and storage delete retries are paused")
+	// 主动删除和加工文件各自核验凭证。旧 storage_garbage 队列不能作为对象回收授权。
+	go service.RunAssetExpiry(context.Background())
 }
 
 // purgeAuditLogs 按 AuditLogRetentionDays 删除过期审计日志（每批 5000 条）。

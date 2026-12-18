@@ -30,9 +30,15 @@ type Asset struct {
 	Duration    float64 `json:"duration" gorm:"default:0;comment:时长秒（音视频）"`
 	Source      string  `json:"source" gorm:"type:varchar(20);default:'upload';comment:来源：upload/generated"`
 	// 来源保留生产方式。用途随跨空间副本传递，收录分类只属于当前空间中的这条记录。
-	Purpose         string `json:"purpose,omitempty" gorm:"type:varchar(16);default:null"`
-	LibraryCategory string `json:"library_category,omitempty" gorm:"type:varchar(20);default:null"`
-	TaskId          int    `json:"task_id" gorm:"default:0;comment:产物来源任务ID"`
+	Purpose          string `json:"purpose,omitempty" gorm:"type:varchar(16);default:null"`
+	LibraryCategory  string `json:"library_category,omitempty" gorm:"type:varchar(20);default:null"`
+	RecycleAfter     int64  `json:"-" gorm:"index;default:null"`
+	MediaPurgeProof  string `json:"-" gorm:"type:char(64);default:null"`
+	MediaReviewedAt  int64  `json:"-" gorm:"default:null"`
+	StorageCheck     string `json:"-" gorm:"size:32;default:null"`
+	StorageCheckedAt int64  `json:"-" gorm:"index;default:null"`
+	StorageRetryAt   int64  `json:"-" gorm:"index;default:null"`
+	TaskId           int    `json:"task_id" gorm:"default:0;comment:产物来源任务ID"`
 	// ImportFrom 跨空间引入（API.md 36.1）时的源资产 id：同一资产在同一空间只复制一行
 	ImportFrom int            `json:"import_from,omitempty" gorm:"default:0;index;comment:跨空间引入的源资产ID"`
 	CreatedAt  int64          `json:"created_at" gorm:"bigint;comment:创建时间（Unix 秒）"`
@@ -107,6 +113,10 @@ func (a *Asset) InsertTx(tx *gorm.DB) error {
 	a.CreatedAt = common.GetTimestamp()
 	if a.Source == "" {
 		a.Source = AssetSourceUpload
+	}
+	// 只为新版原生加工文件和附件建立回收期限。旧行、跨空间副本不做推断。
+	if a.Source == AssetSourceMedia && a.ImportFrom == 0 && a.LibraryCategory == "" {
+		a.RecycleAfter = a.CreatedAt + MediaRetentionSeconds
 	}
 	return tx.Create(a).Error
 }
@@ -221,8 +231,6 @@ type AssetFilter struct {
 	Source          string
 	LibraryCategory string
 	Keyword         string
-	// OmitMedia 用户资产列表默认不收加工文件（裁切 / 抽帧 / 蒙版，source=media）。显式传 source 时不忽略。
-	OmitMedia bool
 	// 用户侧空间（API.md 20）：Space=true 时 TeamId=0 只取 team_id=0（配合 UserId），TeamId>0 取该团队全部资产（忽略 UserId）
 	Space  bool
 	TeamId int
@@ -254,7 +262,7 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	if filter.Type != "" {
 		query = query.Where("type = ?", filter.Type)
 	}
-	if filter.Source == AssetLibrary {
+	if filter.IsLibrary() {
 		query = query.Where("library_category <> '' AND COALESCE(purpose, '') <> 'auxiliary'")
 		if filter.LibraryCategory != "" {
 			query = query.Where("library_category = ?", filter.LibraryCategory)
@@ -266,7 +274,7 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 		}
 	} else if filter.Source != "" {
 		query = query.Where("source = ? AND COALESCE(purpose, '') NOT IN ('project','auxiliary')", filter.Source)
-	} else if filter.OmitMedia {
+	} else {
 		query = visibleAssets(query)
 	}
 	if filter.Keyword != "" {
@@ -434,7 +442,7 @@ func SumAssetSize(userIds []int) int64 {
 		return 0
 	}
 	var n int64
-	DB.Model(&Asset{}).Select("COALESCE(SUM(size), 0)").Where("user_id IN ?", userIds).Scan(&n)
+	DB.Model(&Asset{}).Scopes(BillableAssets).Select("COALESCE(SUM(size), 0)").Where("user_id IN ?", userIds).Scan(&n)
 	return n
 }
 

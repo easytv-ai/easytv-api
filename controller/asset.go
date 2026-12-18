@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"path"
@@ -32,9 +33,8 @@ func GetMyAssets(c *gin.Context) {
 		Source:          strings.TrimSpace(c.Query("source")),
 		LibraryCategory: strings.TrimSpace(c.Query("category")),
 		Keyword:         strings.TrimSpace(c.Query("keyword")),
-		OmitMedia:       strings.TrimSpace(c.Query("source")) == "",
 	}
-	if filter.LibraryCategory != "" && (filter.Source != model.AssetLibrary || !model.ValidLibraryCategory(filter.LibraryCategory)) {
+	if filter.LibraryCategory != "" && (!filter.IsLibrary() || !model.ValidLibraryCategory(filter.LibraryCategory)) {
 		common.ApiErrorMsg(c, "无效的资产分类")
 		return
 	}
@@ -70,7 +70,7 @@ func SetMyAssetLibrary(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的资产分类")
 		return
 	}
-	err := model.SetLibraryCategory(c.GetInt("id"), teamIdOf(c), paramInt(c, "id"), *req.Previous, *req.Category)
+	err := service.SetLibraryCategory(c.GetInt("id"), teamIdOf(c), paramInt(c, "id"), *req.Previous, *req.Category)
 	if errors.Is(err, model.ErrLibraryChanged) {
 		common.ApiErrorData(c, err.Error(), gin.H{"reason": "library_changed"})
 		return
@@ -174,19 +174,47 @@ func UploadAsset(c *gin.Context) {
 	key := service.NewStorageKey(filename)
 	source := model.AssetSourceUpload
 	purpose := ""
-	switch strings.TrimSpace(c.PostForm("source")) {
+	intent := strings.TrimSpace(c.PostForm("source"))
+	switch intent {
+	case "", model.AssetSourceUpload:
+	case model.AssetSourceCompose:
+		if !strings.HasPrefix(mimeType, "video/") {
+			common.ApiErrorMsg(c, "合成成片须为视频")
+			return
+		}
+		source = model.AssetSourceCompose
 	case model.AssetSourceMedia:
+		if !strings.HasPrefix(mimeType, "image/") && !strings.HasPrefix(mimeType, "audio/") && !strings.HasPrefix(mimeType, "video/") {
+			common.ApiErrorMsg(c, "加工素材须为图片、音频或视频")
+			return
+		}
 		source = model.AssetSourceMedia
+	case "cover", "skill_video":
+		cover := intent == "cover"
+		if projectId != 0 || (cover && !strings.HasPrefix(mimeType, "image/")) || (!cover && !strings.HasPrefix(mimeType, "video/")) {
+			common.ApiErrorMsg(c, "附件类型不匹配")
+			return
+		}
+		source, purpose = model.AssetSourceMedia, model.AssetPurposeAuxiliary
 	case model.AssetPurposeAuxiliary, "avatar":
-		// 仅允许小型图片，仍校验配额。头像永远属于个人，不能落入当前团队。
+		// 仅允许小型图片。头像永远属于个人，不能落入当前团队。
 		if !strings.HasPrefix(mimeType, "image/") || header.Size > 4<<20 || projectId != 0 {
 			common.ApiErrorMsg(c, "辅助图片须小于或等于 4 MB")
 			return
 		}
-		if strings.TrimSpace(c.PostForm("source")) == "avatar" {
+		if intent == "avatar" {
 			teamId = 0
 		}
 		source, purpose = model.AssetSourceMedia, model.AssetPurposeAuxiliary
+	default:
+		common.ApiErrorMsg(c, "无效的上传用途")
+		return
+	}
+	if source == model.AssetSourceMedia || source == model.AssetSourceCompose {
+		if !uploadMatchesMedia(src, mimeType) {
+			common.ApiErrorMsg(c, "无法识别文件或内容与媒体类型不符")
+			return
+		}
 	}
 	asset := &model.Asset{
 		UserId:     userId,
@@ -230,6 +258,41 @@ func UploadAsset(c *gin.Context) {
 		go service.EnsureAssetCover(asset)
 	}
 	common.ApiSuccess(c, asset)
+}
+
+// 特殊用途不能只信任表单声明。仅检查允许的媒体容器，不把文件名当作内容凭据。
+func uploadMatchesMedia(src io.ReadSeeker, declared string) bool {
+	var header [512]byte
+	n, err := io.ReadFull(src, header[:])
+	if err != nil && err != io.ErrUnexpectedEOF {
+		return false
+	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	data := header[:n]
+	kind := model.AssetTypeFromMime(declared)
+	actual := model.AssetTypeFromMime(http.DetectContentType(data))
+	if n >= 12 && string(data[4:8]) == "ftyp" {
+		switch string(data[8:12]) {
+		case "avif", "avis", "heic", "heix", "mif1":
+			return kind == model.AssetTypeImage
+		case "M4A ", "M4B ":
+			return kind == model.AssetTypeAudio
+		default:
+			// 浏览器导出的 MP4 音频和视频共用容器。
+			return kind == model.AssetTypeVideo || kind == model.AssetTypeAudio
+		}
+	}
+	if kind == model.AssetTypeAudio && n >= 4 {
+		if string(data[:4]) == "fLaC" || data[0] == 0xff && data[1]&0xe0 == 0xe0 && actual != model.AssetTypeImage {
+			return true
+		}
+		if actual == model.AssetTypeVideo && http.DetectContentType(data) == "video/webm" {
+			return true
+		}
+	}
+	return (kind == model.AssetTypeImage || kind == model.AssetTypeVideo || kind == model.AssetTypeAudio) && actual == kind
 }
 
 // RenameMyAsset 只修改展示名，不移动存储文件。
@@ -348,15 +411,55 @@ func GetMyTrashAssets(c *gin.Context) {
 	pagedResponse(c, list, total)
 }
 
-// PurgeMyAsset 兼容旧客户端，保护期拒绝物理删除。
+// PurgeMyAsset 彻底删除当前空间本人的回收站记录。单条拒绝保留明确的失败原因。
 func PurgeMyAsset(c *gin.Context) {
 	id := paramInt(c, "id")
 	if id == 0 {
 		common.ApiErrorMsg(c, "无效的资产 ID")
 		return
 	}
-	_, err := model.PurgeUserAsset(c.GetInt("id"), teamIdOf(c), id)
-	respondModelError(c, err, "删除失败")
+	if !model.StorageTrackingEnabled(model.DB) {
+		_, err := model.PurgeUserAsset(c.GetInt("id"), teamIdOf(c), id)
+		respondModelError(c, err, "删除失败")
+		return
+	}
+	purgeAssets(c, []int{id}, true)
+}
+
+func BatchPurgeMyAssets(c *gin.Context) {
+	var req struct {
+		IDs []int `json:"ids"`
+	}
+	if c.ShouldBindJSON(&req) != nil || len(req.IDs) == 0 || len(req.IDs) > assetTrashBatchLimit {
+		common.ApiErrorMsg(c, "一次请选择 1 至 100 条回收站素材")
+		return
+	}
+	ids := normalizeAssetIds(req.IDs)
+	if len(ids) == 0 {
+		common.ApiErrorMsg(c, "无效的资产 ID")
+		return
+	}
+	purgeAssets(c, ids, false)
+}
+
+func purgeAssets(c *gin.Context, ids []int, single bool) {
+	result, err := service.PurgeAssets(c.Request.Context(), c.GetInt("id"), teamIdOf(c), ids)
+	if err != nil {
+		respondModelError(c, err, "无法核验回收站素材")
+		return
+	}
+	if single && len(result.Purged) == 0 {
+		switch {
+		case len(result.Missing) > 0:
+			common.ApiErrorData(c, "素材已不存在或不在当前回收站", gin.H{"reason": "not_found"})
+		case len(result.Protected) > 0:
+			common.ApiErrorData(c, "素材仍被使用，无法彻底删除", gin.H{"reason": "asset_protected"})
+		default:
+			common.ApiErrorData(c, "原始文件或封面尚未完成核验，已保留在回收站", gin.H{"reason": "asset_check_incomplete"})
+		}
+		return
+	}
+	common.ApiSuccess(c, result)
 }
 
 // RestoreMyAsset 恢复资产（POST /user/asset/:id/restore）。
