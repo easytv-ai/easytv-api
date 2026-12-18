@@ -155,6 +155,7 @@ func GetSkillRank(period string, limit int) []SkillRankRow {
 		}
 		for _, r := range rows {
 			if s := byId[r.SkillId]; s != nil && s.PublicVisible() {
+				s.PublicView()
 				out = append(out, SkillRankRow{Skill: s, Calls: r.Calls, Stars: s.Stars})
 				seen[s.Id] = true
 			}
@@ -162,7 +163,7 @@ func GetSkillRank(period string, limit int) []SkillRankRow {
 	}
 	if len(out) < limit {
 		var extra []*Skill
-		DB.Where("status = ? AND (user_id = 0 OR review_status = ?)", SkillStatusOn, SkillReviewPublished).
+		DB.Where(publicSkillSQL, SkillStatusOn, SkillReviewPublished).
 			Order("uses desc, stars desc, id desc").Limit(limit * 2).Find(&extra)
 		for _, s := range extra {
 			if len(out) >= limit {
@@ -171,6 +172,7 @@ func GetSkillRank(period string, limit int) []SkillRankRow {
 			if seen[s.Id] {
 				continue
 			}
+			s.PublicView()
 			out = append(out, SkillRankRow{Skill: s, Calls: calls[s.Id], Stars: s.Stars})
 		}
 	}

@@ -219,10 +219,21 @@ func subjectAppearance(s *model.Subject, name string) ([]model.SubjectRef, strin
 	return refs, desc
 }
 
-// 旧版本也可能带有来自其他空间的素材，引用时按当前主体的归属重新校验。
+// 旧版本也可能带有来自其他空间的素材，引用时按当前主体的归属与共享关联重新校验。
 func subjectAssetAvailable(s *model.Subject, assetID int, kind string) bool {
 	asset, err := model.GetUserAsset(s.UserId, assetID)
-	return err == nil && asset.TeamId == s.TeamId && asset.Type == kind
+	if err != nil || asset.Type != kind {
+		return false
+	}
+	if asset.TeamId == s.TeamId {
+		return true
+	}
+	// 旧共享主体的个人参考图需仍在当前共享版本可见，不能仅凭历史快照复活已撤销的引用。
+	if asset.TeamId != 0 || s.TeamId <= 0 || s.Shared != 1 {
+		return false
+	}
+	active, err := model.GetUserSubject(s.UserId, s.TeamId, s.Id)
+	return err == nil && active.UserId == asset.UserId && active.Shared == 1 && subjectReferencesInput(active, asset)
 }
 
 // ApplySubjectsToTask 把主体的参考图并入 inputs、描述追加到提示词末尾。

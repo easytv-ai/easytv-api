@@ -18,7 +18,7 @@ func CORS() gin.HandlerFunc {
 		c.Header("Access-Control-Allow-Origin", origin)
 		c.Header("Access-Control-Allow-Credentials", "true")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS, PATCH")
-		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, EasyTV-User, EasyTV-Device, EasyTV-Team, Accept-Language, X-Requested-With")
+		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, EasyTV-User, EasyTV-Device, EasyTV-Team, Accept-Language, X-Requested-With, Idempotency-Key")
 		c.Header("Access-Control-Max-Age", "86400")
 
 		if c.Request.Method == "OPTIONS" {

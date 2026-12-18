@@ -12,6 +12,8 @@ import (
 
 // Canvas 画布：工作流草稿，graph 由前端 CanvasWorkspace 定义、后端透传。见 API.md 1.2。
 type Canvas struct {
+	CloneHints   string         `json:"-" gorm:"-"` // 仅供已冻结作品的做同款预览，不复制给用户
+	FrozenWorks  int            `json:"-" gorm:"-"`
 	Id           int            `json:"id" gorm:"comment:画布ID"`
 	UserId       int            `json:"user_id" gorm:"index;comment:所有者用户ID"`
 	ProjectId    int            `json:"project_id" gorm:"index;default:0;comment:所属项目ID"`
@@ -24,6 +26,7 @@ type Canvas struct {
 	CreatedAt    int64          `json:"created_at" gorm:"bigint;comment:创建时间（Unix 秒）"`
 	UpdatedAt    int64          `json:"updated_at" gorm:"bigint;comment:更新时间（Unix 秒）"`
 	DeletedAt    gorm.DeletedAt `json:"deleted_at" gorm:"index;comment:回收站时间"`
+	TrashBatch   string         `json:"-" gorm:"type:char(32);comment:所属项目级联移除批次"`
 }
 
 func (Canvas) TableName() string { return "canvas" }
@@ -116,12 +119,59 @@ func GetProjectCanvases(userId, projectId int) (list []*Canvas, err error) {
 	return list, err
 }
 
+// SaveCanvasDraft 页面保存常常带上原画布名。只有作者确实改名时才尝试联动项目名。
+func SaveCanvasDraft(actorId int, cv *Canvas, version int, fields map[string]any) (newVersion int, updatedAt int64, err error) {
+	name, _ := fields["name"].(string)
+	if cv.ProjectId <= 0 || actorId != cv.UserId || name == "" || name == cv.Name {
+		newVersion, updatedAt, err = saveCanvas(cv.UserId, cv.Id, version, fields, &cv.FrozenWorks)
+		if err == nil {
+			TouchProject(cv.ProjectId)
+		}
+		return
+	}
+	// 与项目移动保持相同锁序。只同步仍与原画布同名的单画布项目，避免覆盖
+	// 独立改过的项目名（含仅大小写不同）。画布乐观锁冲突时项目更新一并回滚。
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		projectName := gorm.Expr(`CASE WHEN CAST(name AS BINARY) = ?
+			AND NOT EXISTS (SELECT 1 FROM canvas WHERE project_id = ? AND id <> ? AND deleted_at IS NULL)
+			THEN ? ELSE name END`, cv.Name, cv.ProjectId, cv.Id, name)
+		if err := tx.Model(&Project{}).Where("id = ? AND user_id = ?", cv.ProjectId, actorId).
+			Updates(map[string]any{"name": projectName, "updated_at": common.GetTimestamp()}).Error; err != nil {
+			return err
+		}
+		var saveErr error
+		newVersion, updatedAt, saveErr = saveCanvasTx(tx, cv.UserId, cv.Id, version, fields, &cv.FrozenWorks)
+		return saveErr
+	})
+	return
+}
+
 // SaveCanvas 乐观锁保存：version 匹配才更新并 +1。fields 中可含 name/graph/thumbnail_url。
 func SaveCanvas(userId, id, version int, fields map[string]any) (newVersion int, updatedAt int64, err error) {
+	return saveCanvas(userId, id, version, fields, nil)
+}
+
+func saveCanvas(userId, id, version int, fields map[string]any, frozen *int) (newVersion int, updatedAt int64, err error) {
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		var e error
+		newVersion, updatedAt, e = saveCanvasTx(tx, userId, id, version, fields, frozen)
+		return e
+	})
+	return
+}
+
+func saveCanvasTx(tx *gorm.DB, userId, id, version int, fields map[string]any, frozen *int) (newVersion int, updatedAt int64, err error) {
+	count, err := freezeBeforeCanvasEdit(tx, userId, id, version, fields)
+	if err != nil {
+		return 0, 0, err
+	}
+	if frozen != nil {
+		*frozen = count
+	}
 	updatedAt = common.GetTimestamp()
 	fields["updated_at"] = updatedAt
 	fields["version"] = gorm.Expr("version + 1")
-	result := DB.Model(&Canvas{}).
+	result := tx.Model(&Canvas{}).
 		Where("id = ? AND user_id = ? AND version = ?", id, userId, version).
 		Updates(fields)
 	if result.Error != nil {
@@ -130,7 +180,7 @@ func SaveCanvas(userId, id, version int, fields map[string]any) (newVersion int,
 	if result.RowsAffected == 0 {
 		// 区分：不存在 vs 版本冲突
 		var count int64
-		DB.Model(&Canvas{}).Where("id = ? AND user_id = ?", id, userId).Count(&count)
+		tx.Model(&Canvas{}).Where("id = ? AND user_id = ?", id, userId).Count(&count)
 		if count == 0 {
 			return 0, 0, ErrNotFound
 		}
@@ -220,9 +270,14 @@ func AdminTrashCanvas(id int) error {
 	return nil
 }
 
+// 即使历史回收站行仍保留分享状态，恢复也不会重新开放旧链接。
+func canvasRestoreFields() map[string]any {
+	return map[string]any{"deleted_at": nil, "trash_batch": "", "share_enabled": false, "share_token": ""}
+}
+
 // AdminRestoreCanvas 管理端恢复。
 func AdminRestoreCanvas(id int) error {
-	result := DB.Unscoped().Model(&Canvas{}).Where("id = ? AND deleted_at IS NOT NULL", id).Update("deleted_at", nil)
+	result := DB.Unscoped().Model(&Canvas{}).Where("id = ? AND deleted_at IS NOT NULL", id).Updates(canvasRestoreFields())
 	if result.Error != nil {
 		return result.Error
 	}
@@ -232,17 +287,7 @@ func AdminRestoreCanvas(id int) error {
 	return nil
 }
 
-// AdminDeleteCanvas 管理端物理删除。
-func AdminDeleteCanvas(id int) error {
-	result := DB.Unscoped().Where("id = ?", id).Delete(&Canvas{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
+func AdminDeleteCanvas(id int) error { return ErrPurgePaused }
 
 // GetUserTrashCanvases 用户回收站画布（不含 graph）。
 func GetUserTrashCanvases(userId int, pageInfo *common.PageInfo) (list []*Canvas, total int64, err error) {
@@ -261,11 +306,18 @@ func RestoreCanvas(userId, id int) error {
 		if err := tx.Unscoped().Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).First(cv).Error; err != nil {
 			return ErrNotFound
 		}
-		if err := tx.Unscoped().Model(&Canvas{}).Where("id = ?", id).Update("deleted_at", nil).Error; err != nil {
-			return err
-		}
 		if cv.ProjectId > 0 {
-			return tx.Unscoped().Model(&Project{}).Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", cv.ProjectId, userId).Update("deleted_at", nil).Error
+			if err := tx.Unscoped().Model(&Project{}).Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", cv.ProjectId, userId).
+				Updates(map[string]any{"deleted_at": nil, "trash_batch": ""}).Error; err != nil {
+				return err
+			}
+		}
+		result := tx.Unscoped().Model(&Canvas{}).Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).Updates(canvasRestoreFields())
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrNotFound
 		}
 		return nil
 	})

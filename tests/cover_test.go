@@ -33,10 +33,15 @@ func TestGenerateVideoCoverViaOSS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
-	if !strings.HasSuffix(cover, "/easytv/2026/09/10/abc_cover.jpg") {
+	const prefix = "https://cdn.example.com/"
+	if !strings.HasPrefix(cover, prefix) || !strings.HasSuffix(cover, ".jpg") {
 		t.Fatalf("cover url = %q", cover)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "easytv", "2026", "09", "10", "abc_cover.jpg"))
+	second, err := service.GenerateVideoCover(srv.URL+"/easytv/2026/09/10/abc.mp4", "easytv/2026/09/10/abc.mp4")
+	if err != nil || second == cover || second == "" {
+		t.Fatalf("second cover must use a fresh object, got %q: %v", second, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(strings.TrimPrefix(cover, prefix))))
 	if err != nil || !strings.HasSuffix(string(data), "fake-jpeg") {
 		t.Fatalf("cover file: %v %q", err, data)
 	}

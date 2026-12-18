@@ -100,7 +100,7 @@ func CreateMediaJob(userId, teamId int, req MediaJobRequest) (*model.MediaJob, e
 		}
 		params = map[string]any{"ranges": ranges}
 	}
-	// 分镜组拼接：多图归属只能在这里查（worker 不认用户），素材列表形状也一并校验
+	// 分镜组拼接：入队前核验素材列表和归属，worker 取出作业时再次核验。
 	if action.Action == "montage" {
 		spec, err := parseMontageParams(params)
 		if err != nil {
@@ -109,6 +109,7 @@ func CreateMediaJob(userId, teamId int, req MediaJobRequest) (*model.MediaJob, e
 		if _, err := validateMontageAssets(userId, teamId, src, spec); err != nil {
 			return nil, err
 		}
+		params["asset_ids"] = spec.AssetIds
 	}
 	if action.Action == "mix_bgm" {
 		if err := validateMixBgm(userId, teamId, src, params); err != nil {
@@ -275,7 +276,7 @@ func ResolveOwnedAsset(userId, teamId, assetId int) (*model.Asset, error) {
 	if err != nil || asset.DeletedAt.Valid {
 		return nil, errors.New("素材不存在")
 	}
-	if asset.UserId != userId && !(teamId > 0 && asset.TeamId == teamId) {
+	if !inputAssetInScope(asset, userId, teamId) {
 		return nil, errors.New("素材不存在")
 	}
 	return asset, nil
@@ -322,7 +323,7 @@ func runMediaJob(j *model.MediaJob) {
 		finishMediaFail(j, "不支持的处理动作")
 		return
 	}
-	src, err := model.GetAssetByIdUnscoped(j.SourceAssetId)
+	src, err := queuedMediaAsset(j, j.SourceAssetId)
 	if err != nil {
 		finishMediaFail(j, "源素材已不存在")
 		return
@@ -348,8 +349,23 @@ func runMediaJob(j *model.MediaJob) {
 	setMediaProgress(j, 35)
 
 	var params map[string]any
-	if j.Params != "" {
-		_ = json.Unmarshal([]byte(j.Params), &params)
+	if j.Params != "" && json.Unmarshal([]byte(j.Params), &params) != nil {
+		finishMediaFail(j, "作业参数损坏")
+		return
+	}
+	if action.Action == "mix_bgm" {
+		err = validateMixBgm(j.UserId, j.TeamId, src, params)
+	} else if action.Action == "montage" {
+		spec, parseErr := parseMontageParams(params)
+		if parseErr != nil {
+			finishMediaFail(j, parseErr.Error())
+			return
+		}
+		_, err = validateMontageAssets(j.UserId, j.TeamId, src, spec)
+	}
+	if err != nil {
+		finishMediaFail(j, "输入素材不可用，请恢复或重新选择素材")
+		return
 	}
 	if action.Action == "viral_analysis" || action.Action == "viral_accents" {
 		if err := runViralAnalysis(ctx, dir, j, src, srcPath, params); err != nil {
@@ -375,6 +391,9 @@ func runMediaJob(j *model.MediaJob) {
 
 	outputs, created, err := uploadMediaProducts(j, src, products)
 	if err != nil {
+		if errors.Is(err, model.ErrJobClosed) {
+			return
+		}
 		discardMediaAssets(created)
 		finishMediaFail(j, err.Error())
 		return
@@ -425,14 +444,15 @@ func mediaSourceFile(ctx context.Context, dir string, src *model.Asset) (string,
 func uploadMediaProducts(j *model.MediaJob, src *model.Asset, products []mediaProduct) ([]model.MediaOutput, []*model.Asset, error) {
 	outputs := make([]model.MediaOutput, 0, len(products))
 	created := make([]*model.Asset, 0, len(products))
-	for _, p := range products {
+	for i, p := range products {
 		asset, err := SaveAssetFromFile(p.Path, AssetDraft{
+			Output: model.OutputSlot{MediaId: j.Id, TaskId: j.TaskId, Name: fmt.Sprint(i)},
 			UserId: j.UserId, TeamId: j.TeamId, ProjectId: j.ProjectId, TaskId: j.TaskId,
 			Type: p.Type, Name: p.Name, Mime: p.Mime, Source: model.AssetSourceMedia,
 			Duration: p.Duration, Width: p.Width, Height: p.Height,
 		})
 		if err != nil {
-			return nil, created, fmt.Errorf("保存产物失败：%v", err)
+			return nil, created, fmt.Errorf("保存产物失败：%w", err)
 		}
 		created = append(created, asset)
 		outputs = append(outputs, model.MediaOutput{
@@ -479,9 +499,11 @@ func createStoryboardTask(j *model.MediaJob, src *model.Asset, frames []*model.A
 }
 
 func finishMediaFail(j *model.MediaJob, msg string) {
-	_ = model.UpdateMediaJob(j.Id, map[string]any{
+	if err := model.UpdateMediaJob(j.Id, map[string]any{
 		"status": model.MediaStatusFailed, "error": truncate(msg, 500), "finished_at": common.GetTimestamp(),
-	})
+	}); err != nil {
+		return
+	}
 	Track(j.UserId, "media_fail", map[string]any{"job_id": j.Id, "action": j.Action, "error": truncate(msg, 120)})
 	recordMediaAudit(j, "media.process.complete", fmt.Sprintf("%s 处理失败：%s", j.Action, truncate(msg, 120)), false)
 	label := j.Action
@@ -495,11 +517,21 @@ func setMediaProgress(j *model.MediaJob, p int) {
 	_ = model.UpdateMediaJob(j.Id, map[string]any{"progress": p})
 }
 
-// discardMediaAssets 回滚已经落库的产物（含存储里的文件）。
+// discardMediaAssets 只回收已确认由调用方管理、无依赖的加工文件。按归属分组复用整批核验，
+// 不销毁任何存储对象，普通素材或借来的资产不属于这里的清理范围。
 func discardMediaAssets(list []*model.Asset) {
+	byScope := make(map[mediaScope][]int)
 	for _, a := range list {
-		RemoveStored(a.StorageKey)
-		_ = model.DB.Unscoped().Delete(&model.Asset{}, a.Id).Error
+		if !a.IsTemporaryMedia() || a.Id <= 0 {
+			continue
+		}
+		scope := mediaScope{userId: a.UserId, teamId: a.TeamId}
+		byScope[scope] = append(byScope[scope], a.Id)
+	}
+	for scope, ids := range byScope {
+		if err := model.TrashTemporaryMedia(scope.userId, scope.teamId, ids); err != nil {
+			common.SysError(fmt.Sprintf("temporary media held count=%d: %v", len(ids), err))
+		}
 	}
 }
 

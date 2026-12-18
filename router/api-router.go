@@ -148,6 +148,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/project/:id/restore", controller.RestoreProject)
 				selfRoute.DELETE("/project/:id/purge", controller.PurgeProject)
 				selfRoute.POST("/project/:id/move", controller.MoveProject) // 项目换空间（API.md 20）
+				selfRoute.POST("/project/:id/move-preview", controller.PreviewProjectMove)
 				// 项目评论批注（API.md 10.10）
 				selfRoute.GET("/project/:id/comment", controller.GetProjectComments)
 				selfRoute.POST("/project/:id/comment", controller.CreateProjectComment)
@@ -179,11 +180,14 @@ func SetApiRouter(router *gin.Engine) {
 				// 资产
 				selfRoute.GET("/asset", controller.GetMyAssets)
 				selfRoute.GET("/asset/trash", controller.GetMyTrashAssets)
+				selfRoute.GET("/asset/storage-summary", controller.AssetStorageSummary)
+				selfRoute.POST("/asset/delete-preview", controller.PreviewAssetTrash)
 				selfRoute.POST("/asset/upload", controller.UploadAsset)
 				selfRoute.POST("/asset/import", controller.ImportMyAssets) // 跨空间引入（API.md 36.1）
 				selfRoute.POST("/asset/delete", controller.TrashMyAssets)  // 多选进回收站
 				selfRoute.GET("/asset/:id", controller.GetMyAsset)
 				selfRoute.PUT("/asset/:id", controller.RenameMyAsset)
+				selfRoute.PUT("/asset/:id/library", controller.SetMyAssetLibrary)
 				selfRoute.POST("/asset/:id/favorite", controller.ToggleAssetFavorite)
 				selfRoute.GET("/asset/:id/refs", controller.GetMyAssetRefs)
 				selfRoute.POST("/asset/:id/extend", middleware.UserCriticalRateLimit("task"), controller.ExtendMyAsset)
@@ -360,6 +364,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/team", controller.GetMyTeam)
 				selfRoute.GET("/team/mine", controller.GetMyTeams) // 空间切换器（API.md 20）
 				selfRoute.PUT("/team", controller.RenameMyTeam)
+				selfRoute.PUT("/team/asset-copy", controller.UpdateAssetCopyPolicy)
 				selfRoute.POST("/team/invite", controller.RegenerateTeamInvite)
 				selfRoute.POST("/team/join", middleware.CriticalRateLimit(), controller.JoinTeam)
 				selfRoute.POST("/team/quit", controller.QuitTeam)

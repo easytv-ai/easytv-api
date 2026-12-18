@@ -6,7 +6,7 @@ import (
 	"io"
 	"time"
 
-	"easytv-api/setting"
+	"easytv-api/model"
 )
 
 // QiniuStorage 七牛云存储（Storage 接口实现）：配置中 AK/SK 非空即启用（setting.IsQiniuEnabled）。
@@ -25,10 +25,4 @@ func (s *QiniuStorage) Save(key string, r io.Reader) (string, error) {
 	return uploadBytesToQiniu(ctx, key, r)
 }
 
-// Remove 删除七牛文件（不存在视为成功）。
-func (s *QiniuStorage) Remove(key string) error {
-	if !isSafeKey(key) {
-		return errors.New("invalid storage key")
-	}
-	return DeleteQiniuFile(setting.GetQiniuBucketName(), key)
-}
+func (s *QiniuStorage) Remove(key string) error { return model.ErrPurgePaused }

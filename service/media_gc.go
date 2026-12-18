@@ -2,7 +2,6 @@ package service
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"easytv-api/model"
@@ -59,8 +58,8 @@ func ReleaseDroppedMedia(ownerUserId int, oldGraph, newGraph string) {
 	ReleaseMediaAssets(ownerUserId, RemovedGraphAssetIds(oldGraph, newGraph))
 }
 
-// ReleaseCanvasGraphs 这些画布已经删掉：图上的抽帧、裁切、蒙版没有别处再用就进回收站。
-// 必须在画布行已经软删或物理删掉之后调用，否则引用检查还会看见这张图。
+// ReleaseCanvasGraphs 仅移除已确认不再被使用的加工文件。
+// 兼容期将回收站中的画布和历史版本也视为引用，确保恢复后不会丢素材。
 func ReleaseCanvasGraphs(rows []model.CanvasGraph) {
 	byOwner := map[int][]int{}
 	for _, row := range rows {
@@ -97,25 +96,9 @@ func RestoreCanvasGraphs(rows []model.CanvasGraph) {
 	reviveMedia(owners, ids)
 }
 
-// ReviveGraphMedia 画布保存或从版本历史恢复之后：图上又出现、但已经在回收站里的加工文件恢复回来。
-// 删节点后撤销、另一个标签页用旧图保存、恢复旧版本，都会让节点回来而文件还躺在回收站
-// （加工文件在回收站列表里不显示，30 天后就被清掉，用户发现不了）。
+// ReviveGraphMedia 撤销节点移除或恢复旧版画布时，仅尝试恢复临时加工文件。
 func ReviveGraphMedia(ownerUserId int, graph string) {
 	reviveMedia([]int{ownerUserId}, GraphAssetIds(graph))
-}
-
-// ReviveTaskInputMedia 任务要用的输入里有已进回收站的加工文件（上一条成功任务用完被清掉的首帧适配图、蒙版）：
-// 重拍沿用旧输入，先恢复回来再提交。
-func ReviveTaskInputMedia(taskUserId, canvasId int, inputsJSON string) {
-	ids := map[int]struct{}{}
-	for _, id := range taskInputAssetIds(inputsJSON) {
-		ids[id] = struct{}{}
-	}
-	owners := []int{taskUserId}
-	if owner := canvasOwnerId(canvasId, taskUserId); owner != taskUserId {
-		owners = append(owners, owner)
-	}
-	reviveMedia(owners, ids)
 }
 
 // reviveMedia 把 ids 里已进回收站的加工文件恢复。ids 来自画布 JSON 或任务输入，不可信：
@@ -142,9 +125,12 @@ func reviveMedia(owners []int, ids map[int]struct{}) {
 		}
 	}
 	for _, a := range assets {
+		if !a.IsTemporaryMedia() {
+			continue
+		}
 		for _, scope := range scopes {
 			if scope.owns(a) {
-				_ = model.RestoreAsset(a.UserId, a.TeamId, a.Id)
+				_ = restoreTemporaryMedia(a)
 				break
 			}
 		}
@@ -168,8 +154,8 @@ func (s mediaScope) owns(a *model.Asset) bool {
 	if a == nil || s.userId <= 0 {
 		return false
 	}
-	if a.UserId == s.userId {
-		return true
+	if a.TeamId == 0 {
+		return a.UserId == s.userId
 	}
 	return s.teamId > 0 && a.TeamId == s.teamId
 }
@@ -225,48 +211,11 @@ func ReleaseMediaAssets(ownerUserId int, ids []int) {
 	}
 	// ids 来自画布 JSON 或任务输入，都是用户可写的：别人的加工文件写进来也不动
 	scope := mediaScopeOf(ownerUserId)
+	var candidates []*model.Asset
 	for _, a := range list {
-		if !scope.owns(a) {
-			continue
+		if scope.owns(a) {
+			candidates = append(candidates, a)
 		}
-		if mediaStillUsed(ownerUserId, a) {
-			continue
-		}
-		_ = model.DeleteUserAsset(a.UserId, a.TeamId, a.Id)
 	}
-}
-
-func mediaStillUsed(ownerUserId int, a *model.Asset) bool {
-	if len(FindAssetRefs(a.UserId, a.Id)) > 0 {
-		return true
-	}
-	if ownerUserId > 0 && ownerUserId != a.UserId && len(FindAssetRefs(ownerUserId, a.Id)) > 0 {
-		return true
-	}
-	if mediaTaskBlocks(a.UserId, a.Id) {
-		return true
-	}
-	if ownerUserId > 0 && ownerUserId != a.UserId && mediaTaskBlocks(ownerUserId, a.Id) {
-		return true
-	}
-	return false
-}
-
-// mediaTaskBlocks 进行中、失败、已取消的任务还指着这个文件（失败的可以重试）。
-func mediaTaskBlocks(userId, assetId int) bool {
-	if userId <= 0 || assetId <= 0 {
-		return false
-	}
-	var n int64
-	// 结尾必须是逗号或右括号，避免 12 匹配到 120
-	model.DB.Model(&model.GenerationTask{}).
-		Where("user_id = ? AND status IN ? AND (inputs LIKE ? OR inputs LIKE ? OR inputs LIKE ? OR inputs LIKE ?)",
-			userId,
-			[]string{model.TaskStatusPending, model.TaskStatusRunning, model.TaskStatusFailed, model.TaskStatusCancelled},
-			fmt.Sprintf("%%asset_id\":%d,%%", assetId),
-			fmt.Sprintf("%%asset_id\":%d}%%", assetId),
-			fmt.Sprintf("%%asset_id\": %d,%%", assetId),
-			fmt.Sprintf("%%asset_id\": %d}%%", assetId)).
-		Count(&n)
-	return n > 0
+	discardMediaAssets(candidates)
 }

@@ -233,6 +233,7 @@ func copyLocalUpload(key, path string, limit int64) error {
 
 // AssetDraft 落资产需要的元信息。
 type AssetDraft struct {
+	Output    model.OutputSlot
 	UserId    int
 	TeamId    int
 	ProjectId int
@@ -248,7 +249,7 @@ type AssetDraft struct {
 	Height   int
 }
 
-// SaveAssetFromFile 把本地文件上传存储并写入资产库。上传成功但入库失败时删掉文件，不留孤儿。
+// SaveAssetFromFile 上传后登记产物。入库失败的对象只进入待核验记录。
 func SaveAssetFromFile(path string, d AssetDraft) (*model.Asset, error) {
 	if DefaultStorage == nil {
 		return nil, errors.New("存储未配置")
@@ -260,7 +261,7 @@ func SaveAssetFromFile(path string, d AssetDraft) (*model.Asset, error) {
 	defer f.Close()
 	st, _ := f.Stat()
 	key := NewStorageKey(d.Name)
-	url, err := DefaultStorage.Save(key, f)
+	url, err := SaveStorageObject(key, f)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +273,7 @@ func SaveAssetFromFile(path string, d AssetDraft) (*model.Asset, error) {
 	if st != nil {
 		asset.Size = st.Size()
 	}
-	if err := asset.Insert(); err != nil {
+	if err := d.Output.Insert(asset); err != nil {
 		RemoveStored(key)
 		return nil, err
 	}

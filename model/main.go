@@ -2,12 +2,14 @@ package model
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
 
 	"easytv-api/common"
 
+	mysqlconfig "github.com/go-sql-driver/mysql"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -20,12 +22,29 @@ var DB *gorm.DB
 var UsingPostgreSQL = false
 
 // InitDB 初始化数据库连接并执行迁移。
-func InitDB() error { return connectDB(true) }
+func InitDB() error { return connectDB(true, true) }
 
 // 独立媒体进程只连接已迁移的主库。
-func InitWorkerDB() error { return connectDB(false) }
+func InitWorkerDB() error { return connectDB(false, false) }
 
-func connectDB(migrate bool) (err error) {
+// InitAssetLabDB never renames legacy tables or backfills business records.
+func InitAssetLabDB() error {
+	if !isAssetLabDSN(os.Getenv("SQL_DSN")) {
+		return fmt.Errorf("asset lab requires an isolated local database")
+	}
+	return connectDB(true, false)
+}
+
+func isAssetLabDSN(dsn string) bool {
+	cfg, err := mysqlconfig.ParseDSN(dsn)
+	if err != nil || cfg.Net != "tcp" || cfg.DBName != "easytv_asset_lab" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(cfg.Addr)
+	return err == nil && net.ParseIP(host).IsLoopback()
+}
+
+func connectDB(migrate, legacy bool) (err error) {
 	dsn := os.Getenv("SQL_DSN")
 	if dsn == "" {
 		return fmt.Errorf("SQL_DSN 未设置：请在 .env 或系统环境变量中配置 MySQL DSN（参考 .env.example）")
@@ -61,15 +80,15 @@ func connectDB(migrate bool) (err error) {
 	if !migrate {
 		sqlDB.SetMaxIdleConns(2)
 		sqlDB.SetMaxOpenConns(8)
-		return nil
+		return RegisterStorageTracking(DB)
 	}
 	// 主节点执行迁移
-	if err := migrateDB(); err != nil {
+	if err := migrateDB(legacy); err != nil {
 		common.SysError("failed to migrate database: " + err.Error())
 		return err
 	}
 	common.SysLog("database connected and migrated")
-	return nil
+	return RegisterStorageTracking(DB)
 }
 
 // renamedTables 历史表名 → 现表名（表名统一单数，2026-09-12 去掉 points_ 的 s）。
@@ -95,9 +114,11 @@ func renameLegacyTables() error {
 }
 
 // migrateDB 注册全部表模型的 AutoMigrate。
-func migrateDB() error {
-	if err := renameLegacyTables(); err != nil {
-		return err
+func migrateDB(legacy bool) error {
+	if legacy {
+		if err := renameLegacyTables(); err != nil {
+			return err
+		}
 	}
 	if err := DB.AutoMigrate(
 		&User{},
@@ -113,8 +134,17 @@ func migrateDB() error {
 		&CanvasVersion{},
 		&Asset{},
 		&AssetFavorite{},
+		&StorageFile{},
+		&StorageFileRef{},
+		&AssetGrant{},
+		&StorageChange{},
+		&StorageCoverage{},
+		&StorageReservation{},
+		&SkillVersion{},
+		&WorkVersion{},
 		&StorageGarbage{},
 		&GenerationTask{},
+		&TaskUsage{},
 		&Work{},
 		&WorkLike{},
 		&WorkReport{},
@@ -180,6 +210,10 @@ func migrateDB() error {
 		&UserPreference{},
 	); err != nil {
 		return err
+	}
+	// 保留原默认行为。发布窗口可只做结构升级，单独安排充值和项目来源的旧回填。
+	if !legacy || strings.EqualFold(os.Getenv("SKIP_LEGACY_BACKFILLS"), "true") {
+		return nil
 	}
 	if err := backfillRechargeInvoiceable(); err != nil {
 		return err

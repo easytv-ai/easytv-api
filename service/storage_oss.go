@@ -13,9 +13,11 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"easytv-api/model"
 )
 
-// OSSStorage 阿里云 OSS 存储：直接按 OSS 签名 V1 协议 PUT/DELETE 对象，不依赖 SDK。
+// OSSStorage 阿里云 OSS 存储：直接按 OSS 签名 V1 协议 PUT 对象，不依赖 SDK。
 //
 // 环境变量：
 //   - OSS_BUCKET            桶名（必填，设置后启用 OSS，否则走本地磁盘）
@@ -114,7 +116,7 @@ func (s *OSSStorage) Save(key string, r io.Reader) (string, error) {
 	}
 	req.ContentLength = size
 	req.Header.Set("Content-Type", contentType)
-	ossHeaders := map[string]string{}
+	ossHeaders := map[string]string{"x-oss-forbid-overwrite": "true"}
 	if s.PublicRead {
 		ossHeaders["x-oss-object-acl"] = "public-read"
 	}
@@ -131,26 +133,7 @@ func (s *OSSStorage) Save(key string, r io.Reader) (string, error) {
 	return s.BaseUrl + "/" + s.objectKey(key), nil
 }
 
-// Remove 删除对象（不存在视为成功）。
-func (s *OSSStorage) Remove(key string) error {
-	if !isSafeKey(key) {
-		return errors.New("invalid storage key")
-	}
-	req, err := http.NewRequest(http.MethodDelete, s.objectURL(key), nil)
-	if err != nil {
-		return err
-	}
-	s.sign(req, nil, key)
-	res, err := s.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if res.StatusCode >= 300 && res.StatusCode != http.StatusNotFound {
-		return fmt.Errorf("oss delete %d", res.StatusCode)
-	}
-	return nil
-}
+func (s *OSSStorage) Remove(key string) error { return model.ErrPurgePaused }
 
 // sign 按 OSS 签名 V1：Authorization: OSS <KeyId>:<base64(hmac-sha1(secret, StringToSign))>
 // StringToSign = VERB\nContent-MD5\nContent-Type\nDate\nCanonicalizedOSSHeaders + CanonicalizedResource
@@ -158,7 +141,7 @@ func (s *OSSStorage) sign(req *http.Request, ossHeaders map[string]string, key s
 	date := time.Now().UTC().Format(http.TimeFormat)
 	req.Header.Set("Date", date)
 	canonicalHeaders := ""
-	// x-oss-* 头需按字典序排列；此处最多一个
+	// x-oss-* 头需按字典序排列。
 	keys := make([]string, 0, len(ossHeaders))
 	for k := range ossHeaders {
 		keys = append(keys, strings.ToLower(k))

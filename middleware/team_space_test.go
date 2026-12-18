@@ -74,4 +74,7 @@ func TestCORSAllowsTeamHeader(t *testing.T) {
 	if !strings.Contains(w.Header().Get("Access-Control-Allow-Headers"), "EasyTV-Team") {
 		t.Fatalf("Allow-Headers 缺 EasyTV-Team: %s", w.Header().Get("Access-Control-Allow-Headers"))
 	}
+	if !strings.Contains(w.Header().Get("Access-Control-Allow-Headers"), "Idempotency-Key") {
+		t.Fatal("跨域上传无法使用幂等请求头")
+	}
 }

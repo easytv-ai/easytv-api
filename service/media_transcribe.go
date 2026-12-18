@@ -289,7 +289,7 @@ func runTranscribeJob(j *model.MediaJob) {
 		failTranscribe(j, "作业参数损坏")
 		return
 	}
-	src, err := model.GetAssetByIdUnscoped(j.SourceAssetId)
+	src, err := queuedMediaAsset(j, j.SourceAssetId)
 	if err != nil {
 		failTranscribe(j, "源素材已不存在")
 		return
@@ -391,11 +391,15 @@ func runTranscribeJob(j *model.MediaJob) {
 		return
 	}
 	asset, err := SaveAssetFromFile(srtPath, AssetDraft{
+		Output: model.OutputSlot{MediaId: j.Id, TaskId: j.TaskId, Name: "srt"},
 		UserId: j.UserId, TeamId: j.TeamId, ProjectId: j.ProjectId, TaskId: j.TaskId,
 		Type: model.AssetTypeText, Name: fmt.Sprintf("字幕 · %s.srt", mediaBaseName(src.Name)), Mime: "text/plain",
 		Source: model.AssetSourceMedia,
 	})
 	if err != nil {
+		if errors.Is(err, model.ErrJobClosed) {
+			return
+		}
 		failTranscribe(j, "保存字幕失败："+err.Error())
 		return
 	}

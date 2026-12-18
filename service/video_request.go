@@ -76,12 +76,12 @@ func referencePixels(asset *model.Asset) (int, int) {
 
 // ResolveTaskInputAsset 与提供商共用任务素材权限，保留团队主体库成员个人上传的参考图。
 func ResolveTaskInputAsset(task *model.GenerationTask, assetId int) (*model.Asset, error) {
-	if a, err := model.GetUserAsset(task.UserId, assetId); err == nil {
-		return a, nil
+	if task == nil || !queueScopeAvailable(task.UserId, task.TeamId) || assetId <= 0 {
+		return nil, model.ErrNotFound
 	}
 	a, err := model.GetAssetByIdUnscoped(assetId)
-	if err != nil || a.DeletedAt.Valid || task.TeamId <= 0 || (a.TeamId != task.TeamId && TeamIdOf(a.UserId) != task.TeamId) {
-		return nil, fmt.Errorf("输入素材不存在：%d", assetId)
+	if err != nil || a.DeletedAt.Valid || (!inputAssetInScope(a, task.UserId, task.TeamId) && !sharedSubjectInput(task, a)) {
+		return nil, fmt.Errorf("输入素材不可用：%d", assetId)
 	}
 	return a, nil
 }

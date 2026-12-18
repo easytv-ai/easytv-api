@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -73,7 +72,8 @@ func GenerateVideoCover(videoUrl, videoKey string) (string, error) {
 	if len(data) == 0 {
 		return "", nil
 	}
-	return DefaultStorage.Save(coverKeyFor(videoKey), bytes.NewReader(data))
+	// A repair or a parallel thumbnail job must never overwrite an existing cover.
+	return SaveStorageObject(NewStorageKey("cover.jpg"), bytes.NewReader(data))
 }
 
 // EnsureAssetCover 视频资产没有封面时抽帧并写回（异步调用，失败只记日志）。
@@ -211,14 +211,6 @@ func localVideoPath(videoKey string) string {
 		return ""
 	}
 	return abs
-}
-
-// coverKeyFor 封面存储路径：与视频同目录同名加 _cover.jpg；没有视频 key 时按日期生成。
-func coverKeyFor(videoKey string) string {
-	if videoKey != "" && isSafeKey(videoKey) {
-		return strings.TrimSuffix(videoKey, path.Ext(videoKey)) + "_cover.jpg"
-	}
-	return NewStorageKey("cover.jpg")
 }
 
 func firstNonEmptyString(values ...string) string {

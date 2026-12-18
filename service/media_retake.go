@@ -189,6 +189,7 @@ func createRetakeSegmentJob(job *model.MediaJob, action *MediaAction, src *model
 	}
 	if srcTask != nil {
 		task.SkillId, task.Lang, task.RetakeOf = srcTask.SkillId, srcTask.Lang, srcTask.Id
+		task.SkillPins = srcTask.SkillPins
 	}
 	task, err = StartTask(task, provider)
 	if err != nil {
@@ -323,7 +324,7 @@ func retakeRetryWithoutLastFrame(j *model.MediaJob, failed *model.GenerationTask
 		UserId: failed.UserId, TeamId: failed.TeamId, ProjectId: failed.ProjectId, CanvasId: failed.CanvasId, NodeId: failed.NodeId,
 		Type: model.TaskTypeVideo, Provider: provider.Name(), Model: spec.Model,
 		Prompt: failed.Prompt, Params: failed.Params, Inputs: string(inputs),
-		SkillId: failed.SkillId, Lang: failed.Lang, RetakeOf: failed.RetakeOf,
+		SkillId: failed.SkillId, SkillPins: failed.SkillPins, Lang: failed.Lang, RetakeOf: failed.RetakeOf,
 	}
 	task, err := StartTask(task, provider)
 	if err != nil {
@@ -407,7 +408,7 @@ func saveFrameAsset(ctx context.Context, job *model.MediaJob, src *model.Asset, 
 		return nil, err
 	}
 	key := NewStorageKey(fmt.Sprintf("retake-%d-%s.jpg", src.Id, strconv.FormatFloat(at, 'f', 2, 64)))
-	url, err := DefaultStorage.Save(key, strings.NewReader(string(data)))
+	url, err := SaveStorageObject(key, strings.NewReader(string(data)))
 	if err != nil {
 		return nil, fmt.Errorf("保存帧失败：%v", err)
 	}
@@ -556,12 +557,12 @@ func runRetakeStitch(j *model.MediaJob) {
 		finishMediaFail(j, "生成任务没有产物")
 		return
 	}
-	clip, err := model.GetAssetByIdUnscoped(task.ResultAssetId)
+	clip, err := queuedMediaAsset(j, task.ResultAssetId)
 	if err != nil {
 		finishMediaFail(j, "重拍片段已不存在")
 		return
 	}
-	src, err := model.GetAssetByIdUnscoped(j.SourceAssetId)
+	src, err := queuedMediaAsset(j, j.SourceAssetId)
 	if err != nil {
 		finishMediaFail(j, "源素材已不存在")
 		return
@@ -601,6 +602,9 @@ func runRetakeStitch(j *model.MediaJob) {
 	products := []mediaProduct{videoProduct(ctx, out, src, "重拍成片")}
 	outputs, created, err := uploadMediaProducts(j, src, products)
 	if err != nil {
+		if errors.Is(err, model.ErrJobClosed) {
+			return
+		}
 		discardMediaAssets(created)
 		finishMediaFail(j, err.Error())
 		return

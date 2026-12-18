@@ -133,6 +133,7 @@ func collectVideoClips(cv *model.Canvas, clipOrder []string) ([]model.ComposeCli
 		}
 		clip := model.ComposeClip{NodeId: n.id, AssetId: asset.Id, Url: asset.Url, Duration: dur, Text: n.line}
 		if voiceId := voiceAssets[n.id]; voiceId > 0 {
+			clip.VoiceAssetId = voiceId
 			if a, err := canvasAsset(cv, voiceId); err == nil && a.Type == model.AssetTypeAudio && isFetchableUrl(a.Url) {
 				clip.VoiceAssetId, clip.VoiceUrl = a.Id, a.Url
 			}
@@ -246,8 +247,8 @@ func CreateComposeJob(userId, teamId int, cv *model.Canvas, req ComposeRequest) 
 		return nil, err
 	}
 	if req.BgmAssetId > 0 {
-		a, err := model.GetUserAsset(userId, req.BgmAssetId)
-		if err != nil || a.Type != model.AssetTypeAudio {
+		a, err := ResolveOwnedAsset(userId, teamId, req.BgmAssetId)
+		if err != nil || a.Type != model.AssetTypeAudio || !isFetchableUrl(a.Url) {
 			return nil, errors.New("BGM 需要是你资产库里的音频")
 		}
 	}
@@ -280,7 +281,9 @@ func CreateComposeJob(userId, teamId int, cv *model.Canvas, req ComposeRequest) 
 			}
 		}
 	}
-	applyVoiceChoice(clips, req.Voice == nil || *req.Voice, lang)
+	if err := applyVoiceChoice(clips, req.Voice == nil || *req.Voice, lang); err != nil {
+		return nil, err
+	}
 	watermark := setting.GetGrowthConfig().ComposeWatermark && !IsMemberForPricing(userId, teamId)
 	b, _ := json.Marshal(clips)
 	job := &model.ComposeJob{
@@ -307,7 +310,9 @@ func ResetStaleComposeJobs() {
 }
 
 func finishComposeFail(j *model.ComposeJob, msg string) {
-	_ = model.UpdateComposeJob(j.Id, map[string]any{"status": model.ComposeStatusFailed, "error": truncate(msg, 500), "finished_at": common.GetTimestamp()})
+	if err := model.UpdateComposeJob(j.Id, map[string]any{"status": model.ComposeStatusFailed, "error": truncate(msg, 500), "finished_at": common.GetTimestamp()}); err != nil {
+		return
+	}
 	Track(j.UserId, "compose_fail", map[string]any{"job_id": j.Id, "error": truncate(msg, 120)})
 	model.PushNotification(j.UserId, model.NotificationTypeTask, "成片合成失败", truncate(msg, 200), fmt.Sprintf("/canvas?id=%d", j.CanvasId))
 }
@@ -326,17 +331,10 @@ func runComposeJob(j *model.ComposeJob) {
 	}
 	defer os.RemoveAll(dir)
 
-	clips := j.ParseClips()
-	if len(clips) == 0 {
-		finishComposeFail(j, "没有可合成的镜头")
+	clips, bgmUrl, err := queuedComposeInputs(j)
+	if err != nil {
+		finishComposeFail(j, err.Error())
 		return
-	}
-	bgmUrl := ""
-	// 音量明确为 0 的 BGM 不混（API.md 24.6）：不下载也不进滤镜
-	if j.BgmAssetId > 0 && j.BgmVolume != 0 {
-		if a, err := model.GetUserAsset(j.UserId, j.BgmAssetId); err == nil {
-			bgmUrl = a.Url
-		}
 	}
 	res, err := renderCompose(ctx, dir, clips, renderOptions{
 		Aspect: j.Aspect, Resolution: j.Resolution, Subtitles: j.Subtitles, SubtitleText: j.SubtitleText,
@@ -359,7 +357,7 @@ func runComposeJob(j *model.ComposeJob) {
 	defer f.Close()
 	st, _ := f.Stat()
 	key := NewStorageKey(fmt.Sprintf("compose-%d.mp4", j.Id))
-	url, err := DefaultStorage.Save(key, f)
+	url, err := SaveStorageObject(key, f)
 	if err != nil {
 		finishComposeFail(j, "上传成片失败："+err.Error())
 		return
@@ -381,14 +379,8 @@ func runComposeJob(j *model.ComposeJob) {
 	if st != nil {
 		asset.Size = st.Size()
 	}
-	if err := asset.Insert(); err != nil {
-		RemoveStored(key)
-		finishComposeFail(j, "写入资产失败")
-		return
-	}
-	go EnsureAssetCover(asset)
 	fields := map[string]any{
-		"status": model.ComposeStatusDone, "progress": 100, "output_asset_id": asset.Id, "output_url": url,
+		"progress": 100,
 		"duration": dur, "warning": truncate(warning, 250), "qc": string(qcJSON), "finished_at": common.GetTimestamp(),
 	}
 	if res.Package != nil {
@@ -400,7 +392,12 @@ func runComposeJob(j *model.ComposeJob) {
 			fields["package_json"] = string(b)
 		}
 	}
-	_ = model.UpdateComposeJob(j.Id, fields)
+	if err := model.CompleteComposeOutput(j.Id, asset, fields); err != nil {
+		RemoveStored(key)
+		finishComposeFail(j, "写入合成结果失败")
+		return
+	}
+	go EnsureAssetCover(asset)
 	Track(j.UserId, "compose_ok", map[string]any{"job_id": j.Id, "asset_id": asset.Id, "duration": dur, "clips": len(clips)})
 	if j.Preview {
 		model.PushNotification(j.UserId, model.NotificationTypeTask, "预览已合成", fmt.Sprintf("《%s》的低清预览已生成，回到合成步骤试听", assetTitle(cv)), fmt.Sprintf("/create?compose=%d", j.Id))
@@ -546,8 +543,7 @@ func renderCompose(ctx context.Context, dir string, clips []model.ComposeClip, o
 	if bgmUrl != "" {
 		bgmPath = filepath.Join(dir, "bgm"+extOf(bgmUrl, ".mp3"))
 		if err := DownloadTo(ctx, bgmUrl, bgmPath, 50<<20); err != nil {
-			bgmPath = ""
-			warning = strings.TrimSpace(warning + " BGM 下载失败，已跳过")
+			return nil, errors.New("下载背景音乐失败，请检查配乐后重试")
 		}
 	}
 	if miss := missingCJKFontWarning(srtPath); miss != "" {
@@ -1006,12 +1002,14 @@ func createTimelineComposeJob(userId, teamId int, cv *model.Canvas, req ComposeR
 		return nil, err
 	}
 	if tl.BgmAssetId > 0 {
-		a, err := model.GetUserAsset(userId, tl.BgmAssetId)
-		if err != nil || a.Type != model.AssetTypeAudio {
+		a, err := ResolveOwnedAsset(userId, teamId, tl.BgmAssetId)
+		if err != nil || a.Type != model.AssetTypeAudio || !isFetchableUrl(a.Url) {
 			return nil, errors.New("BGM 需要是你资产库里的音频")
 		}
 	}
-	applyVoiceChoice(clips, tl.Voice, tl.Lang)
+	if err := applyVoiceChoice(clips, tl.Voice, tl.Lang); err != nil {
+		return nil, err
+	}
 	// 整份字幕：请求里直接给的 SRT 优先；其次时间线指定的字幕节点（语音转字幕产物）；都没有则逐镜台词
 	subtitleText := strings.TrimSpace(req.SubtitleText)
 	if subtitleText == "" && tl.Subtitles && tl.SubtitleNodeId != "" {
@@ -1115,6 +1113,7 @@ func clipsFromTimeline(cv *model.Canvas, tl *model.Timeline) ([]model.ComposeCli
 		orig, voiceVol := c.OrigVolume, c.VoiceVolume
 		if c.VoiceMode != model.TimelineVoiceOff {
 			if voiceId := voiceAssets[c.NodeId]; voiceId > 0 {
+				clip.VoiceAssetId = voiceId
 				if a, err := canvasAsset(cv, voiceId); err == nil && a.Type == model.AssetTypeAudio && isFetchableUrl(a.Url) {
 					clip.VoiceAssetId, clip.VoiceUrl = a.Id, a.Url
 					// 分段配音（API.md 25.1）：字幕按对白条出；用户手改了逐镜字幕就仍整镜一句
@@ -1123,6 +1122,9 @@ func clipsFromTimeline(cv *model.Canvas, tl *model.Timeline) ([]model.ComposeCli
 					}
 				}
 			}
+		}
+		if tl.Voice && c.VoiceMode == model.TimelineVoiceOnly && clip.VoiceUrl == "" {
+			return nil, errors.New("仅配音镜头缺少可用配音，请恢复素材或修改配音模式")
 		}
 		if c.VoiceMode == model.TimelineVoiceOnly && clip.VoiceUrl != "" {
 			orig = 0
@@ -1138,7 +1140,7 @@ func clipsFromTimeline(cv *model.Canvas, tl *model.Timeline) ([]model.ComposeCli
 }
 
 // applyVoiceChoice 用户关了配音就全部去掉；配音语种与成片语言不一致（中文配音配英文成片）的不混，标 VoiceSkipped。
-func applyVoiceChoice(clips []model.ComposeClip, enabled bool, lang string) {
+func applyVoiceChoice(clips []model.ComposeClip, enabled bool, lang string) error {
 	for i := range clips {
 		if clips[i].VoiceAssetId == 0 {
 			continue
@@ -1147,12 +1149,16 @@ func applyVoiceChoice(clips []model.ComposeClip, enabled bool, lang string) {
 			clips[i].VoiceAssetId, clips[i].VoiceUrl = 0, ""
 			continue
 		}
+		if clips[i].VoiceUrl == "" {
+			return fmt.Errorf("镜头 %d 的配音已不可用，请恢复素材或关闭配音", i+1)
+		}
 		if a, err := model.GetAssetByIdUnscoped(clips[i].VoiceAssetId); err == nil && a.TaskId > 0 {
 			if t, err := model.GetTaskById(a.TaskId); err == nil && !sameLang(t.Lang, lang) {
 				clips[i].VoiceAssetId, clips[i].VoiceUrl, clips[i].VoiceSkipped = 0, "", true
 			}
 		}
 	}
+	return nil
 }
 
 // sameLang 空串与 zh 都算中文。
@@ -1359,6 +1365,7 @@ func uploadComposePackage(j *model.ComposeJob, cv *model.Canvas, clips []model.C
 			return nil, nil
 		}
 		return SaveAssetFromFile(path, AssetDraft{
+			Output: model.OutputSlot{ComposeId: j.Id, Name: name},
 			UserId: j.UserId, TeamId: j.TeamId, ProjectId: projectId, Type: typ, Name: name, Mime: mime,
 			Source: model.AssetSourceCompose, Duration: dur, Width: res.Width, Height: res.Height,
 		})

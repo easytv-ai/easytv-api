@@ -134,17 +134,19 @@ func TestAssetLibraryTrashScope(t *testing.T) {
 		checkAssetResult(t, mock, resp, false)
 	}
 	authAssetTeam(mock)
-	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE `asset` SET `deleted_at`=.* WHERE .*user_id = .*team_id = .*id = .*deleted_at IS NOT NULL").
-		WithArgs(nil, 1, 3, 8).WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectCommit()
+	// 无权恢复时，按用户与团队限定的预查询即返回空，不能进入额度检查和恢复事务。
+	mock.ExpectQuery(regexp.QuoteMeta("FROM `asset` WHERE (id=? AND deleted_at IS NOT NULL) AND (user_id=? AND team_id=?)")).
+		WithArgs(8, 1, 3).WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id"}))
 	_, resp = do(t, r, "POST", "/user/asset/8/restore", "", teamHeaders("3"))
 	checkAssetResult(t, mock, resp, false)
 
 	authAssetTeam(mock)
-	mock.ExpectQuery("SELECT .* FROM `asset` WHERE .*user_id = .*team_id = .*id IN ").
-		WithArgs(1, 3, 7, 8).WillReturnRows(sqlmock.NewRows([]string{"id", "name"}).AddRow(7, "本人的图"))
 	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT .* FROM `asset` WHERE .*user_id = .*team_id = .*id IN .*FOR UPDATE").
+		WithArgs(1, 3, 7, 8).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+	for _, table := range []string{"work", "skill", "subject", "subject_version", "canvas", "canvas_version", "canvas_workflow", "canvas_timeline", "generation_task", "generation_batch_item", "compose_job", "media_job"} {
+		mock.ExpectQuery("SELECT .* FROM `" + table + "` WHERE ").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	}
 	mock.ExpectExec("UPDATE `asset` SET `deleted_at`=.* WHERE .*user_id = .*team_id = .*id IN ").
 		WithArgs(sqlmock.AnyArg(), 1, 3, 7).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
@@ -155,18 +157,50 @@ func TestAssetLibraryTrashScope(t *testing.T) {
 	}
 }
 
-func TestAssetLibraryPurgeChecksTrashAgain(t *testing.T) {
+func TestAssetLibraryForceCannotBypassProtection(t *testing.T) {
+	for _, bulk := range []bool{false, true} {
+		mock := initMockDB(t)
+		authAssetTeam(mock)
+		if !bulk {
+			mock.ExpectQuery("SELECT .* FROM `asset` WHERE .*user_id = .*team_id = .*id`? = ").
+				WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id"}).AddRow(7, 1, 3))
+		}
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT .* FROM `asset` WHERE .*user_id = .*team_id = .*id IN .*FOR UPDATE").
+			WithArgs(1, 3, 7).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+		mock.ExpectQuery("SELECT .* FROM `work` WHERE deleted_at IS NULL AND .*asset_id IN ").
+			WithArgs(7).WillReturnRows(sqlmock.NewRows([]string{"asset_id"}).AddRow(7))
+		mock.ExpectCommit()
+		if bulk {
+			_, resp := do(t, initTestRouter(), "POST", "/user/asset/delete", `{"ids":[7],"force":true}`, teamHeaders("3"))
+			checkAssetResult(t, mock, resp, true)
+			data := resp["data"].(map[string]any)
+			ids := data["protected"].([]any)
+			if len(ids) != 1 || ids[0] != float64(7) || len(data["trashed"].([]any)) != 0 || len(data["in_use"].([]any)) != 0 {
+				t.Fatalf("应仅返回受保护素材 ID: %v", resp)
+			}
+		} else {
+			_, resp := do(t, initTestRouter(), "DELETE", "/user/asset/7?force=1", "", teamHeaders("3"))
+			checkAssetResult(t, mock, resp, false)
+			if resp["data"].(map[string]any)["reason"] != "asset_protected" {
+				t.Fatalf("强制删除不应绕过保护: %v", resp)
+			}
+		}
+	}
+}
+
+func TestAssetLibraryPurgePaused(t *testing.T) {
 	mock := initMockDB(t)
 	authAssetTeam(mock)
-	cond := "FROM `asset` WHERE .*user_id = .*team_id = .*id = .*deleted_at IS NOT NULL AND source <> "
-	mock.ExpectQuery("SELECT .* "+cond).WithArgs(1, 3, 8, "media").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "storage_key"}).AddRow(8, "asset-8"))
-	// 查询时仍在回收站，删除前已由另一个请求恢复。
-	mock.ExpectBegin()
-	mock.ExpectExec("DELETE "+cond).WithArgs(1, 3, 8, "media").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectCommit()
+	cond := "FROM `asset` WHERE (user_id = ? AND team_id = ?) AND (id = ? AND deleted_at IS NOT NULL) " +
+		"AND (((source <> ? AND COALESCE(purpose,'') <> 'project') OR library_category <> '') AND COALESCE(purpose,'') <> 'auxiliary')"
+	mock.ExpectQuery(regexp.QuoteMeta(cond)).WithArgs(1, 3, 8, "media").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(8))
 	_, resp := do(t, initTestRouter(), "DELETE", "/user/asset/8/purge", "", teamHeaders("3"))
 	checkAssetResult(t, mock, resp, false)
+	if data, ok := resp["data"].(map[string]any); !ok || data["reason"] != "purge_paused" {
+		t.Fatalf("保护期间禁止彻底删除，应明确返回原因: %v", resp)
+	}
 }
 
 func TestPublicPromptSourcesRequirePublishedPrompt(t *testing.T) {

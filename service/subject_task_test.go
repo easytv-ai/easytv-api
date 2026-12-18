@@ -97,7 +97,10 @@ func TestSubjectAssetRefsIncludeVoiceAndLooks(t *testing.T) {
 		AddRow(3, "前缀命中", 0, []byte(`[{"refs":[{"asset_id":70}]}]`)))
 	mock.ExpectQuery("SELECT .* FROM .work. ").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectQuery("SELECT .* FROM .canvas_timeline. ").WillReturnRows(sqlmock.NewRows([]string{"canvas_id"}))
-	refs := FindAssetRefs(4, 7)
+	refs, err := FindAssetRefs(4, 0, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(refs) != 2 || refs[0].Id != 1 || refs[1].Id != 2 {
 		t.Fatalf("unexpected references %+v", refs)
 	}

@@ -7,6 +7,7 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
+	"easytv-api/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -36,6 +37,20 @@ func queryInt(c *gin.Context, name string, def int) int {
 // respondModelError 统一把 model 层错误转成响应：ErrNotFound → 资源不存在，其它 → fallback 文案。
 func respondModelError(c *gin.Context, err error, fallback string) {
 	switch {
+	case errors.Is(err, service.ErrStorageFull):
+		common.ApiErrorData(c, err.Error(), gin.H{"reason": "storage_full"})
+	case errors.Is(err, model.ErrPurgePaused):
+		common.ApiErrorData(c, model.ErrPurgePaused.Error(), gin.H{"reason": "purge_paused"})
+	case errors.Is(err, model.ErrAssetCheckIncomplete):
+		common.ApiErrorData(c, model.ErrAssetCheckIncomplete.Error(), gin.H{"reason": "asset_check_incomplete"})
+	case errors.Is(err, model.ErrAssetProtected):
+		common.ApiErrorData(c, model.ErrAssetProtected.Error(), gin.H{"reason": "asset_protected"})
+	case errors.Is(err, model.ErrAssetInTrash):
+		common.ApiErrorData(c, model.ErrAssetInTrash.Error(), gin.H{"reason": "asset_in_trash"})
+	case errors.Is(err, model.ErrWorkPublishConsent):
+		common.ApiErrorData(c, err.Error(), gin.H{"reason": "work_publish_consent"})
+	case errors.Is(err, model.ErrPublishedCanvas):
+		common.ApiErrorData(c, model.ErrPublishedCanvas.Error(), gin.H{"reason": "published_canvas"})
 	case errors.Is(err, model.ErrNotFound):
 		common.ApiErrorMsg(c, model.ErrNotFound.Error())
 	case errors.Is(err, model.ErrCanvasVersionConflict):

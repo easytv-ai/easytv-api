@@ -113,7 +113,7 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 			return nil, errors.New("一次只能生成 1 个结果，需要多个请分多次提交")
 		}
 		for _, in := range it.Inputs {
-			if _, err := model.GetUserAsset(userId, in.AssetId); err != nil {
+			if _, err := UsableAsset(userId, teamId, in.AssetId); err != nil {
 				return nil, fmt.Errorf("输入素材 %d 不存在", in.AssetId)
 			}
 		}
@@ -503,12 +503,14 @@ func advanceBatch(b *model.GenerationBatch) {
 				}
 				continue
 			}
-			inputs, ready := batchInputs(b, it, byNode, &graphNodes)
-			if !ready {
+			inputs, ready, ferr := batchInputs(b, it, byNode, &graphNodes)
+			if ferr == nil && !ready {
 				continue
 			}
 			// 首帧角色只能是图片。依赖若仍挂着上一段视频，先抽末帧再提交，避免网关报类型不符。
-			inputs, ferr := imageRolesUseFrames(b.UserId, b.TeamId, inputs)
+			if ferr == nil {
+				inputs, ferr = imageRolesUseFrames(b.UserId, b.TeamId, inputs)
+			}
 			if ferr != nil {
 				msg := truncate(ferr.Error(), 500)
 				if model.UpdateBatchItem(it.Id, []string{model.BatchItemWaiting}, map[string]any{"status": model.BatchItemFailed, "error": msg, "attempts": it.Attempts + 1}) {
@@ -617,22 +619,41 @@ func advanceBatch(b *model.GenerationBatch) {
 	}
 }
 
+func batchSources(it *model.GenerationBatchItem) ([]BatchInput, []model.BatchDepend, error) {
+	inputs, err := DecodeTaskInputs(it.Inputs)
+	if err != nil {
+		return nil, nil, err
+	}
+	var depends []model.BatchDepend
+	if strings.TrimSpace(it.Depends) != "" && json.Unmarshal([]byte(it.Depends), &depends) != nil {
+		return nil, nil, errors.New("批次输入依赖格式异常，请重新选择素材")
+	}
+	for _, d := range depends {
+		if d.NodeId == "" || (d.From != "" && d.From != model.BatchDependFromLastFrame) {
+			return nil, nil, errors.New("批次输入依赖无效，请重新选择素材")
+		}
+	}
+	return inputs, depends, nil
+}
+
 // batchInputs 依赖都就绪时返回完整输入（静态输入 + 依赖节点产物）；有依赖还没好返回 ready=false。
 // 依赖不在本批次的，取画布里该节点当前的产物（创建时已校验存在）。
-func batchInputs(b *model.GenerationBatch, it *model.GenerationBatchItem, byNode map[string]*model.GenerationBatchItem, graphNodes *map[string]composeGraphNode) ([]BatchInput, bool) {
-	var inputs []BatchInput
-	_ = json.Unmarshal([]byte(it.Inputs), &inputs)
+func batchInputs(b *model.GenerationBatch, it *model.GenerationBatchItem, byNode map[string]*model.GenerationBatchItem, graphNodes *map[string]composeGraphNode) ([]BatchInput, bool, error) {
+	inputs, depends, err := batchSources(it)
+	if err != nil {
+		return nil, false, err
+	}
 	seen := map[int]bool{}
 	for _, in := range inputs {
 		seen[in.AssetId] = true
 	}
-	for _, d := range it.ParseDepends() {
+	for _, d := range depends {
 		assetId := 0
 		role := d.Role
 		if d.From == model.BatchDependFromLastFrame {
 			// 末帧还没抽出来就先别提交；抽到的是图片资产，不是上游视频本身
 			if d.AssetId <= 0 {
-				return nil, false
+				return nil, false, nil
 			}
 			assetId = d.AssetId
 			if role == "" {
@@ -640,18 +661,22 @@ func batchInputs(b *model.GenerationBatch, it *model.GenerationBatchItem, byNode
 			}
 		} else if dep := byNode[d.NodeId]; dep != nil {
 			if dep.Status != model.BatchItemSucceeded {
-				return nil, false
+				return nil, false, nil
 			}
 			assetId = dep.AssetId
 		} else {
 			assetId = canvasNodeAsset(b, d.NodeId, graphNodes)
+		}
+		// role 为空表示只等待执行顺序；明确要求的素材不能因排队期间节点被删而省略。
+		if assetId <= 0 && role != "" {
+			return nil, false, errors.New("依赖节点的输入素材不可用，请恢复或重新选择素材")
 		}
 		if assetId > 0 && !seen[assetId] && role != "" {
 			seen[assetId] = true
 			inputs = append(inputs, BatchInput{AssetId: assetId, Role: role})
 		}
 	}
-	return inputs, true
+	return inputs, true, nil
 }
 
 // canvasNodeAsset 画布里这个节点当前的产物。同一轮只读一次 graph。

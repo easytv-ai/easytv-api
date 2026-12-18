@@ -6,15 +6,14 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// StorageGarbage 数据库里的行已经删了、存储里的文件却没删掉的 key。
-// 删文件失败（对象存储抖动、超时）时记一行，后台按退避重试，删成功才销账；
-// 不记的话这份文件没有任何行指向它，会一直占着存储没人管。
+// StorageGarbage 兼容历史删除队列。仅有 key 不足以确认对象归属，
+// 保护期不处理旧队列，新条目只登记为待核验。
 type StorageGarbage struct {
 	Id         int    `json:"id"`
 	StorageKey string `json:"storage_key" gorm:"type:varchar(255);uniqueIndex;comment:待删除的存储 key"`
 	Attempts   int    `json:"attempts" gorm:"comment:已重试次数"`
 	LastError  string `json:"last_error" gorm:"type:varchar(255);comment:最近一次失败原因"`
-	// NextAt 下次重试时间；0 表示重试次数用完，留给人工处理
+	// NextAt 下次重试时间；0 表示待人工核验，不自动重试
 	NextAt    int64 `json:"next_at" gorm:"bigint;index;comment:下次重试时间"`
 	CreatedAt int64 `json:"created_at" gorm:"bigint"`
 }
@@ -57,7 +56,9 @@ func StorageKeyReferenced(key string) bool {
 		return false
 	}
 	var n int64
-	DB.Unscoped().Model(&Asset{}).Where("storage_key = ?", key).Count(&n)
+	if err := DB.Unscoped().Model(&Asset{}).Where("storage_key = ?", key).Count(&n).Error; err != nil {
+		return true
+	}
 	return n > 0
 }
 

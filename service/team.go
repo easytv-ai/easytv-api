@@ -42,19 +42,21 @@ func TeamView(userId int) map[string]any {
 	model.AttachMemberQuotas(members) // 成员月度额度
 	ownerMembership := model.GetActiveMembership(team.OwnerId)
 	view := map[string]any{
-		"id":            team.Id,
-		"name":          team.Name,
-		"owner_id":      team.OwnerId,
-		"seats":         team.Seats,
-		"used_seats":    len(members),
-		"role":          m.Role,
-		"permission":    m.EffectivePermission(),
-		"members":       members,
-		"active":        ownerMembership != nil && ownerMembership.Edition == model.EditionTeam,
-		"expires_at":    0,
-		"pool_balance":  model.GetPointsBalance(nil, team.OwnerId),
-		"invite_code":   "",
-		"invite_expiry": 0,
+		"id":                team.Id,
+		"name":              team.Name,
+		"asset_copy_policy": team.AssetCopyPolicy,
+		"copy_revision":     team.CopyRevision,
+		"owner_id":          team.OwnerId,
+		"seats":             team.Seats,
+		"used_seats":        len(members),
+		"role":              m.Role,
+		"permission":        m.EffectivePermission(),
+		"members":           members,
+		"active":            ownerMembership != nil && ownerMembership.Edition == model.EditionTeam,
+		"expires_at":        0,
+		"pool_balance":      model.GetPointsBalance(nil, team.OwnerId),
+		"invite_code":       "",
+		"invite_expiry":     0,
 	}
 	if ownerMembership != nil {
 		view["expires_at"] = ownerMembership.ExpiresAt
@@ -75,17 +77,7 @@ func JoinTeam(userId int, code string) (*model.Team, error) {
 	if err != nil {
 		return nil, err
 	}
-	team, err := model.GetTeamById(inv.TeamId)
-	if err != nil {
-		return nil, model.ErrInviteInvalid
-	}
-	if team.OwnerId == userId {
-		return nil, errors.New("你已经是该团队的所有者")
-	}
-	ms := model.GetActiveMembership(team.OwnerId)
-	if ms == nil || ms.Edition != model.EditionTeam {
-		return nil, errors.New("该团队的团队版会员已过期，暂不能加入")
-	}
+	team := &model.Team{Id: inv.TeamId}
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := model.AddTeamMember(tx, team, userId); err != nil {
 			return err

@@ -23,15 +23,20 @@ import (
 // 按请求空间（API.md 20）：个人空间只列自己 team_id=0 的资产；团队空间列该团队的全部资产（不分上传者）。
 func GetMyAssets(c *gin.Context) {
 	filter := model.AssetFilter{
-		UserId:    c.GetInt("id"),
-		Space:     true,
-		TeamId:    teamIdOf(c),
-		Favorite:  c.Query("favorite") == "1",
-		Sort:      strings.TrimSpace(c.Query("sort")),
-		Type:      strings.TrimSpace(c.Query("type")),
-		Source:    strings.TrimSpace(c.Query("source")),
-		Keyword:   strings.TrimSpace(c.Query("keyword")),
-		OmitMedia: strings.TrimSpace(c.Query("source")) == "",
+		UserId:          c.GetInt("id"),
+		Space:           true,
+		TeamId:          teamIdOf(c),
+		Favorite:        c.Query("favorite") == "1",
+		Sort:            strings.TrimSpace(c.Query("sort")),
+		Type:            strings.TrimSpace(c.Query("type")),
+		Source:          strings.TrimSpace(c.Query("source")),
+		LibraryCategory: strings.TrimSpace(c.Query("category")),
+		Keyword:         strings.TrimSpace(c.Query("keyword")),
+		OmitMedia:       strings.TrimSpace(c.Query("source")) == "",
+	}
+	if filter.LibraryCategory != "" && (filter.Source != model.AssetLibrary || !model.ValidLibraryCategory(filter.LibraryCategory)) {
+		common.ApiErrorMsg(c, "无效的资产分类")
+		return
 	}
 	if strings.TrimSpace(c.Query("project_id")) != "" {
 		filter.ProjectId = queryInt(c, "project_id", -1)
@@ -51,6 +56,30 @@ func GetMyAssets(c *gin.Context) {
 		return
 	}
 	pagedResponse(c, list, total)
+}
+
+// SetMyAssetLibrary 必须显式传两个字段，避免旧表单误取消收录。
+func SetMyAssetLibrary(c *gin.Context) {
+	var req struct {
+		Category *string `json:"category"`
+		Previous *string `json:"previous_category"`
+	}
+	if common.DecodeJson(c.Request.Body, &req) != nil || req.Category == nil || req.Previous == nil ||
+		(*req.Category != "" && !model.ValidLibraryCategory(*req.Category)) ||
+		(*req.Previous != "" && !model.ValidLibraryCategory(*req.Previous)) {
+		common.ApiErrorMsg(c, "无效的资产分类")
+		return
+	}
+	err := model.SetLibraryCategory(c.GetInt("id"), teamIdOf(c), paramInt(c, "id"), *req.Previous, *req.Category)
+	if errors.Is(err, model.ErrLibraryChanged) {
+		common.ApiErrorData(c, err.Error(), gin.H{"reason": "library_changed"})
+		return
+	}
+	if err != nil {
+		respondModelError(c, err, "保存资产分类失败")
+		return
+	}
+	common.ApiSuccess(c, gin.H{"library_category": *req.Category})
 }
 
 // uploadFormOverhead multipart 表单在文件之外的开销余量（分隔符、各 part 的头、project_id 等文本字段）。
@@ -113,8 +142,12 @@ func UploadAsset(c *gin.Context) {
 	projectId := 0
 	if raw := strings.TrimSpace(c.PostForm("project_id")); raw != "" {
 		projectId = queryIntFromString(raw)
+		if projectId == 0 && raw != "0" {
+			common.ApiErrorMsg(c, "无效的项目 ID")
+			return
+		}
 		if projectId > 0 {
-			p, ok := service.CanAccessProject(userId, projectId)
+			p, ok := service.CanUploadToProject(userId, projectId)
 			if !ok {
 				respondModelError(c, model.ErrNotFound, "查询项目失败")
 				return
@@ -122,12 +155,6 @@ func UploadAsset(c *gin.Context) {
 			teamId = p.TeamId
 		}
 	}
-	// 套餐云存储额度（团队空间按团队 owner 的套餐、全队共享）
-	if err := service.CheckStorage(userId, teamId, header.Size); err != nil {
-		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-
 	filename := trimLimit(path.Base(header.Filename), 200)
 	mimeType := header.Header.Get("Content-Type")
 	if mimeType == "" || mimeType == "application/octet-stream" {
@@ -145,17 +172,21 @@ func UploadAsset(c *gin.Context) {
 	defer src.Close()
 
 	key := service.NewStorageKey(filename)
-	url, err := service.DefaultStorage.Save(key, src)
-	if err != nil {
-		common.SysError("asset save failed: " + err.Error())
-		common.ApiErrorMsg(c, "文件保存失败")
-		return
-	}
-
 	source := model.AssetSourceUpload
-	// 裁切、抽帧、蒙版等加工文件：不进资产列表，用完或节点删掉后由服务端清掉
-	if strings.TrimSpace(c.PostForm("source")) == model.AssetSourceMedia {
+	purpose := ""
+	switch strings.TrimSpace(c.PostForm("source")) {
+	case model.AssetSourceMedia:
 		source = model.AssetSourceMedia
+	case model.AssetPurposeAuxiliary, "avatar":
+		// 仅允许小型图片，仍校验配额。头像永远属于个人，不能落入当前团队。
+		if !strings.HasPrefix(mimeType, "image/") || header.Size > 4<<20 || projectId != 0 {
+			common.ApiErrorMsg(c, "辅助图片须小于或等于 4 MB")
+			return
+		}
+		if strings.TrimSpace(c.PostForm("source")) == "avatar" {
+			teamId = 0
+		}
+		source, purpose = model.AssetSourceMedia, model.AssetPurposeAuxiliary
 	}
 	asset := &model.Asset{
 		UserId:     userId,
@@ -163,18 +194,34 @@ func UploadAsset(c *gin.Context) {
 		ProjectId:  projectId,
 		Type:       model.AssetTypeFromMime(mimeType),
 		Name:       filename,
-		Url:        url,
 		StorageKey: key,
 		Mime:       mimeType,
 		Size:       header.Size,
 		Source:     source,
+		Purpose:    purpose,
+	}
+	reservation, existing, err := service.ReserveUpload(asset, c.GetHeader("Idempotency-Key"), src)
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	if existing != nil {
+		common.ApiSuccess(c, existing)
+		return
+	}
+	defer reservation.Release()
+	asset.Url, err = service.SaveStorageObject(key, src)
+	if err != nil {
+		common.SysError("asset save failed: " + err.Error())
+		common.ApiErrorMsg(c, "文件保存失败")
+		return
 	}
 	if asset.Type == model.AssetTypeImage {
 		if _, err := src.Seek(0, 0); err == nil {
 			asset.Width, asset.Height = service.ReadImageDimensions(src)
 		}
 	}
-	if err := asset.Insert(); err != nil {
+	if err := reservation.Commit(asset); err != nil {
 		service.RemoveStored(key)
 		respondModelError(c, err, "写入资产记录失败")
 		return
@@ -235,18 +282,11 @@ func DeleteMyAsset(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
-	// 还在被画布 / 主体 / 作品 / 时间线引用：先告诉用户影响范围，确认后带 force=1 再删（API.md 14.1）
-	if c.Query("force") != "1" {
-		if refs := service.FindAssetRefs(userId, id); len(refs) > 0 {
-			common.ApiErrorData(c, service.AssetRefsSummary(refs)+"，删除后这些地方会失效", gin.H{"reason": "in_use", "refs": refs})
-			return
-		}
-	}
+	// force 仍可传入，但不能绕过旧业务和新绑定保护。
 	if err := model.DeleteUserAsset(userId, teamId, id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
-	// 进回收站，文件保留 30 天由后台任务清理，以便恢复
 	common.ApiSuccess(c, nil)
 }
 
@@ -270,11 +310,10 @@ func normalizeAssetIds(ids []int) []int {
 }
 
 // TrashMyAssets 多选进回收站（POST /user/asset/delete { ids, force }）。
-// 没被引用的直接软删；正在使用的整批放进 in_use，不删。确认后带 force 再删那几条。
+// 保留 force 参数的兼容性，但有依赖的记录只在 protected 返回 ID，避免暴露其它空间内容。
 func TrashMyAssets(c *gin.Context) {
 	var req struct {
-		Ids   []int `json:"ids"`
-		Force bool  `json:"force"`
+		Ids []int `json:"ids"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -291,33 +330,12 @@ func TrashMyAssets(c *gin.Context) {
 	}
 	userId := c.GetInt("id")
 	teamId := teamIdOf(c)
-	owned, err := model.GetOwnedSpaceAssets(userId, teamId, ids)
+	result, err := model.TrashUserAssets(userId, teamId, ids)
 	if err != nil {
-		respondModelError(c, err, "查询失败")
-		return
-	}
-	missing := []int{}
-	free := []int{}
-	inUse := []gin.H{}
-	for _, id := range ids {
-		asset, ok := owned[id]
-		if !ok {
-			missing = append(missing, id)
-			continue
-		}
-		if !req.Force {
-			if refs := service.FindAssetRefs(userId, id); len(refs) > 0 {
-				inUse = append(inUse, gin.H{"id": asset.Id, "name": asset.Name, "refs": refs})
-				continue
-			}
-		}
-		free = append(free, asset.Id)
-	}
-	if err := model.DeleteUserAssets(userId, teamId, free); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
-	common.ApiSuccess(c, gin.H{"trashed": free, "in_use": inUse, "missing": missing})
+	common.ApiSuccess(c, result)
 }
 
 // GetMyTrashAssets 资产回收站（GET /user/asset/trash?source=）。
@@ -330,21 +348,15 @@ func GetMyTrashAssets(c *gin.Context) {
 	pagedResponse(c, list, total)
 }
 
-// PurgeMyAsset 彻底删除回收站中的资产（DELETE /user/asset/:id/purge）。只删已经在回收站里的，文件一并清掉。
+// PurgeMyAsset 兼容旧客户端，保护期拒绝物理删除。
 func PurgeMyAsset(c *gin.Context) {
 	id := paramInt(c, "id")
 	if id == 0 {
 		common.ApiErrorMsg(c, "无效的资产 ID")
 		return
 	}
-	key, err := model.PurgeUserAsset(c.GetInt("id"), teamIdOf(c), id)
-	if err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	// 行已经删了；文件这次删不掉会记下来由后台重试
-	service.RemoveStored(key)
-	common.ApiSuccess(c, nil)
+	_, err := model.PurgeUserAsset(c.GetInt("id"), teamIdOf(c), id)
+	respondModelError(c, err, "删除失败")
 }
 
 // RestoreMyAsset 恢复资产（POST /user/asset/:id/restore）。
@@ -354,7 +366,7 @@ func RestoreMyAsset(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的资产 ID")
 		return
 	}
-	if err := model.RestoreAsset(c.GetInt("id"), teamIdOf(c), id); err != nil {
+	if err := service.RestoreLibraryAsset(c.GetInt("id"), teamIdOf(c), id, false); err != nil {
 		respondModelError(c, err, "恢复失败")
 		return
 	}
@@ -385,6 +397,9 @@ func GetMyAsset(c *gin.Context) {
 		return
 	}
 	asset, err := service.UsableAsset(c.GetInt("id"), teamIdOf(c), id)
+	if err == nil && asset.IsAuxiliary() {
+		err = model.ErrNotFound
+	}
 	if err != nil {
 		respondModelError(c, err, "查询失败")
 		return
@@ -404,7 +419,12 @@ func GetMyAssetRefs(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
-	common.ApiSuccess(c, gin.H{"refs": service.FindAssetRefs(userId, id)})
+	refs, err := service.FindAssetRefs(userId, teamIdOf(c), id)
+	if err != nil {
+		respondModelError(c, err, "查询引用失败")
+		return
+	}
+	common.ApiSuccess(c, gin.H{"refs": refs})
 }
 
 // ImportMyAssets POST /user/asset/import：把别的空间的资产引入当前空间（API.md 36.1，跨画布粘贴用）。

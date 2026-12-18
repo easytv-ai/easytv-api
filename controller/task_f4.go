@@ -69,7 +69,7 @@ func RetakeMyTask(c *gin.Context) {
 	}
 	task := &model.GenerationTask{
 		UserId: src.UserId, ProjectId: src.ProjectId, CanvasId: src.CanvasId, NodeId: src.NodeId,
-		SkillId: src.SkillId, Type: src.Type, Provider: provider.Name(), Model: modelName,
+		SkillId: src.SkillId, SkillPins: src.SkillPins, Type: src.Type, Provider: provider.Name(), Model: modelName,
 		Prompt: prompt, Params: mergeTaskParams(src.Params, req.Params), Inputs: src.Inputs, Lang: src.Lang,
 		RetakeOf: src.Id,
 	}

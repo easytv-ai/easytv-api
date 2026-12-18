@@ -27,7 +27,14 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 	if _, err := PayerForTeam(task.UserId, task.TeamId); err != nil {
 		return nil, err
 	}
+	// 免费对话没有预扣事务，重试也必须先复核全部技能；付费任务还会在预扣锁内再核对。
+	if _, err := task.CheckSkills(model.DB, false); err != nil {
+		return nil, err
+	}
 	if err := CheckConcurrency(task.UserId, task.TeamId); err != nil {
+		return nil, err
+	}
+	if err := prepareTaskInputs(task); err != nil {
 		return nil, err
 	}
 	// 免积分对话（API.md 32 / 契约第 4 条）：不估价、不校验模型参数、不预扣积分，
@@ -41,8 +48,6 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 			return nil, err
 		}
 	}
-	// 重拍 / 重试沿用旧输入：上一条成功后被清进回收站的加工文件（首帧适配图、蒙版）先恢复，否则网关读不到素材
-	ReviveTaskInputMedia(task.UserId, task.CanvasId, task.Inputs)
 	// 重试沿用旧任务参数，老数据里可能带 count>1：只会产出一份，就只按一份计费
 	if TaskResultCount(task.Params) > 1 {
 		task.Params = WithSingleCount(task.Params)
@@ -86,6 +91,9 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 	TrackOnce(task.UserId, model.TrackEventFirstTask, map[string]any{"type": task.Type, "model": task.Model})
 	if err := FreezeTaskPoints(task, points); err != nil {
 		_ = model.SetTaskFailed(task.Id, err.Error())
+		if errors.Is(err, model.ErrTaskSkillChanged) {
+			return nil, err
+		}
 		var insufficient model.ErrInsufficientPoints
 		if errors.As(err, &insufficient) {
 			return nil, err

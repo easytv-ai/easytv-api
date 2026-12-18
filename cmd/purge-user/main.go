@@ -1,8 +1,4 @@
-// purge-user 物理清理某个（已注销）用户名下的内容：作品、评论、点赞、举报、画布及版本、项目、资产（含存储文件）、
-// 生成任务、通知、Skill 与收藏、团队成员关系。用户行本身保留（软删状态），以便审计。
-//
-//	go run ./cmd/purge-user --user 13            # 使用 .env
-//	go run ./cmd/purge-user --user 13 --dry-run   # 只统计不删除
+// purge-user 资产保护期只允许 --dry-run 统计历史资源。
 package main
 
 import (
@@ -12,7 +8,6 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
-	"easytv-api/service"
 )
 
 func main() {
@@ -21,7 +16,11 @@ func main() {
 	envFile := flag.String("env-file", "", "环境变量文件路径（默认 .env）")
 	flag.Parse()
 	if *userId <= 0 {
-		fmt.Println("usage: purge-user --user <id> [--dry-run]")
+		fmt.Println("usage: purge-user --user <id> --dry-run")
+		os.Exit(2)
+	}
+	if !*dryRun {
+		fmt.Println(model.ErrPurgePaused)
 		os.Exit(2)
 	}
 	if *envFile != "" {
@@ -31,10 +30,10 @@ func main() {
 		fmt.Println("load env failed:", err)
 	}
 	common.InitEnv()
-	if err := model.InitDB(); err != nil {
+	// 统计使用不执行自动建表和迁移的连接。
+	if err := model.InitWorkerDB(); err != nil {
 		panic(err)
 	}
-	service.InitStorage()
 
 	var u model.User
 	if err := model.DB.Unscoped().Where("id = ?", *userId).First(&u).Error; err != nil {
@@ -44,7 +43,7 @@ func main() {
 	if u.DeletedAt.Valid {
 		fmt.Printf("user %d (%s) is deactivated\n", u.Id, u.Username)
 	} else {
-		fmt.Printf("warning: user %d (%s) is ACTIVE; purging anyway\n", u.Id, u.Username)
+		fmt.Printf("warning: user %d (%s) is ACTIVE\n", u.Id, u.Username)
 	}
 
 	type job struct {
@@ -70,34 +69,14 @@ func main() {
 		{"team_member", &model.TeamMember{}, "user_id = ?"},
 	}
 
-	// 资产：先删存储文件再删记录
-	var assets []*model.Asset
-	model.DB.Unscoped().Where("user_id = ?", *userId).Find(&assets)
-	fmt.Printf("asset: %d rows\n", len(assets))
-	if !*dryRun {
-		for _, a := range assets {
-			if a.StorageKey != "" && service.DefaultStorage != nil {
-				if err := service.DefaultStorage.Remove(a.StorageKey); err != nil {
-					fmt.Printf("  remove file %s failed: %v\n", a.StorageKey, err)
-				}
-			}
-		}
-		model.DB.Unscoped().Where("user_id = ?", *userId).Delete(&model.Asset{})
-	}
-
+	jobs = append(jobs, job{"asset", &model.Asset{}, "user_id = ?"})
 	for _, j := range jobs {
 		var n int64
-		model.DB.Unscoped().Model(j.model).Where(j.where, *userId).Count(&n)
-		fmt.Printf("%s: %d rows\n", j.name, n)
-		if !*dryRun && n > 0 {
-			if err := model.DB.Unscoped().Where(j.where, *userId).Delete(j.model).Error; err != nil {
-				fmt.Printf("  delete failed: %v\n", err)
-			}
+		if err := model.DB.Unscoped().Model(j.model).Where(j.where, *userId).Count(&n).Error; err != nil {
+			fmt.Printf("%s: count failed: %v\n", j.name, err)
+			os.Exit(1)
 		}
+		fmt.Printf("%s: %d rows\n", j.name, n)
 	}
-	if *dryRun {
-		fmt.Println("dry-run: nothing deleted")
-	} else {
-		fmt.Println("purge done")
-	}
+	fmt.Println("dry-run: nothing deleted")
 }

@@ -184,7 +184,11 @@ func ClaimComposeJob() *ComposeJob {
 }
 
 func UpdateComposeJob(id int, fields map[string]any) error {
-	return DB.Model(&ComposeJob{}).Where("id = ?", id).Updates(fields).Error
+	res := DB.Model(&ComposeJob{}).Where("id = ? AND status = ?", id, ComposeStatusRunning).Updates(fields)
+	if _, transition := fields["status"]; transition && res.Error == nil && res.RowsAffected == 0 {
+		return ErrJobClosed
+	}
+	return res.Error
 }
 
 // ResetStaleComposeJobs 把 started_at 早于 runningBefore 仍在合成中的任务标失败（执行进程已不在）。

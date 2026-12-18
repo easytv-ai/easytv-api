@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"easytv-api/common"
+	"easytv-api/model"
 	"easytv-api/setting"
 
 	"github.com/qiniu/go-sdk/v7/auth/qbox"
@@ -21,18 +22,20 @@ import (
 // GenerateQiniuKey 生成七牛云存储 key：<项目码>/<日期>/<毫秒时间戳><后缀>。
 func GenerateQiniuKey(suffix string) string {
 	dateStr := time.Now().Format("2006/01/02")
-	return fmt.Sprintf("%s/%s/%d%s", setting.GetQiniuProjectCode(), dateStr, time.Now().UnixMilli(), suffix)
+	return fmt.Sprintf("%s/%s/%d%s%s", setting.GetQiniuProjectCode(), dateStr, time.Now().UnixMilli(), common.GetRandomString(8), suffix)
 }
 
 // GenerateQiniuUploadToken 获取上传 token；key 非空时 Scope 限定为单文件（bucket:key）。
 func GenerateQiniuUploadToken(bucket, key string) string {
 	mac := qbox.NewMac(setting.GetQiniuAccessKey(), setting.GetQiniuSecretKey())
 	putPolicy := storage.PutPolicy{
-		Scope: bucket,
+		Scope:      bucket,
+		InsertOnly: 1,
 	}
 	if key != "" {
-		// <bucket>:<key>，只允许上传指定 key 的文件；默认允许覆盖同名资源。
+		// <bucket>:<key>，只允许新建指定文件。
 		putPolicy.Scope = fmt.Sprintf("%s:%s", bucket, key)
+		putPolicy.SaveKey = key
 	}
 	putPolicy.Expires = 3600 // 1 小时有效
 	return putPolicy.UploadToken(mac)
@@ -44,7 +47,7 @@ func UploadDataToQiniu(ctx context.Context, bucket string, data []byte, key stri
 	cfg := storage.Config{UseHTTPS: true}
 	formUploader := storage.NewFormUploader(&cfg)
 	ret := storage.PutRet{}
-	putPolicy := storage.PutPolicy{Scope: fmt.Sprintf("%s:%s", bucket, key)}
+	putPolicy := storage.PutPolicy{Scope: fmt.Sprintf("%s:%s", bucket, key), InsertOnly: 1}
 	upToken := putPolicy.UploadToken(mac)
 
 	dataLen := int64(len(data))
@@ -61,17 +64,8 @@ func BuildQiniuURL(key string) string {
 	return strings.TrimRight(setting.GetQiniuDomain(), "/") + "/" + key
 }
 
-// DeleteQiniuFile 删除七牛文件（不存在不报错）。
-func DeleteQiniuFile(bucket, key string) error {
-	mac := qbox.NewMac(setting.GetQiniuAccessKey(), setting.GetQiniuSecretKey())
-	cfg := storage.Config{UseHTTPS: true}
-	bucketManager := storage.NewBucketManager(mac, &cfg)
-	if err := bucketManager.Delete(bucket, key); err != nil {
-		common.SysError(fmt.Sprintf("DeleteQiniuFile error: %v", err))
-		return err
-	}
-	return nil
-}
+// DeleteQiniuFile 仅凭桶名和路径无法确认历史文件代次。兼容期拒绝直删。
+func DeleteQiniuFile(bucket, key string) error { return model.ErrPurgePaused }
 
 // uploadBytes 封装 UploadDataToQiniu 的字节流转存（storage.Save 需要 io.Reader）。
 func uploadBytesToQiniu(ctx context.Context, key string, r io.Reader) (string, error) {

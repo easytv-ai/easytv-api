@@ -32,7 +32,7 @@ func ExtractLastFrame(userId int, video *model.Asset) (*model.Asset, error) {
 		return nil, errors.New("取末帧失败")
 	}
 	key := NewStorageKey(fmt.Sprintf("lastframe-%d.jpg", video.Id))
-	url, err := DefaultStorage.Save(key, bytes.NewReader(data))
+	url, err := SaveStorageObject(key, bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("保存末帧失败：%v", err)
 	}

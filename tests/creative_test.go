@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"testing"
 
+	"easytv-api/model"
+
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
@@ -148,19 +150,18 @@ func TestCanvasSaveVersionConflict(t *testing.T) {
 	mock.ExpectQuery("SELECT .* FROM `canvas` WHERE \\(id = \\? AND user_id = \\?\\)").WillReturnRows(
 		sqlmock.NewRows([]string{"id", "user_id", "project_id", "name", "graph", "version"}).AddRow(9, 1, 5, "草稿", "{}", 3),
 	)
-	// 带 version=2 更新 → 0 行
+	// 锁定后发现请求版本已过期，应在冻结旧作品或写入画布前回滚。
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE `canvas` SET").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectCommit()
-	// 区分不存在 vs 冲突：count = 1 → 冲突
-	mock.ExpectQuery("SELECT count\\(\\*\\) FROM `canvas` WHERE \\(id = \\? AND user_id = \\?\\)").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery("SELECT .* FROM `canvas` WHERE .*id=.*user_id=.*FOR UPDATE").WithArgs(9, 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "version", "name", "graph"}).AddRow(9, 1, 3, "草稿", "{}"))
+	mock.ExpectRollback()
 
 	body := `{"version":2,"graph":{"nodes":[],"edges":[]}}`
 	code, resp := do(t, r, "PUT", "/user/canvas/9", body, authHeaders())
 	if code != http.StatusOK || resp["success"] != false {
 		t.Fatalf("stale version should fail: code=%d resp=%v", code, resp)
 	}
-	if msg, _ := resp["message"].(string); msg == "" || msg == "保存失败" {
+	if msg, _ := resp["message"].(string); msg != model.ErrCanvasVersionConflict.Error() {
 		t.Fatalf("should return conflict message, got %q", msg)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {

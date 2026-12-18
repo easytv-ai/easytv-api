@@ -20,7 +20,7 @@ type Subject struct {
 	Kind         string `json:"kind" gorm:"type:varchar(12);index;default:'character';comment:character/scene/prop"`
 	Name         string `json:"name" gorm:"type:varchar(50)"`
 	Look         string `json:"look" gorm:"type:text;comment:用于文生图的外貌 / 环境描述"`
-	Prompt       string `json:"prompt" gorm:"type:text;default:'';comment:引用时追加的提示词，空则用 look"`
+	Prompt       string `json:"prompt" gorm:"type:text;comment:引用时追加的提示词，空则用 look"`
 	CoverAssetId int    `json:"cover_asset_id" gorm:"default:0"`
 	CoverUrl     string `json:"cover_url" gorm:"type:varchar(1000);default:''"`
 	Refs         string `json:"-" gorm:"type:text;comment:[{asset_id,url,label}]"`

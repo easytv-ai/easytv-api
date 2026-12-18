@@ -277,7 +277,11 @@ func ClaimMediaJob() *MediaJob {
 }
 
 func UpdateMediaJob(id int, fields map[string]any) error {
-	return DB.Model(&MediaJob{}).Where("id = ?", id).Updates(fields).Error
+	res := DB.Model(&MediaJob{}).Where("id = ? AND status IN ?", id, []int{MediaStatusQueued, MediaStatusRunning}).Updates(fields)
+	if _, transition := fields["status"]; transition && res.Error == nil && res.RowsAffected == 0 {
+		return ErrJobClosed
+	}
+	return res.Error
 }
 
 // ResetStaleMediaJobs 把 started_at 早于 runningBefore 仍在处理中的作业标失败（执行进程已不在）。

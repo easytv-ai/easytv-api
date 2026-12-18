@@ -5,6 +5,7 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
+	"gorm.io/gorm"
 )
 
 // ===== 套餐额度：并发路数与云存储（API.md 6.9）=====
@@ -159,19 +160,43 @@ func CheckConcurrency(userId, teamId int) error {
 // CheckStorage 上传前校验云存储额度（团队空间按团队 owner 的套餐与全队用量）。
 func CheckStorage(userId, teamId int, addBytes int64) error {
 	q := QuotaFor(userId, teamId)
-	used := model.SumAssetSize(q.userIds)
+	return checkStorageWithHolds(model.DB, q, userId, teamId, addBytes, common.GetTimestamp())
+}
+
+func checkStorageWithHolds(tx *gorm.DB, q Quota, userId, teamId int, addBytes, now int64) error {
+	var used int64
+	if err := tx.Model(&model.Asset{}).Select("COALESCE(SUM(size), 0)").Where("user_id IN ?", q.userIds).Scan(&used).Error; err != nil || used < 0 {
+		return errStorageCheck
+	}
 	// 个人提示词配图不属于资产库，也不计入团队空间的用量。
 	if teamId == 0 {
-		privateBytes, err := model.UserPromptImageBytes(userId)
-		if err != nil {
+		var privateBytes int64
+		if err := tx.Model(&model.UserPrompt{}).Where("user_id = ?", userId).Select("COALESCE(SUM(image_bytes), 0)").Scan(&privateBytes).Error; err != nil || privateBytes < 0 {
 			return fmt.Errorf("查询个人图片用量失败")
 		}
 		used += privateBytes
 	}
-	if used+addBytes > q.StorageBytes {
-		return fmt.Errorf("云存储空间不足（已用 %s / 上限 %s），请清理资产或升级套餐", FormatBytes(used), FormatBytes(q.StorageBytes))
+	if model.StorageTrackingEnabled(tx) {
+		held, err := model.ReservedStorageBytes(tx, q.userIds, now)
+		if err != nil || held < 0 {
+			return errStorageCheck
+		}
+		used += held
+	}
+	if used < 0 || addBytes < 0 || used > q.StorageBytes || addBytes > q.StorageBytes-used {
+		return fmt.Errorf("%w（已用 %s / 上限 %s），请清理资产或升级套餐", ErrStorageFull, FormatBytes(used), FormatBytes(q.StorageBytes))
 	}
 	return nil
+}
+
+func storageUsageView(q Quota, used int64) map[string]any {
+	view := map[string]any{"used_bytes": used, "limit_bytes": q.StorageBytes}
+	if model.StorageTrackingEnabled(model.DB) {
+		if held, err := model.ReservedStorageBytes(model.DB, q.userIds, common.GetTimestamp()); err == nil {
+			view["reserved_bytes"] = held
+		}
+	}
+	return view
 }
 
 // FormatBytes 人类可读大小。
@@ -205,7 +230,7 @@ func UsageView(userId, teamId int) map[string]any {
 			"scope":     q.Scope,
 		},
 		"concurrent": map[string]any{"used": u.ActiveTasks, "limit": q.Concurrent},
-		"storage":    map[string]any{"used_bytes": u.StorageBytes, "limit_bytes": q.StorageBytes},
+		"storage":    storageUsageView(q, u.StorageBytes),
 	}
 }
 
@@ -254,7 +279,7 @@ func TeamUsageView(userId int) map[string]any {
 			"active_tasks":  totalActive,
 		},
 		"concurrent":   map[string]any{"used": totalActive, "limit": q.Concurrent},
-		"storage":      map[string]any{"used_bytes": totalStorage, "limit_bytes": q.StorageBytes},
+		"storage":      storageUsageView(q, totalStorage),
 		"pool_balance": model.GetPointsBalance(nil, quotaPayer(userId, teamId)),
 	}
 }

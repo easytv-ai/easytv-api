@@ -21,8 +21,8 @@ func ToggleAssetFavorite(userId, teamId, assetId int) (bool, error) {
 	var favorited bool
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		// 串行处理同一素材的切换，避免并发点击创建重复收藏。
-		query := inAssetLibrarySpace(tx, userId, teamId).Select("id").
-			Where("id = ? AND source <> ?", assetId, AssetSourceMedia).Clauses(clause.Locking{Strength: "UPDATE"})
+		query := visibleAssets(inAssetLibrarySpace(tx, userId, teamId).Select("id").
+			Where("id = ?", assetId)).Clauses(clause.Locking{Strength: "UPDATE"})
 		if err := query.First(&Asset{}).Error; err != nil {
 			return wrapNotFound(err)
 		}

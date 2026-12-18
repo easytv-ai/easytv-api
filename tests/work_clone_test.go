@@ -2,6 +2,7 @@ package tests
 
 import (
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -45,11 +46,13 @@ func TestCloneWorkCopiesCanvas(t *testing.T) {
 	mock.ExpectQuery("SELECT id, nickname, username, setting FROM `user` WHERE id IN").WillReturnRows(
 		sqlmock.NewRows([]string{"id", "nickname", "username", "setting"}).AddRow(2, "作者", "", ""),
 	)
-	// 来源画布按作者查（不是当前用户）
-	mock.ExpectQuery("SELECT .* FROM `canvas` WHERE \\(id = \\? AND user_id = \\?\\)").WithArgs(3, 2).WillReturnRows(
-		sqlmock.NewRows([]string{"id", "user_id", "project_id", "name", "graph", "version"}).
-			AddRow(3, 2, 1, "山巅工作流", `{"nodes":[{"id":"n1","data":{"kind":"text","taskId":"t1","assetId":5}}],"edges":[]}`, 1),
-	)
+	// 无快照的历史作品按作者查来源画布，并在同一查询中复核作品仍公开、授权未变。
+	sourceQuery := "SELECT * FROM `canvas` WHERE (id=? AND user_id=? AND EXISTS " +
+		"(SELECT 1 FROM `work` WHERE (id=? AND user_id=? AND status=? AND COALESCE(snapshot_id,0)=0)"
+	mock.ExpectQuery(regexp.QuoteMeta(sourceQuery)).
+		WithArgs(3, 2, 7, 2, model.WorkStatusPublished, 0, 3, 1, false).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "project_id", "name", "graph", "version"}).
+			AddRow(3, 2, 1, "山巅工作流", `{"nodes":[{"id":"n1","data":{"kind":"text","taskId":"t1","assetId":5}}],"edges":[]}`, 1))
 	mock.ExpectBegin()
 	mock.ExpectExec("INSERT INTO `project`").WillReturnResult(sqlmock.NewResult(5, 1))
 	mock.ExpectCommit()

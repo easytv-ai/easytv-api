@@ -25,7 +25,7 @@ func ToggleSkillFavorite(userId, skillId int) (favorited bool, stars int, err er
 		if err := tx.Where("id = ?", skillId).First(&s).Error; err != nil {
 			return wrapNotFound(err)
 		}
-		if s.Status != SkillStatusOn && s.UserId != userId {
+		if !s.PublicVisible() && s.UserId != userId {
 			return ErrNotFound
 		}
 		res := tx.Where("user_id = ? AND skill_id = ?", userId, skillId).Delete(&SkillFavorite{})
@@ -80,7 +80,8 @@ func AttachSkillFavorited(userId int, list []*Skill) {
 func GetFavoriteSkills(userId int, category, keyword string, pageInfo *common.PageInfo) (list []*Skill, total int64, err error) {
 	base := DB.Table("skill").
 		Joins("JOIN skill_favorite ON skill_favorite.skill_id = skill.id AND skill_favorite.user_id = ?", userId).
-		Where("skill.deleted_at IS NULL AND (skill.status = ? OR skill.user_id = ?)", SkillStatusOn, userId)
+		Where("skill.deleted_at IS NULL AND (skill.user_id = ? OR (skill.status = ? AND (skill.user_id = 0 OR skill.review_status = ? OR skill.published_version_id > 0)))",
+			userId, SkillStatusOn, SkillReviewPublished)
 	if category != "" {
 		base = base.Where("skill.category = ?", category)
 	}
@@ -98,6 +99,9 @@ func GetFavoriteSkills(userId int, category, keyword string, pageInfo *common.Pa
 	}
 	if list == nil {
 		list = []*Skill{}
+	}
+	if err := AttachSkillVersions(list, userId); err != nil {
+		return nil, 0, err
 	}
 	for _, s := range list {
 		s.Favorited = true

@@ -145,7 +145,7 @@ func FitFirstFrame(userId int, img *model.Asset, w, h int) (*model.Asset, error)
 		return nil, fmt.Errorf("适配首帧尺寸失败：%s", truncate(strings.TrimSpace(stderr.String()), 120))
 	}
 	key := NewStorageKey(fmt.Sprintf("framefit-%d-%dx%d.jpg", img.Id, w, h))
-	url, err := DefaultStorage.Save(key, bytes.NewReader(out.Bytes()))
+	url, err := SaveStorageObject(key, bytes.NewReader(out.Bytes()))
 	if err != nil {
 		return nil, fmt.Errorf("保存首帧失败：%v", err)
 	}

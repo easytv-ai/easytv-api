@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"easytv-api/model"
 	"easytv-api/service"
 )
 
@@ -66,7 +67,7 @@ func TestOSSStorageSignAndUpload(t *testing.T) {
 		t.Fatalf("headers = %+v", got)
 	}
 	// 重算签名
-	stringToSign := s.StringToSignForTest("PUT", got.contentType, got.date, "x-oss-object-acl:public-read\n", "2026/09/09/a.mp4")
+	stringToSign := s.StringToSignForTest("PUT", got.contentType, got.date, "x-oss-forbid-overwrite:true\nx-oss-object-acl:public-read\n", "2026/09/09/a.mp4")
 	mac := hmac.New(sha1.New, []byte(secret))
 	mac.Write([]byte(stringToSign))
 	want := "OSS AKID:" + base64.StdEncoding.EncodeToString(mac.Sum(nil))
@@ -74,11 +75,11 @@ func TestOSSStorageSignAndUpload(t *testing.T) {
 		t.Fatalf("authorization = %s, want %s", got.auth, want)
 	}
 
-	if err := s.Remove("2026/09/09/a.mp4"); err != nil {
+	if err := s.Remove("2026/09/09/a.mp4"); err != model.ErrPurgePaused {
 		t.Fatalf("remove: %v", err)
 	}
-	if got.method != "DELETE" || got.path != "/easytv/2026/09/09/a.mp4" || !strings.HasPrefix(got.auth, "OSS AKID:") {
-		t.Fatalf("delete request = %+v", got)
+	if got.method != "PUT" {
+		t.Fatalf("保护期间不能发送删除请求: %+v", got)
 	}
 
 	// 未配置桶 → 不启用

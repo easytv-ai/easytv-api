@@ -118,8 +118,8 @@ func TestLiveViralSecondShotUsesImageFirstFrame(t *testing.T) {
 	}
 
 	var graph map[string]composeGraphNode
-	inputs, ready := batchInputs(&model.GenerationBatch{UserId: video.UserId}, it, map[string]*model.GenerationBatchItem{}, &graph)
-	if !ready {
+	inputs, ready, err := batchInputs(&model.GenerationBatch{UserId: video.UserId}, it, map[string]*model.GenerationBatchItem{}, &graph)
+	if !ready || err != nil {
 		t.Fatal("末帧已经抽好，第二镜应该可以提交")
 	}
 	gotFrame := false

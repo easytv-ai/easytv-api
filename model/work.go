@@ -10,12 +10,14 @@ import (
 
 // Work 作品：从资产发布出来的成片，公开信息流的数据源。见 API.md 1.5。
 type Work struct {
-	Id        int `json:"id" gorm:"comment:作品ID"`
-	UserId    int `json:"user_id" gorm:"index;comment:作者用户ID"`
-	ProjectId int `json:"project_id" gorm:"default:0;comment:所属项目ID"`
-	CanvasId  int `json:"canvas_id" gorm:"default:0;comment:发布时所在画布ID（制作过程）"`
+	SnapshotId   int `json:"snapshot_id" gorm:"default:null"`
+	CoverAssetId int `json:"-" gorm:"default:null;index"`
+	Id           int `json:"id" gorm:"comment:作品ID"`
+	UserId       int `json:"user_id" gorm:"index;comment:作者用户ID"`
+	ProjectId    int `json:"project_id" gorm:"default:0;comment:所属项目ID"`
+	CanvasId     int `json:"canvas_id" gorm:"default:0;comment:发布时所在画布ID（制作过程）"`
 	// 不能写 gorm:"default:true"（gorm v1.25.2，同 canvas_agent_step.OK）：
-	// INSERT 会省略布尔零值，取消勾选的 false 会被库默认值盖成 true。未传时由 CreateWork 在 Go 里默认 true。
+	// INSERT 会省略布尔零值，取消勾选的 false 会被库默认值盖成 true。新发布默认仅公开成片。
 	ShowProcess bool `json:"show_process" gorm:"comment:播放页是否公开制作过程"`
 	// 做同款：开源作品允许他人把来源画布复制到自己的项目
 	SourceCanvasId int    `json:"source_canvas_id" gorm:"default:0;comment:做同款来源画布 ID（必须属于作者）"`
@@ -407,16 +409,43 @@ func SetWorkCover(id int, coverUrl string) error {
 
 // UpdateWorkFields 用户侧更新字段。MySQL 在值未变化时 RowsAffected 为 0，因此 0 行时再确认作品是否存在。
 func UpdateWorkFields(userId, id int, fields map[string]any) error {
+	if err := immutableWorkMedia(fields); err != nil {
+		return err
+	}
 	fields["updated_at"] = common.GetTimestamp()
-	result := DB.Model(&Work{}).Where("id = ? AND user_id = ?", id, userId).Updates(fields)
+	q := DB.Model(&Work{}).Where("id = ? AND user_id = ?", id, userId)
+	// 已冻结作品的封面必须走快照事务，避免编辑过程中画布刚好完成首次冻结。
+	if _, changingCover := fields["cover_url"]; changingCover {
+		q = q.Where("COALESCE(snapshot_id,0)=0")
+	}
+	if _, changingStatus := fields["status"]; changingStatus {
+		q = q.Where("status <> ?", WorkStatusRejected)
+		if fields["status"] == WorkStatusPublished {
+			// 重新上架无快照的作品不能直接开放现有画布，作者确认后走快照事务。
+			q = q.Where("(status = ? OR COALESCE(snapshot_id,0)>0 OR ((COALESCE(show_process,0)=0 OR COALESCE(canvas_id,0)=0) AND (COALESCE(open_source,0)<>1 OR COALESCE(source_canvas_id,0)=0)))", WorkStatusPublished)
+		}
+	}
+	result := q.Session(&gorm.Session{}).Updates(fields)
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected == 0 {
 		var n int64
-		DB.Model(&Work{}).Where("id = ? AND user_id = ?", id, userId).Count(&n)
+		if err := q.Count(&n).Error; err != nil {
+			return err
+		}
 		if n == 0 {
 			return ErrNotFound
+		}
+	}
+	return nil
+}
+
+// 作品 ID 已被活动、推广与收藏引用。普通编辑不得把同一 ID 换成另一成片。
+func immutableWorkMedia(fields map[string]any) error {
+	for _, key := range []string{"asset_id", "video_url", "snapshot_id"} {
+		if _, ok := fields[key]; ok {
+			return ErrPublicationChanged
 		}
 	}
 	return nil
@@ -430,7 +459,7 @@ func SetWorkStatus(id, status int, remark string) error {
 		"updated_at": common.GetTimestamp(),
 	}
 	if status == WorkStatusPublished {
-		fields["published_at"] = common.GetTimestamp()
+		return adminPublishWork(id, fields, false)
 	}
 	result := DB.Model(&Work{}).Where("id = ?", id).Updates(fields)
 	if result.Error != nil {
@@ -444,6 +473,9 @@ func SetWorkStatus(id, status int, remark string) error {
 
 // AdminUpdateWork 管理端编辑作品（标题 / 分类 / 封面 / 精选 / 排序）。
 func AdminUpdateWork(id int, fields map[string]any) error {
+	if err := immutableWorkMedia(fields); err != nil {
+		return err
+	}
 	fields["updated_at"] = common.GetTimestamp()
 	return updateOne(DB.Model(&Work{}).Where("id = ?", id), fields)
 }
@@ -459,11 +491,7 @@ func ReviewWork(id, review int, remark string) error {
 		fields["status"] = WorkStatusRejected
 		fields["featured"] = 0
 	} else if review == WorkReviewApproved {
-		// 之前被驳回的作品通过复审后恢复发布
-		if err := DB.Model(&Work{}).Where("id = ? AND status = ?", id, WorkStatusRejected).
-			Updates(map[string]any{"status": WorkStatusPublished, "published_at": common.GetTimestamp()}).Error; err != nil {
-			return err
-		}
+		return adminPublishWork(id, fields, true)
 	}
 	return updateOne(DB.Model(&Work{}).Where("id = ?", id), fields)
 }

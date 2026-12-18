@@ -14,9 +14,10 @@
   { "success": false, "message": "错误原因" }
   ```
 - **分页**：请求 `?page=1&page_size=20`（上限 100）；响应 `data = { "items": [], "total": 123 }`。
-- **时间**：全部 Unix 秒（int64）。`deleted_at` 为空表示未删除。
-- **归属**：`/user/**` 下所有资源只能操作 `user_id = 当前用户` 的记录，越权返回 `success:false, message:"资源不存在"`（不区分不存在与无权，避免枚举）。
-- **软删/回收站**：`DELETE` 进回收站（`deleted_at` 置值），30 天后由后台任务物理清理；`/restore` 恢复。
+- **时间**　一般为 Unix 秒（int64）。`deleted_at` 为空表示未删除。直接返回模型的删除时间及旧项目恢复候选使用 RFC 3339 时间字符串，画布回收站列表使用 Unix 秒。
+- **归属**　个人资源按当前用户校验。团队项目与画布的协作权限见第 15 和 20 节。资源查询通常以「资源不存在」合并无权和不存在两种情况。
+- **软删和回收站**　允许移除的对象通过 `DELETE` 进回收站，`/restore` 恢复。保护期暂停按天清理。
+- **启动兼容**　普通 API 启动时，`SKIP_LEGACY_BACKFILLS=true` 跳过历史充值单可开票金额和旧项目来源作品编号两项回填。默认仍执行这两项。开关不跳过旧积分表改名或 `AutoMigrate`，也不触发存量资产迁移。详见[资产保护说明](docs/asset-protection.md)。
 
 ### 0.1 耗时 AI 操作（可选异步模式）
 
@@ -49,7 +50,7 @@
 | id | int | |
 | user_id | int | |
 | project_id | int | 所属项目。**创建时不传则后端自动新建同名项目并关联** |
-| name | string(100) | 与页面顶部草稿名同步；改名同时更新项目名 |
+| name | string(100) | 与页面顶部草稿名同步。仅当画布和项目的作者本人修改草稿名、项目仍沿用原画布名且没有其他未删除画布时，项目名同步更新。多画布项目或独立命名的项目请用 `PUT /user/project/:id` 改名。 |
 | graph | JSON | `{ "nodes": [...], "edges": [...], "viewport": {"x":0,"y":0,"zoom":1} }`，原样存取，后端不解析节点语义，上限 2 MB |
 | version | int | 乐观锁。PUT 必须带当前 version，不一致返回 `画布已在其他地方修改，请刷新` |
 | thumbnail_url | string(500) | |
@@ -74,7 +75,7 @@
 
 #### 1.2.2 画布只读分享
 
-画布增加 `share_enabled`、`share_token`（首次开启时生成，关闭后保留但链接失效）。分享页路径 `/share/<token>`（2026-09-18 起；旧的 `/s/<token>` 由前端 301 过去），匿名可看。
+画布增加 `share_enabled`、`share_token`（首次开启时生成，普通关闭后保留但链接失效，跨空间转移和从回收站恢复时清空）。分享页路径 `/share/<token>`（2026-09-18 起；旧的 `/s/<token>` 由前端 301 过去），匿名可看。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -101,6 +102,8 @@
 | width / height | int | 图片、视频 |
 | duration | float | 秒，音视频 |
 | source | string | `upload` 上传 / `import` 跨空间引入 / `generated` 任务产物 / `compose` 成片 / `media` 加工文件 |
+| purpose | string? | `project` 标识从其他空间引入的加工素材，`auxiliary` 为头像、预览等辅助图片，原生加工文件仍可仅标 `source=media` |
+| library_category | string? | 当前空间主动收录的分类，空串或缺省表示未收录。独立于收藏与原始来源 |
 | task_id | int | 产物来源任务 |
 | created_at / deleted_at | int64 | |
 
@@ -141,8 +144,8 @@
 - 图片高清（`edit:"upscale"`）的原图宽高取素材库里记的，客户端传的 `width` / `height` 只在素材没记尺寸时使用；没带原图时按普通生图计费。
 - 图片没传 `size` 时按实际提交网关的尺寸归档（`clarity:"2K"` 即 2K 档）；长边 ≥ 2048 也算 2K 档。风格库追加的参考图计入输入图数量。
 - 按参考视频秒数计费的模型：参考视频没记时长时服务端现量并回写，量不到则拒绝提交。
-- 加工文件（`source=media`）：画布保存、从版本历史恢复、任务提交时，图上或输入里引用到的、已在回收站的本人 / 本团队加工文件会自动恢复。
-- 彻底删除资产时，同一地址只要还有别的资产行（包括回收站里的）就保留文件。
+- 加工文件（`source=media`）在项目或画布恢复、画布保存及版本回滚后按引用尝试恢复，仍需通过归属和额度校验。画布操作成功不保证全部加工文件已恢复。生成任务复核输入时，必需的加工文件无法恢复会按输入不可用处理。
+- 资产保护期暂停彻底删除和过期清理。业务数据沿用原 ID 和地址，新增的文件身份及引用记录不向客户端授予权限。详见 [保护期说明](docs/asset-protection.md)。
 - 行删掉之后文件没删成（对象存储超时等）的，记进 `storage_garbage` 表由后台每 10 分钟重试：间隔从 10 分钟起翻倍、封顶一天，试满 20 次停下并打日志，`next_at = 0` 的行需要人工处理。新表由启动时的自动迁移建出。
 - `POST /admin/upload`（role ≥ 10，表单字段 `file`）：后台运营素材上传，只收图片和视频（不含 SVG），只存文件、不建资产行，返回 `{ url, mime, size }`。后台的 Banner、活动图、各类封面都走它，不再走 `/user/asset/upload`。
 - 鉴权失败的响应带 `code`：`invalid_token` / `not_logged_in` / `user_header_missing` / `user_header_invalid` / `user_mismatch` / `user_disabled` / `insufficient_role`。前端按 `code` 判断是否退出重登，不要按 `message` 的字眼判断。
@@ -158,12 +161,20 @@
 | description | string(1000) | |
 | cover_url / video_url | string(1000) | 发布时 cover_url 留空则用成片资产的抽帧封面；编辑时传空串会重新抽帧 |
 | duration | float | 秒 |
-| canvas_id / show_process | | 发布时所在画布与「公开制作过程」开关（默认 true）；`GET /work/:id/process` 返回该画布的节点（kind/label/prompt/content/model/ref_url/x/y）与连线，供播放页「查看制作过程」只读展示 |
+| snapshot_id | int | 公开内容版本。正数绑定 `work_version`，0 为尚未冻结的历史记录 |
+| cover_asset_id | int | 自选封面资产；旧记录及成片抽帧可为 0 |
+| canvas_id / show_process | | 发布时所在画布与「公开制作过程」开关。新发布默认仅公开成片。允许公开时，`GET /work/:id/process` 返回该画布的节点（kind/label/prompt/content/model/ref_url/x/y）与连线，供播放页「查看制作过程」只读展示 |
 | status | int | 0 草稿 / 1 已发布 / 2 已下架 / -1 审核驳回 |
 | review_status | int | 发布审核：0 待审核 / 1 已通过 / 2 已驳回（驳回时 status 同步置 -1；发布不阻塞，审核只做事后处理） |
 | featured / sort_order | int | 精选成片：featured=1 在信息流置顶，按 sort_order 升序（越小越靠前） |
 | view_count / like_count | int | |
 | published_at / created_at / updated_at / deleted_at | int64 | |
+
+新发布默认仅成片。公开制作过程需要作者有权使用的制作画布。开启 `open_source=1` 会同时开启制作过程，显式传 `show_process=false` 和 `open_source=1` 会被拒绝。只传 `show_process=false` 会一并关闭做同款。旧作品仍保留既有公开范围，开源且存在来源画布时可查看过程。
+
+新发布、修改公开范围、切换已公开的来源画布或主动提交 `refresh_snapshot=true` 时，作品和快照在同一事务保存。收窄授权或单独更换已冻结作品的封面会沿用已公开内容，不会附带公开后续画布编辑。仅改标题或上下架不刷新已有快照。无快照且原先公开制作过程或开放做同款的历史作品重新上架时，作者须明确传 `refresh_snapshot=true` 确认当前画布，或先改为仅成片。管理端上架和复审恢复不能代为授权，未确认时返回 `data.reason=work_publish_consent`。成片资产与视频地址不能直接替换。快照损坏或缺失时不能回退到实时画布。
+
+无快照的已公开历史作品仍可读取原来获准的画布。首次修改关联画布图或名称前，系统在同一事务中固定改动前已公开的内容，未授权的内容不会加入快照。若无法安全固定，保存失败。画布保存响应的 `frozen_works` 表示本次固定的作品数。旧作品的有效推荐与投稿若已明确绑定相同媒体的版本 0，会随本次固定保持有效。没有历史版本记录的关联仍按兼容规则读取。
 
 公开信息流（`GET /work`）只返回 `status = 1` 的作品，排序为 `featured desc, sort_order asc, published_at desc`，并附带 `author: { id, nickname }`；带登录态请求时附带 `liked`（当前用户是否已点赞，表 `work_like`）。作品另有 `category`（取值来自 1.7 分类表，scope=work），`GET /work?category=` 可过滤，`GET /work?featured=1` 只取精选。
 
@@ -304,16 +315,16 @@
 | 方法 | 路径 | 说明 | 请求体 / 参数 |
 |---|---|---|---|
 | GET | `/user/project` | 我的项目列表 | `keyword, page, page_size` |
-| GET | `/user/project/trash` | 回收站 | 分页 |
+| GET | `/user/project/trash` | 项目回收站 | 按作者列出本人各空间已删除项目，分页 |
 | POST | `/user/project` | 新建 | `{ name, description }` |
 | GET | `/user/project/:id` | 详情，返回 `{ project, canvases: [] }` | |
 | PUT | `/user/project/:id` | 改名/描述/封面 | `{ name?, description?, cover_url? }` |
 | DELETE | `/user/project/:id` | 进回收站（级联其画布） | |
-| POST | `/user/project/:id/restore` | 恢复 | |
-| DELETE | `/user/project/:id/purge` | 彻底删除回收站中的项目（含画布），不可恢复 | |
+| POST | `/user/project/:id/restore` | 恢复项目 | 首次不传请求体或传 `{}`。仅当返回 `choose_canvases` 时提交 `{ canvas_ids: number[] }`。成功返回 `{ restored }`，详见 14.1 |
+| DELETE | `/user/project/:id/purge` | 保护期暂停彻底删除 | 返回 `purge_paused` |
 | GET | `/user/canvas` | 画布列表 | `project_id?, page, page_size` |
-| GET | `/user/canvas/trash` | 画布回收站 | 分页，附 `deleted_at` |
-| POST | `/user/canvas/:id/restore` | 恢复画布（所属项目在回收站则一并恢复） | |
+| GET | `/user/canvas/trash` | 画布回收站 | 本人各空间已删除画布，按删除时间倒序分页。包含 `project_id`、`deleted_at`（Unix 秒），不含 `graph` |
+| POST | `/user/canvas/:id/restore` | 恢复本人单张画布 | 同一作者的所属项目若在回收站也一并恢复，其余画布留在回收站。原分享链接失效 |
 | POST | `/user/canvas` | 新建 | `{ name, project_id?, graph? }` |
 | GET | `/user/canvas/:id` | 读取（含 graph） | |
 | GET | `/user/canvas/:id/versions` | 版本历史 | 见 1.2.1 |
@@ -326,14 +337,17 @@
 | PUT | `/user/canvas/:id/chat/:sid` | 覆盖保存标题和消息 | 请求体同新建 |
 | DELETE | `/user/canvas/:id/chat/:sid` | 删除一段对话 | |
 | DELETE | `/user/canvas/:id/chat` | 清空这张画布的对话历史 | `{ deleted }` |
-| GET | `/user/asset` | 当前空间的资产列表 | `type?, project_id?, source?, keyword?, favorite?, sort?, page, page_size`，筛选和排序规则见下文 |
+| GET | `/user/asset` | 当前空间的资产列表 | `type?, project_id?, source?, category?, keyword?, favorite?, sort?, page, page_size`，筛选和排序规则见下文 |
+| PUT | `/user/asset/:id/library` | 收录、调整分类或取消收录 | 必传 `{category, previous_category}`。首次收录时旧值传空串，取消时新值传空串。仅当前空间本人有效记录，团队查看者及辅助图片不可操作 |
 | PUT | `/user/asset/:id` | 重命名当前空间本人的资产 | `{ name }`，去掉首尾空白后 1 到 200 字符，无控制字符。返回 `{ name }`，不移动文件 |
 | POST | `/user/asset/:id/favorite` | 切换本人收藏，可收藏当前团队其他人的素材 | 返回 `{ favorited }`。移入回收站时保留收藏，永久删除时清理 |
-| POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`，可选 `source=media`（加工文件，默认 `upload`）；返回 asset。请求体在解析表单前按 `UPLOAD_MAX_MB` + 1 MB 表单余量限制，超限（按 `Content-Length` 或实际读取量）返回 `文件超过大小限制（单个文件最大 N MB）`，不落盘 |
-| DELETE | `/user/asset/:id` | 移入回收站（文件保留 30 天） | 仅当前空间本人资产 |
+| POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`、`source=media`（加工文件，默认 `upload`），返回 asset。请求体限制为 `UPLOAD_MAX_MB` 加 1 MB 表单余量，超限拒绝。可选请求头 `Idempotency-Key` 最长 256 字节，同键同内容重试返回原资产，冲突拒绝。上传预占有效期 30 分钟，写入资产时重新核验项目权限和空间 |
+| DELETE | `/user/asset/:id` | 移入回收站，保护期保留文件 | 仅当前空间本人且未受保护的资产 |
 | GET | `/user/asset/trash` | 当前空间本人的回收站 | 分页，可选 `source`，分组与列表相同，不含加工文件 |
-| POST | `/user/asset/:id/restore` | 恢复资产 | 仅当前空间本人已删除的资产 |
-| DELETE | `/user/asset/:id/purge` | 彻底删除回收站中的资产，不可恢复 | 限当前空间本人操作。其他资产仍使用同一地址时保留文件 |
+| POST | `/user/asset/delete-preview` | 清理影响预览 | `{ids:number[]}` 去重后最多 100 条。返回可移入回收站的 `trashed`、`protected`、`missing`、`in_use`，所选记录的 `legacy_bytes`、受保护的 `retained_bytes`、缺少文件映射的 `unresolved_count`。保护期 `releasable_bytes` 为 0。执行时重新校验 |
+| GET | `/user/asset/storage-summary` | 当前空间用量核对 | `legacy_bytes` 为库内有效行大小之和，`tracked_bytes` 按有效文件 ID 去重，`trash_bytes` 仅统计此空间只有回收站条目的已确认文件。`unresolved_count` 含回收站，`protected_count` 只计已知强依赖，最终以实时预览为准 |
+| POST | `/user/asset/:id/restore` | 恢复资产 | 仅当前空间本人已删除的资产。超额返回 `data.reason=storage_full`，资产留在回收站，见 6.9 |
+| DELETE | `/user/asset/:id/purge` | 保护期暂停彻底删除 | 返回 `purge_paused` |
 | POST | `/user/self/mobile` | 绑定 / 换绑手机号 | `{ mobile, code }`，验证码走 `GET /sms/verification`；短信注册账号的 username 同步改为新号 |
 | GET | `/generation/models` | 可用模型（匿名） | 返回 `[{ provider, model, type, label }]` |
 | GET | `/generation/models/detail` | 模型详情（匿名，见 28） | `model?`（兼容 `model_name`）；返回积分定价 + 网关展示元数据 |
@@ -342,8 +356,8 @@
 | GET | `/user/task/:id` | 任务详情（前端轮询） | |
 | POST | `/user/task/:id/cancel` | 取消（仅 pending/running）。图片 / 视频 / 音频一旦进入生成（`running`，或已有网关任务号）不能取消、不退积分；还在本地排队的 `pending` 可以取消并退回。文本任务两种状态都可以取消 | |
 | GET | `/user/work` | 我的作品 | `status?, keyword?, page, page_size`（keyword 按标题模糊搜，与公开 `GET /work` 相同） |
-| POST | `/user/work` | 从资产发布作品 | `{ title, description, asset_id, project_id?, canvas_id?, cover_url?, category?, show_process? }` → status 1 |
-| PUT | `/user/work/:id` | 修改 / 上下架 | `{ title?, description?, cover_url?, category?, status? (1/2), show_process? }` |
+| POST | `/user/work` | 从资产发布作品 | `{ title, description, asset_id, project_id?, canvas_id?, cover_asset_id?, cover_url?, category?, show_process?, open_source?, source_canvas_id?, source_skill_id? }` → status 1 |
+| PUT | `/user/work/:id` | 修改 / 上下架 | `{ title?, description?, cover_asset_id?, cover_url?, category?, status? (1/2), show_process?, open_source?, source_canvas_id?, source_skill_id?, refresh_snapshot? }` |
 | DELETE | `/user/work/:id` | 删除 | |
 | POST | `/user/work/:id/like` | 点赞 / 取消点赞（切换） | 返回 `{ liked, like_count }` |
 | GET | `/user/work/likes` | 我赞过的作品 | 分页；只含仍在发布中的，按点赞时间倒序，`liked` 恒为 true |
@@ -354,7 +368,7 @@
 | DELETE | `/user/comment/:id` | 删除评论 | 本人或作品作者 |
 | POST | `/user/comment/:id/report` | 举报评论 | `{ reason, content? }` |
 | GET | `/user/skill` | 我的私有 Skill | `keyword?` |
-| POST / PUT / DELETE | `/user/skill`、`/user/skill/:id` | 新建 / 修改 / 删除私有 Skill | `{ title, prompt, description?, category?, cover_url?, scene?, howto?, output?, canvas_id? }`，prompt 中 `{{prompt}}` 为灵感占位；`canvas_id` 把该画布（去敏后的 graph）存为模板，传 0 清除 |
+| POST / PUT / DELETE | `/user/skill`、`/user/skill/:id` | 新建 / 修改 / 删除私有 Skill | `{ title, guide?, prompt?, description?, category?, cover_asset_id?, cover_url?, video_asset_id?, video_url?, scene?, howto?, output?, canvas_id? }`。创建需填写 guide 或 prompt，`canvas_id` 把该画布（去敏后的 graph）存为模板，传 0 清除。待审或有线上版本时，编辑须明确传 `save_as_draft:true`，只保存为草稿。删除前须下架并撤销待审 |
 | POST | `/user/skill/distill` | 从 1–5 个参考视频蒸馏技能草稿（不落库） | `{ asset_ids, frame_ids? }`。`frame_ids` 为浏览器 ffmpeg 抽出的关键帧图片资产；有则服务端不再跑 ffmpeg。走看图模型，返回 `{ title, description, category, guide, cover_url?, video_url? }`，成功按文本模型扣积分 |
 | POST | `/user/skill/import` | 从 SKILL.md / ZIP 导入技能草稿（不落库） | multipart `file`，≤50MB；ZIP 须含 `SKILL.md`，返回同上（无封面 / 示例视频） |
 | GET | `/user/skill/:id` | 我的 Skill 详情（含 `graph`），官方已上架技能也可读 | |
@@ -368,7 +382,10 @@
 `GET /user/asset` 的筛选与排序
 
 - 不传 `project_id` 时不限项目，传 0 只看未归属项目的素材。
-- 不传 `source` 时排除 `media` 加工文件。`source=generated` 含成片导出，`source=upload` 含跨空间引入的副本。
+- Web 资产页默认请求 `source=library`，只取主动收录的记录。可选 `category` 为 `character`、`scene`、`prop`、`style`、`video`、`audio`、`other`。团队共享同一团队空间中的收录结果。分类更新在行锁内校验旧值，重复提交相同结果幂等，过期修改返回 `reason=library_changed`。
+- 不传 `source` 返回全部记录，包括历史记录和主动收录的加工素材，隐藏未收录加工文件和辅助图。`source=generated` 含成片导出，`source=upload` 含普通跨空间副本。跨空间新副本不继承来源空间的收录状态。既有记录不按名称猜测用途。
+- 上传时 `source=avatar` 强制使用个人空间，`source=auxiliary` 用于当前空间的预览图。两个入口均限非项目、小于等于 4 MiB 的图片，按原有规则校验容量。容量摘要 `project_bytes` 和 `auxiliary_bytes` 是当前空间未删除记录大小中的加工素材和辅助图分项，已计入 `legacy_bytes`。不可相加重复计费。
+- 收录不改文件、ID、来源或空间，不触发额外上传。取消收录不删除原件或引用。已收录加工文件免于自动回收，用户主动移入回收站仍执行依赖检查。恢复时保留原分类。
 - `keyword` 匹配素材名、当前空间的项目名和当前空间本人任务的提示词。
 - `favorite=1` 只看本人在当前空间收藏的素材。
 - `sort` 支持 `newest`（默认）、`oldest`、`largest`、`smallest`，分别按创建时间倒序、正序或文件大小倒序、正序排列。
@@ -406,15 +423,16 @@
 | GET | `/admin/project` | 全站项目，`user_id?, keyword?` |
 | GET | `/admin/canvas` | 全站画布（不含 graph），`user_id?, project_id?` |
 | GET | `/admin/asset` | 全站资产，`user_id?, type?` |
+| GET | `/admin/asset/reconciliation` | 分页核对 `uploading`、`unverified`、完成 15 分钟仍未绑定的 `unbound`、文件映射待核的 `unresolved` 和 `items`。单列 `legacy_queue` 数量，不计入 `total`，无自动修复和删除操作 |
 | GET | `/admin/task` | 全站任务，`user_id?, status?, type?` |
-| PUT | `/admin/project/:id/status` | `{ status: 1 \| 2 }` 恢复 / 移入回收站（级联画布） |
-| DELETE | `/admin/project/:id` | 物理删除（含画布） |
-| PUT | `/admin/canvas/:id/status` | `{ status: 1 \| 2 }` 恢复 / 移入回收站 |
-| DELETE | `/admin/canvas/:id` | 物理删除 |
-| PUT | `/admin/asset/:id/status` | `{ status: 1 \| 2 }` 恢复 / 移入回收站 |
-| DELETE | `/admin/asset/:id` | 物理删除并清理文件 |
+| PUT | `/admin/project/:id/status` | `{ status: 1 \| 2, canvas_ids? }` 恢复 / 移入回收站。恢复时与用户端使用相同的旧画布选择流程，重试仍传 `status: 1` |
+| DELETE | `/admin/project/:id` | 保护期暂停彻底删除 |
+| PUT | `/admin/canvas/:id/status` | `{ status: 1 \| 2 }` 恢复 / 移入回收站。管理端单独恢复画布会清除旧分享，不联动恢复项目 |
+| DELETE | `/admin/canvas/:id` | 保护期暂停彻底删除 |
+| PUT | `/admin/asset/:id/status` | `{ status: 1 \| 2 }` 恢复 / 移入回收站。恢复按资产原归属核验额度，超额返回 `data.reason=storage_full` |
+| DELETE | `/admin/asset/:id` | 保护期暂停彻底删除 |
 | GET | `/admin/work` | 全站作品（含所有状态），`user_id?, status?, keyword?, category?, featured?, review_status?`；`featured=1` 时按 sort_order 升序 |
-| PUT | `/admin/work/:id` | 编辑：`{ title?, description?, category?, cover_url?, featured? (0/1), sort_order? }`（精选成片页用） |
+| PUT | `/admin/work/:id` | 编辑：`{ title?, description?, category?, cover_url?, featured? (0/1), sort_order? }`。更换已冻结作品的封面会生成新快照并复用原公开画布。仅改标题无需传封面 |
 | PUT | `/admin/work/:id/status` | `{ status, remark? }` 上下架 |
 | PUT | `/admin/work/:id/review` | 发布审核：`{ status: 1 通过 \| 2 驳回, remark? }`，驳回后作品 status=-1，通过会恢复被驳回的作品 |
 | GET | `/admin/work-report` | 举报列表，`status?, target_type? (work\|comment), keyword?`，待审核优先；评论举报附 `comment_id`、`comment_content` |
@@ -527,7 +545,7 @@
 | `EASYAPI_BASE_URL` | 网关地址，**已迁移为 setting `EasyAPIGatewayBaseUrl`**，默认 `https://api.easyapi.com` |
 | `EASYAPI_TEXT_MODELS` / `EASYAPI_IMAGE_MODELS` / `EASYAPI_VIDEO_MODELS` / `EASYAPI_AUDIO_MODELS` | **已废弃**：模型清单统一由 `model_price` 表管理（`/admin/gateway/fetch-models` 从网关拉取 + `/admin/gateway/models/import` 导入）；env 值仅在 `model_price` 为空时补种一次 |
 | `UPLOAD_BASE_URL` | 素材对外地址前缀，**已迁移为 setting `UploadBaseUrl`**；图生视频素材需公网可访问（OSS `OSS_BASE_URL` / 七牛 `QiniuDomain` 已配则满足） |
-| 七牛（可选） | setting `QiniuAccessKey`/`QiniuSecretKey`/`QiniuBucketName`/`QiniuProjectCode`/`QiniuDomain`，AK/SK 非空即启用：服务端存储切七牛 + 前端直传凭证 `GET /user/qiniu/upload-token`、`GET /user/qiniu/key` |
+| 七牛（可选） | setting `QiniuAccessKey`/`QiniuSecretKey`/`QiniuBucketName`/`QiniuProjectCode`/`QiniuDomain`。直传凭证 `GET /user/qiniu/upload-token?key=...` 仅允许新建单个对象，可先调用 `GET /user/qiniu/key`。省略 key 时使用响应中的新 key。直传未核验前不能作为已登记的发布素材。 |
 | 定价换算 setting | `EasyAIPricingUsdRate`（汇率 7.3）/ `EasyAIPricingPartnerDiscount`（合作折扣，缺省 1）；`EasyAIPricingMarkupRate` / `EasyAIPricingPointsRate` **已废弃**（2026-12-02 起固定 1 积分 = ¥0.04，不再读取，保留键仅供回滚）；按量模型假设用量 `EasyAIPricingTextInputTokens` 等见 docs/ops |
 
 ## 5. 测试数据
@@ -737,22 +755,33 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 | 表 | 字段 |
 |---|---|
-| team | id, owner_id（唯一）, name, seats, created_at, updated_at |
-| team_member | team_id, user_id（唯一：一人只属一个团队）, role(owner/member), joined_at |
+| team | id, owner_id（唯一）, name, seats, asset_copy_policy, copy_revision, created_at, updated_at |
+| team_member | id, team_id, user_id（唯一，一人只属一个团队）, role(owner/member), permission, allow_asset_copy, joined_at |
 | team_invite | team_id, code（8 位，唯一）, created_by, expires_at（默认 30 天）, max_uses, uses |
 
-规则：购买团队版会员即成为 owner，团队席位 = 订单 seats；成员凭邀请码加入；owner 的团队版会员有效期内，成员的生成任务从 owner 的积分池扣减和退回（`generation_task.payer_id`），并按会员价计费；会员过期或退款后成员回到各自钱包。`GET /user/wallet` 对成员附带 `team_pool: { owner_id, balance }`。
-
-> 2026-09-14 变更：只有**团队空间**（请求头 `EasyTV-Team`）里的生成才花团队积分池，个人空间一律花自己的钱包；`team_pool` 已移除，改为团队空间下的 `team` 块。见 20。
+购买团队版会员成为 owner，订单席位数决定团队容量。成员凭邀请码加入。有效会员期内，团队空间的生成由 owner 的积分池支付，个人空间仍使用本人钱包。团队会员过期或退款后团队空间暂停生成，个人空间不受影响。钱包字段和空间规则见第 20 节。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/user/team` | 我的团队：`{ id, name, owner_id, seats, used_seats, role, members[], active, expires_at, pool_balance, invite_code(仅 owner) }`，不在团队为 null |
+| GET | `/user/team` | 返回 `{ id, name, owner_id, seats, used_seats, role, permission, members[], active, expires_at, pool_balance, invite_code, asset_copy_policy, copy_revision, … }`。仅所有者和管理员能看到有效邀请码，不在团队为 null |
 | PUT | `/user/team` | `{ name }` 改名（owner） |
-| POST | `/user/team/invite` | 重新生成邀请码（旧码失效，owner） |
+| PUT | `/user/team/asset-copy` | 仅 owner 可设置复制策略，传 `{ team_id, revision, policy, members? }`。成功返回 `data=null`，重新读取团队详情获取新修订号 |
+| POST | `/user/team/invite` | 所有者或管理员重新生成邀请码，旧码失效 |
 | POST | `/user/team/join` | `{ code }` 加入 |
 | POST | `/user/team/quit` | 退出（owner 不可退出） |
-| DELETE | `/user/team/member/:uid` | 移除成员（owner） |
+| DELETE | `/user/team/member/:uid` | 所有者或管理员移除成员。管理员不能移除所有者或其他管理员 |
+
+**团队素材复制到个人空间**
+
+| `policy` | 适用权限 |
+|---|---|
+| `allow` | 当前团队成员可复制。旧团队读取到空策略时按此处理 |
+| `internal` | 团队素材仅供团队内使用，所有者也不能通过引入或复制当前项目版本带回个人空间 |
+| `approved` | 仅所有者和 `allow_asset_copy=true` 的当前成员可复制。管理员角色本身没有额外复制权 |
+
+- 提交时使用 `GET /user/team` 的 `id` 和 `copy_revision` 作为 `team_id` 和 `revision`。首次可为 0，不能省略。成功后修订号加一。修订已变化时先重新读取，再根据最新成员列表确认。
+- `members` 是获授权的非所有者成员行 `members[].id` 数组，最多 10000 项。请勿传用户 ID。每次保存替换整份授权，只有 `approved` 会启用所选成员。省略或空数组时仅所有者可按 `approved` 复制。重复或已失效的授权对象会导致本次设置回滚。
+- 策略约束团队到个人的素材引入（36.1）和仅复制当前项目版本（20.4）。它不改变原项目移回规则，不追溯撤销既有独立副本。退出后再加入需要重新授权。
 
 ### 6.9 套餐额度（并发与云存储）
 
@@ -762,6 +791,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 - 团队版：并发 = 计划并发 × 席位、存储 = 计划存储 × 席位，团队全体成员共享，用量一起计入。
 - 未开通会员：`FREE_CONCURRENT`（默认 1）、`FREE_STORAGE_GB`（默认 2）。
 - 2026-09-14 起付费主体按请求空间定：个人空间看本人的会员，团队空间看团队 owner 的会员（见 20）。
+- 用户及后台恢复资产时，事务内按资产原归属复核成员、删除状态和大小。非零 `size` 按现行额度计算，计入有效资产、适用的个人提示词配图和未过期上传预占。超额返回 `success=false`、`data.reason=storage_full`，不会解除删除状态。`size=0` 的历史资产或引入副本不另计新增字节。恢复不会推算未知文件大小。
 - 超限时 `POST /user/task` / `POST /user/task/:id/retry` 返回「并发已达上限…」，并额外带 `data: { reason: "concurrency", limit, used }`——**并发满属于排队，不是任务失败**，前端应等进行中的任务结束后重试，不要把节点标成失败（成片向导整层提交时会撞到）。`POST /user/asset/upload` 返回「云存储空间不足…」。生成产物落库不受存储限制（已计费），但计入后续用量。
 
 | 方法 | 路径 | 说明 |
@@ -814,7 +844,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | `user` 新增（T1 / T12） | `source, medium, campaign, bonus_code`（varchar），`invite_blocked tinyint` | 注册时从 `attr` 写入；`inviter_id`、`aff_code` 已有，`aff_code` 改为 6 位大写字母数字且保证唯一 |
 | `user_task`（T7） | `id, user_id, task_key varchar(32), status tinyint, points, done_at, created_at` | 唯一 `(user_id, task_key)`；task_key 见 `setting.GrowthTaskKey*` |
 | `checkin`（T10） | `id, user_id, day date, streak int, points int, created_at` | 唯一 `(user_id, day)`，按 Asia/Shanghai 取日 |
-| `work` 新增（T5） | `source_canvas_id, source_skill_id, open_source tinyint, clone_count int` | 发布时携带；来源画布必须属于发布者，`source_skill_id` 必须是官方或自己的 Skill；`open_source=1` 必须有来源画布（未传时默认取 `canvas_id`）；已实现 |
+| `work` 新增（T5） | `source_canvas_id, source_skill_id, open_source tinyint, clone_count int` | 发布时携带；来源画布必须属于发布者，`source_skill_id` 必须是已公开或自己的 Skill；`open_source=1` 必须有来源画布（未传时默认取 `canvas_id`）；已实现 |
 | `bonus_code`（T15） | `id, code varchar(32) 唯一（比较时忽略大小写）, kind tinyint(1 首充加赠 2 定额积分 3 会员天数), partner_name, partner_user_id, bonus_points, first_recharge_rate decimal(5,4), first_recharge_cap_points, reward_valid_days, member_days, plan_code, max_claims, claimed_count, starts_at, expires_at, status, remark, created_at, updated_at` | |
 | `bonus_code_claim`（T15） | `id, user_id, bonus_code_id, partner_user_id, bind_result tinyint, bonus_points, reward_rate, reward_cap_points, reward_expire_at, reward_status tinyint, reward_points, rewarded_at, created_at` | 唯一 `(user_id)`：每个用户只能领一次口令；`bind_result` 1 NEW_BIND / 2 SAME_OWNER；`reward_status` 0 待生效 1 已发 -1 过期 -2 不符合 |
 | `model_price` 新增（T18） | `promo_points_per_unit, promo_label varchar(20), promo_starts_at, promo_ends_at` | 有效期内取 `min(标准价/会员价, 促销价)`；`promo_points_per_unit=0` 无促销，`starts_at=0` 立即、`ends_at=0` 不限；已实现（`model.ModelPrice.EffectiveUnitPoints`，`EstimateTaskPoints` 扣费按此） |
@@ -828,7 +858,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | GET | `/app/config` | 在现有响应上增加 `growth`（`setting.GrowthConfig` 的 json 字段：礼包、任务、签到、邀请展示值、促销条开关与链接）与 `server_time`（Unix 秒，前端倒计时校准用） | 已实现 |
 | GET | `/bonus-code/preview?code=` | 口令预览（匿名） | `{ code, partner_name, kind, bonus_points, first_recharge_rate, first_recharge_cap_points, reward_valid_days, member_days }`；不可用时 `success=false`，message 区分 不存在 / 未开始 / 已过期 / 已领完；已实现 |
 | GET | `/work/:id` | 已有；`open_source=1` 时附带 `source: { canvas_id, skill_id, clone_count }`（列表 / 详情本身也带 `open_source, clone_count` 列） | 已实现 |
-| GET | `/work/:id/process` | 已有；开源作品不论 `show_process` 一律可看（没填 `canvas_id` 时用 `source_canvas_id`），非开源保持原策略 | 已实现 |
+| GET | `/work/:id/process` | 已发布且允许做同款的作品可看过程（没填 `canvas_id` 时用 `source_canvas_id`），否则需 `show_process=true` 且有制作画布。历史授权维持原状 | 已实现 |
 | GET | `/author/:id` | 已有；邀请落地页 `/invite/:code` 复用 | |
 | GET | `/invite/:code` | 邀请码解析（匿名） | `{ user_id, nickname, aff_code }`（用户表暂无头像字段）；不存在 `success=false`；已实现 |
 | GET | `/billing/model-prices`、`/generation/models` | 每个模型附带 `promo_points_per_unit, promo_label, promo_starts_at, promo_ends_at, promo_active, effective_points_per_unit（非会员实际单价）, effective_member_points_per_unit（会员实际单价）` | 已实现；前端按登录态取对应 effective 值展示，划线价用 `points_per_unit` / `member_points_per_unit` |
@@ -848,7 +878,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | GET | `/user/bills/self` | 资金流水 | `biz_type?` 逗号分隔（推广返利用 `1,2,6`）；行附 `from_nickname`（脱敏）；已实现 |
 | POST | `/user/bonus-code/claim` | 领取口令 | 请求 `{ code }`；响应 `{ bonus_points, partner_name, bind_result, reward_rate, reward_cap_points, reward_expire_at, reward_status, member_days }`。一人一次；红包积分立即到账（`bonus_valid_days`）；首充权益：已付过费的用户 `reward_status=-2`；会员天数：有会员延期，无会员且配置了 `plan_code` 则按该计划开通指定天数（不发月积分）；已实现 |
 | GET | `/user/bonus-code/record` | 我的口令记录 | `bonus_code_claim` 一行（附带 `partner_name`）或 `null`；已实现 |
-| POST | `/user/work/:id/clone` | 做同款：来源画布去敏后（同分享复制，去掉 taskId / assetId 等）复制成我的新项目「同款 · 标题」+ 同名画布 | 响应 `{ canvas_id, project_id }`；非开源或无来源画布返回 `success=false`（message「作者未开放做同款」，与全站 200 + success 约定一致，不用 HTTP 403）；来源画布已删 → 「来源画布已不可用」；写事件 `work_clone`（props `work_id, author_id, source_canvas_id, skill_id, canvas_id`），`clone_count` +1；作者 ≠ 操作者时给作者 `GrowthWorkClonePoints`（默认 10，0 关闭，日上限 `GrowthWorkCloneDailyCap`，同一访客同一作品当日只奖一次）；限流 30 次/分钟/用户；已实现 |
+| POST | `/user/work/:id/clone` | 做同款：已冻结作品使用绑定的模板；来源画布去敏后（同分享复制，去掉 taskId / assetId 等）复制成我的新项目「同款 · 标题」+ 同名画布 | 响应 `{ canvas_id, project_id }`；非开源或无来源画布返回 `success=false`（message「作者未开放做同款」，与全站 200 + success 约定一致，不用 HTTP 403）；新作品读取发布时的模板快照，旧作品来源画布已删或新版快照不可用时返回「来源画布已不可用」；写事件 `work_clone`（props `work_id, author_id, source_canvas_id, skill_id, canvas_id`），`clone_count` +1；作者 ≠ 操作者时给作者 `GrowthWorkClonePoints`（默认 10，0 关闭，日上限 `GrowthWorkCloneDailyCap`，同一访客同一作品当日只奖一次）；限流 30 次/分钟/用户；已实现 |
 | POST / PUT | `/user/work`、`/user/work/:id` | 已有；请求新增 `source_canvas_id?, source_skill_id?, open_source?(0/1)`；PUT 按合并后的状态校验 | 已实现 |
 
 ### 7.4 服务端事件与奖励触发点
@@ -950,17 +980,31 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| POST | `/user/skill/:id/submit` | UserAuth | 私有 / 驳回状态可提交，`review_status → 1`；需有标题、提示词、封面 |
-| POST | `/user/skill/:id/withdraw` | UserAuth | 已上架 / 待审 → 私有 |
-| GET | `/skill` | 公开 | 已有；用户技能只返回 `review_status=2` |
+| POST | `/user/skill/:id/submit` | UserAuth | 私有、被驳回或已有新版草稿的技能可提交，固定本批内容，`review_status → 1`。需有标题、技能指令或提示词、封面。送审和批准时校验封面及可选示例视频 |
+| POST | `/user/skill/:id/withdraw` | UserAuth | `?target=pending&pending_version_id=...` 仅撤回指定待审批次并保留上一线上版。`?target=published&published_version_id=...&pending_version_id=...` 下架并同时取消待审。按操作前看到的版本号原样传入，历史版本无编号或没有待审时明确传 `0`。目标或版本缺失、版本已变化均提示刷新 |
+| GET | `/skill`、`/skill/:id` | 公开 | 仅返回 `status=1` 的官方技能或仍有线上版的用户技能。新版待审及驳回不影响原线上版，收藏、排行榜、任务及分成沿用同一公开条件 |
 | GET | `/user/creator/summary` | UserAuth | `{ skills:[{ id, title, review_status, calls, stars, revenue }], calls_total, revenue_total, withdrawable, cash_available, points_per_yuan, share_rate, records:[{ id, skill_id, skill_title, from_user(脱敏), points, biz_type, created_at }] }` 最近 50 条 |
 | POST | `/user/creator/exchange` | UserAuth | `{ points }` 收益兑积分（90 天批次），扣减 `withdrawable`，写 `promoter_bill` 负项 `biz_type 8`；响应 `{ withdrawable, cash_available }` |
 | POST | `/user/creator/withdraw` | CriticalRateLimit + UserCriticalRateLimit("creator_withdraw") | `{ amount, way, account_info }` 技能收益提现人民币；`amount` 元，汇率 `GrowthPointsPerYuan`（默认 20 积分/元）；冻结对应积分（`biz_type 10`）并建 `withdraw.owner_type=3`；响应 `{ withdraw_no, status, withdrawable, cash_available }` |
 | GET | `/user/creator/withdraws` | UserAuth | `{ items, total }` 技能分成提现单（不含渠道返佣 / 余额提现） |
 | GET | `/creator/leaderboard?period=week\|month` | 公开 | `[{ user_id, nickname, calls, revenue, skills }]` 前 20 |
-| GET / PUT | `/admin/skill?review_status=`、`/admin/skill/:id/review` | AdminAuth | 审核：`{ action: approve\|reject\|unpublish, remark?, revenue_share? }` |
+| GET / PUT | `/admin/skill?review_status=`、`/admin/skill/:id/review` | AdminAuth | 通过或驳回传 `{ action: approve\|reject, review_token, remark?, revenue_share? }`，原样回传待审列表的 `review_token`。下架传 `{ action: unpublish, published_version_id, pending_version_id }`，无对应编号传 `0`。旧页面缺少目标版本或批次已变化时须刷新确认。通用状态接口不能替代线上版下架或审核 |
 
-分成入账（已实现）：`POST /user/task` 请求新增 `skill_id?`（须官方 / 已上架 / 本人技能），任务 `CompleteTask` 结算后若 `skill_id > 0`、技能已上架、作者 ≠ 调用者与付款人，按 `revenue_share`（0 取 `GrowthSkillAuthorShare`）× 实际扣分向下取整写 `promoter_bill(biz_type 7, ref_type 2, ref_id task_id)`，同一任务只记一次；技能 `calls_total / revenue_total` 累加。兑换：`POST /user/creator/exchange` 写 `biz_type 8` 负项并发 90 天积分批次。提现：`POST /user/creator/withdraw` 按 `GrowthPointsPerYuan` 把积分换成人民币，写 `biz_type 10` 冻结积分并进入现有提现审核；驳回 / 打款失败写 `biz_type 11` 退回积分（不退 `quota`）。作者 `withdrawable` = 7 / 8 / 10 / 11 类有效流水之和；`cash_available` = `withdrawable ÷ 汇率` 截到分。兑换与提现共用用户锁，避免同一笔收益花两次。`GET /skill` 新增 `source=official|community`；后台 `GET /admin/skill` 新增 `review_status` 筛选并附 `author_nickname`。
+作者的 `/user/skill` 列表、详情显示最新草稿，管理端待审列表显示送审时固定的内容，广场、公开详情和调用继续使用上次通过的版本。`review_status` 表示最近一次送审状态，`is_published` 独立表示当前是否公开，`has_draft` 表示另存有尚未送审的草稿。存在版本记录时返回 `pending_version_id` 或 `published_version_id`。旧版已上架技能没有版本号也可正常展示。审批仅发布指定批次，送审后另存的草稿不会被覆盖。驳回时保留上一线上版本。已下架或已撤销的审核批次不能继续批准。
+
+旧后台下架后仍有 `review_status=2`、`status=2` 且无线上版本号的用户技能按私有技能处理，可编辑、删除或重新送审。送审允许复用当前线上版同一封面或视频的原始绑定，即使原资产已移到回收站。新选择的素材仍须有效，历史 URL 必须能唯一确认来源。
+
+作品新发布时返回 `snapshot_id`。制作过程、做同款预览和复制使用当次授权保存的内容。调整公开范围时保存新版本，缩小授权时复用已有的过程快照。作者可向 `PUT /user/work/:id` 单独提交 `{"refresh_snapshot":true}` 按当前授权刷新快照。已发布且 `snapshot_id=0` 的历史作品在关联画布首次实际改图或改名前固定原公开内容。下架后仍无快照且需要公开画布时，作者须主动确认快照或改为仅公开成片。新版快照缺失时拒绝回退到实时画布。下架或删除后公开入口均不可用。
+
+技能和作品选择新封面时优先传 `cover_asset_id`，技能示例视频优先传 `video_asset_id`。兼容旧客户端只传 `cover_url` / `video_url`，新地址必须能在当前空间唯一匹配有权使用的对应类型素材。ID 与地址同时传时必须一致。编辑时未修改的媒体可不传，无需重新选择历史原件。
+
+作品新发布不传公开选项时默认仅公开成片。旧客户端单传 `open_source=1` 表示同时公开过程，显式传 `show_process=false` 与 `open_source=1` 会被拒绝。编辑时省略两项保留现有授权，单独传 `show_process=false` 同步关闭做同款。活动公开投稿、来自作品推荐的首页轮播均过滤已下架和已删除作品，历史轮播兼容 `/watch/{id}` 链接。
+
+`POST /user/task` 可传 `skill_id`，支持公开技能、本人的技能或任务所在团队已共享的技能。画布 Agent 按同一权限逐项校验所选技能。新任务在服务端保存实际使用的版本和指令摘要，重试时复核。版本、指令或权限已变化时需重新选择技能。预扣时记录公开技能的作者与当次分成比例 `revenue_share`（0 取 `GrowthSkillAuthorShare`），上架版本后续修改或下架不再改变这笔结算。多技能 Agent 沿用原有计费规则，不按所选技能数重复计提。
+
+作者与调用者、付款人均不同时，任务成功后按冻结比例乘以实际扣分向下取整写 `promoter_bill`，同一任务只记一次，同时累加 `calls_total` 和 `revenue_total`。升级前已预扣且尚未结束、没有 `task_usage` 的旧任务仍按完成时的公开状态与比例结算，不追溯已完成任务。
+
+兑换：`POST /user/creator/exchange` 写 `biz_type 8` 负项并发 90 天积分批次。提现：`POST /user/creator/withdraw` 按 `GrowthPointsPerYuan` 把积分换成人民币，写 `biz_type 10` 冻结积分并进入现有提现审核；驳回 / 打款失败写 `biz_type 11` 退回积分（不退 `quota`）。作者 `withdrawable` = 7 / 8 / 10 / 11 类有效流水之和；`cash_available` = `withdrawable ÷ 汇率` 截到分。兑换与提现共用用户锁，避免同一笔收益花两次。`GET /skill` 新增 `source=official|community`；后台 `GET /admin/skill` 新增 `review_status` 筛选并附 `author_nickname`。
 
 ### 8.4 分享回流（T30）
 
@@ -982,10 +1026,14 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | GET | `/campaign` | 公开 | 进行中与已结束（近 3 个）；含 `model_promo_items` |
 | GET | `/campaign/:slug` | 公开 | 详情 + 我的投稿状态（TryUserAuth）+ `model_promo_items` |
 | GET | `/campaign/:slug/entries?sort=likes\|new&page` | 公开 | 已通过的投稿墙（作品卡字段） |
-| POST | `/user/work/:id/enter` | UserAuth | `{ campaign_id }` 投稿；进行中且作品已发布 |
+| POST | `/user/work/:id/enter` | UserAuth | `{ campaign_id, resubmit_token? }` 使用已发布作品投稿，仅限活动期间 |
 | GET / POST / PUT / DELETE | `/admin/campaign`、`/admin/campaign/:id` | RootAuth | CRUD |
-| GET / PUT | `/admin/campaign/:id/entries?status=&sort=`、`/admin/campaign/entry/:id/review` | AdminAuth | 投稿列表附 `work`（作品行含作者）与 `user{id,nickname}`；审核 `{ action: approve\|reject }`；已实现 |
-| POST | `/admin/campaign/:id/settle` | RootAuth | 结束后按点赞快照排名，按 `prizes` 发积分 / 会员天数，`status → 3`，幂等 |
+| GET / PUT | `/admin/campaign/:id/entries?status=&sort=`、`/admin/campaign/entry/:id/review` | AdminAuth | 投稿列表附 `work`（作品行含作者）与 `user{id,nickname}`；审核 `{ action: approve\|reject, revision? }`，重投后须提交列表返回的最新 `revision` |
+| POST | `/admin/campaign/:id/settle` | RootAuth | 仅对仍有效的已通过投稿按点赞快照排名，按 `prizes` 发积分或会员天数 |
+
+新投稿绑定作品版本和成片、封面的摘要。下架、删除、作品版本或媒体变化会使原投稿不再公开。作者的 `my_entry` 和管理列表用 `invalid=true` 标识失效。审核和发奖时再次校验作品归属、公开状态及版本。未绑定版本的旧投稿仍校验归属和公开状态。
+
+活动期内再次选择版本已变化的同一作品，首次返回 `success=false` 和 `data.resubmit_token`。作者确认后以同一作品、活动和该令牌重试，系统复用原投稿、递增 `revision`、清空原审核和奖项并重新送审，不重复计数。令牌与原投稿修订及当前作品内容绑定。重复提交同一有效版本仍被拒绝。
 
 ## 9. 营销体系收尾（迭代三，2026-10-19 起）——接口约定
 
@@ -1229,7 +1277,7 @@ F7 原本还有两项没做：技能模板的团队共享、项目评论批注�
 | GET | `/user/skill` | 已有；现在返回「我的 + 同团队成员已共享的」，共享项带 `team_shared: true` 与 `author_nickname`，且不可改 / 不可删 |
 | POST / PUT | `/user/skill`、`/user/skill/:id` | 请求新增 `shared?: bool`；置 true 时写入当前团队 id，用户不在团队返回「你还不在团队里，无法共享给团队」 |
 
-只有作者能改、删、提交上架团队共享的技能，其他成员只能使用。作者退出团队后 `team_id` 与当前团队不匹配，列表里对原团队不再可见。
+只有作者能改、删、提交上架团队共享的技能，其他成员只能在所属团队的任务里使用未公开的共享技能。撤审、驳回或下架后，共享主记录保留原共享内容，另存草稿只对作者可见。作者退出团队后撤销共享，原团队无法再读取。
 
 **项目评论批注**
 
@@ -1251,7 +1299,7 @@ F7 原本还有两项没做：技能模板的团队共享、项目评论批注�
 | GET | `/user/project?scope=team` | 同团队**其他**成员的项目，行带 `team_shared: true` 与 `owner_nickname`；不传 `scope` 仍然只返回自己的 |
 | GET | `/user/project/:id` | 自己的项目不变；队友的项目只读可进，返回 `team_shared: true`，画布按所有者查 |
 
-两处项目列表与详情都附 `open_comments`（未解决批注数，列表走一次 GROUP BY）。改名、删除、移入回收站仍然只有所有者能做（走 `user_id` 条件，未放开）。
+两处项目列表与详情都附 `open_comments`（未解决批注数，列表走一次 GROUP BY）。项目改名仅作者可操作。团队空间的所有者或管理员可按第 20.4 节代为移除、恢复团队项目。
 
 ## 11. 评审修复（2026-09-13）——行为变更
 
@@ -1265,7 +1313,7 @@ F7 原本还有两项没做：技能模板的团队共享、项目评论批注�
 - 置失败 / 取消与退回预扣积分在同一事务提交；`ExpireStaleTasks` 每轮先补退「已失败 / 已取消但 points_frozen > 0」的任务。
 - 正常生成中的图片不能取消退分。API 重启时，进程取得同一日志目录、`WORKER_TAG` 和端口对应的独占锁后，只将上次进程仍在 `running`、没有网关任务号且没有结果资产的同步图片任务标为失败，并退回预扣积分。不会自动重新请求模型。
 - 重启恢复依赖日志目录中的 `.image-runner-*` 文件。应保留本机的标记和锁文件，不应复制到其他实例。没有标记的历史任务仍由原有全局超时机制处理，联调实例不运行全局超时扫描。
-- 媒体产物：下载校验 2xx、拒绝 HTML/JSON 错误页、10 分钟总超时、超过 512MB 报错（不再静默截断），资产写入 `size`。资产入库与任务置成功同一事务；任务已被取消 / 判超时则丢弃产物并删存储文件，不再出现「积分退了、资产照样进库」。
+- 媒体产物下载校验 2xx，拒绝 HTML/JSON 错误页，总超时 10 分钟，超过 512MB 报错，资产写入 `size`。资产入库与任务置成功使用同一事务。任务已取消或超时时拒绝迟到的产物入库，保护期保留持久文件待核验。
 - 视频 `input_references` 角色映射：`character` / `scene` / `style` → `reference`（image），`voice` → `reference_audio`，`mask` 在视频任务里忽略。原来这些角色一律报「不支持的素材角色」。主体库并入的参考图角色由 `image` 改为 `subject`（见 11.5；旧版视频接口会把 `image` 当首帧）；团队共享主体的参考图属于队友，provider 取素材时允许同团队资产。
 - 历史 size=0 的资产用 `go run ./cmd/backfill-asset-size [--dry-run]` 回填（本地存储读文件，OSS 发 HEAD）。
 
@@ -1375,9 +1423,20 @@ worker 每轮：
 ### 14.1 素材引用与安全删除
 
 - 查询引用、单条及批量删除、恢复和彻底删除仅限当前空间本人的资产。批量操作把其他空间和其他用户的资产归入 `missing`。
-- `GET /user/asset/:id/refs` → `{ refs: [{ type: canvas|subject|work|timeline, id, name, node_ids? }] }`，最多 20 处。画布按节点数据里任意 `assetId / asset_id / *AssetId` 键精确匹配（含 refItems、导演台场景），主体看封面与参考图，作品看成片资产，时间线看换上的候选。不维护引用表，按用户范围 LIKE 粗筛后解析 JSON 确认。
-- `DELETE /user/asset/:id`：仍有引用时返回 `success=false`，message「该素材正在被 N 张画布、M 个主体… 使用，删除后这些地方会失效」，`data={ reason: 'in_use', refs }`；确认后带 `?force=1` 再删。前端资产页据此二次确认并列出引用。
-- `POST /user/asset/delete`：多选进回收站，`{ ids, force? }`，一次最多 100 条，只删上传者本人的。`force` 缺省时，没被引用的放进 `trashed` 并软删，正在使用的留在 `in_use`（`{ id, name, refs }`，不删），不是本人的放进 `missing`。确认后对 `in_use` 的 id 再请求一次并带 `force: true`。
+- `GET /user/asset/:id/refs` → `{ refs: [{ type: canvas|subject|work|timeline, id, name, node_ids? }] }`，最多 20 处。仅资产所有者可查。画布查本人及当前团队项目下的活动画布，按节点数据中的 `assetId / asset_id / *AssetId` 精确匹配。主体查当前空间的封面、参考图、造型和音色。作品和时间线只查本人，时间线包括候选片段和背景音乐。查询失败返回错误。此列表仅展示可见位置，能否回收以清理预览和实际操作时的保护检查为准。
+- `DELETE /user/asset/:id` 在素材受保护时返回 `success=false` 和 `data={ reason: 'asset_protected' }`。传 `?force=1` 也无法跳过检查。
+- `POST /user/asset/delete` 接受 `{ ids, force? }`，一次最多 100 条。返回 `{ trashed, protected, missing, in_use: [] }`。前三项均为 ID 列表，受保护项保留在库中。旧 `force` 参数不再放宽限制。
+- 预览、单删或批量删除时，若引用查询超时、候选数据超限或解析失败，返回 `success=false` 和 `data={ reason: 'asset_check_incomplete' }`。本批次不会移入回收站，客户端应提示稍后重试。此结果不能用于判断哪些素材确实在使用。
+- 新画布填写的素材 ID 需要核对作者、项目空间或有效共享关系。其他用户在图中填入无授权的编号，不能阻止原作者回收素材。历史文档仍保留对跨作者依赖的核验。拼图任务按完整素材列表检查，包括旧的逗号分隔编号和数字字符串。
+- 用户或管理员删除作品时，同一事务解除该作品各版本对原资产行的保留要求，文件记录仍保留。若仍有其他作品、画布或任务等依赖，素材仍受保护。
+- 公开作品依赖的画布或其项目移入回收站时，返回 `published_canvas`。须先关闭作品相关公开选项或下架。
+
+**项目和画布恢复**
+
+1. 项目作者或有权代管该团队项目的管理员调用 `POST /user/project/:id/restore`。后台通过 `PUT /admin/project/:id/status` 传 `{"status":1}`。首次省略 `canvas_ids`。有删除批次的项目只联动恢复同批画布，禁止另传画布选项。此前单独移除的画布保持原状。
+2. 无批次的历史项目若存在可选画布，首次返回 `success=false` 和 `data={reason:"choose_canvases",canvases:[{id,name,deleted_at}]}`，项目仍在回收站。列表只含该项目内已删除且无批次的候选画布。若无候选则直接恢复项目。
+3. 用户确认后原接口重试，例如 `{"canvas_ids":[12,15]}`。管理端传 `{"status":1,"canvas_ids":[12,15]}`。有候选时至少选一张，重复 ID、无权、已恢复或不属于候选集的 ID 会导致整次回滚。成功时 `restored` 为本次恢复的画布数，不含项目和素材。未选画布仍可在画布回收站单独恢复。
+4. 恢复的画布均关闭旧分享。项目及画布恢复提交后再尝试恢复图中可用的加工文件，普通库内资产需通过资产恢复接口单独处理。
 
 ### 14.2 主体版本
 
@@ -1394,6 +1453,7 @@ worker 每轮：
   - `changes` 对比快照：标准价变化、时长 / 分辨率 / 参考图能力变化、模型已下线、暂未定价；
   - `estimate_points` 按当前价格估算全部生成节点各生成一次（视频按节点 `seconds`，缺省 5 秒）；
   - `missing_refs` 列出复制后资产 ID 会被清掉、只剩地址的参考素材字段（参考图、尾帧、风格、标记、音色、角色、场景、手动参考图）与主体引用。
+- 对新冻结的模板，`work_version.clone_hints` 仅在服务端保存估价所需的模型、计费参数和是否引用主体。复制到用户项目的图中不包含这些内部提示、原任务 ID 或主体 ID。预览中的 `has_snapshot` 表示存在定价对比信息，与公开内容的 `snapshot_id` 含义不同。
 - 前端：播放页「做同款」先弹预览，确认后再复制。
 
 导演台（Vue 版）目前没有本地文件导入入口，素材都来自资产库或画布连线，不存在「本地素材刷新后丢失」的问题，本期不涉及。
@@ -1557,7 +1617,8 @@ worker 每轮：
 | POST | `/user/project` | 团队空间创建时 `team_id = 该团队` |
 | POST | `/user/canvas` | 不传 `project_id` 自动建的项目：团队空间里落在团队 |
 | GET | `/user/project/:id` | 作者本人，或团队项目且自己是该团队成员；返回的 `project` 同样带下列标记 |
-| POST | `/user/project/:id/move` | **新增** `{ team_id }`，见下 |
+| POST | `/user/project/:id/move-preview` | `{ team_id }` → `{ movable_count, retained_count, replacement_count, additional_bytes, can_move, revision, blockers?, blockers_truncated?, can_copy_current, copy_blocked_reason? }`，仅读取 |
+| POST | `/user/project/:id/move` | `{ team_id, revision?, copy_current? }`，移动原项目或按明确请求创建副本 |
 
 项目行（列表、详情、创建、移动的返回）新增字段：`team_id`、`owner_id`（= `user_id`）、`owner_nickname`（团队列表 / 队友项目详情）、`canvas_id`（最近画布，已有）、`permission`、`can_edit`、`can_delete`、`can_move`、`team_shared`（不是作者时 true）：
 
@@ -1568,12 +1629,16 @@ worker 每轮：
 | 团队项目 · 编辑者 | `editor` | ✓ | ✗ | ✗ |
 | 团队项目 · 查看者 | `viewer` | ✗ | ✗ | ✗ |
 
-`POST /user/project/:id/move { team_id }`：
+`POST /user/project/:id/move { team_id, revision? }`：
+- 预览分别列出随项目移动、无需移动、必须替换或处理的依赖数和目标空间新增的有效资产字节数。`revision` 为预览摘要。旧版客户端可省略，执行时仍在事务内重新核验。冲突返回 `data.reason=project_move_changed`，依赖未解决时返回 `project_move_blocked`。
+- `blockers` 最多返回 8 个本项目位置。同一依赖可以命中多个位置，同一位置也可有多条依赖，不能用位置数代替 `replacement_count`。元素为 `{ kind, canvas_id?, version?, in_trash?, reason }`。位置为 `cover` 项目封面、`project` 项目素材、`canvas` 当前画布、`version` 画布历史或 `timeline` 时间线。`version` 指相应位置自身版本号。原因分 `asset` 素材、`subject` 主体、`format` 格式异常、`task` 任务尚未结束和 `owner` 画布归属不一致。不会返回外部素材 ID、路径、作者或文档内容。`blockers_truncated=true` 表示只展示部分位置，权限判断覆盖全部依赖。
+- 仅当 `can_copy_current=true` 时，作者可明确提交 `{ team_id, revision, copy_current:true }`。要求只有历史版本或回收站画布的依赖阻塞，至少有一张有效画布，当前内容与目标权限均通过核验。复制返回目标空间的新项目。原项目、历史和分享链接保持原状。副本只含当前画布、时间线、封面和必要素材，不复制旧版本、已移除画布、作业、分享或批注。导入素材沿用已有副本和不重复计费规则，移动预估字节数不代表副本新增用量。
+- `copy_blocked_reason` 为 `current` 时先按位置处理当前依赖或任务。`empty` 需恢复画布，`locked` 需先解锁定版时间线，`unsupported` 需检查无法验证的链接或旧格式，`limit` 需将当前依赖的待引入素材减至 200 个以内。`team` 请核对当前成员身份和复制策略。团队到个人须仍在原团队，`internal` 禁止，`approved` 需所有者身份或明确授权。禁止跨团队复制。复制失败不会降级为移动。以下原项目移回规则不适用于复制。
 - 只有项目作者能调用（别人的项目「资源不存在」）；`team_id` 缺省或 < 0「无效的参数」；
 - 目标与当前相同：「项目已经在这个空间里了」；
 - `team_id > 0`：必须是该团队成员（否则 `team_forbidden`），查看者拒绝「你在团队里是查看者，不能把项目移入团队」；
-- `team_id = 0`：移回个人空间，不限制（已退团的作者也可以）；
-- 同一事务里更新 `project.team_id`，并把**作者本人**在该项目里的资产（`asset.project_id = 项目`，或是项目画布上任务的产物 `generation_task.result_asset_id`，含回收站里的）改成同一 `team_id`。队友在团队项目里产生的资产不动；历史任务的 `team_id` 不改（扣费记录保持原样）。
+- `team_id = 0` 时，原项目作者退团后仍可申请移回个人空间，须通过全部移动依赖检查。该规则不授予复制团队素材的权限。
+- 同一事务里更新 `project.team_id`，并把**作者本人**在该项目里的资产（`asset.project_id = 项目`，或是项目画布上任务的产物 `generation_task.result_asset_id`，含回收站里的）改成同一 `team_id`。队友在团队项目里产生的资产不动，历史任务的 `team_id` 不改（扣费记录保持原样）。预览会核验当前画布、可恢复版本、时间线及素材依赖。新版移动只更新原空间内通过检查的作者资产。队友私有素材、未经授权的跨空间导入副本、无法验证的引用和运行中的画布作业必须先处理。
 - 返回更新后的项目行。
 
 访问控制（替换 10.10 / 11.6 / 15 里的「同团队」判断）：`CanvasAccess`、`CanAccessProject` 对非作者要求 `project.team_id > 0 且 = 自己所在团队`；团队项目内角色矩阵沿用 15。删除 / 恢复队友项目要求项目在自己团队的团队空间且自己是管理员。项目批注的「团队 owner 可管理」同样只对团队项目生效。
@@ -1583,10 +1648,10 @@ worker 每轮：
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/user/asset` | 个人空间：自己 `team_id=0` 的资产；团队空间：`team_id=该团队` 的全部资产（队友上传 / 生成的都在），行带 `team_id`、`user_id` |
-| POST | `/user/asset/upload` | 带 `project_id` 时跟项目走（自己的项目，或自己团队的团队项目）；否则用请求空间。存储额度按该空间校验 |
+| POST | `/user/asset/upload` | 带 `project_id` 时要求有项目编辑权限并按项目确定空间，否则用请求空间。预占、重试和入库均复核权限及空间 |
 | GET | `/user/asset/:id` | 自己的，或当前团队空间里的团队资产 |
 
-- 删除、恢复、回收站、引用查询仍只认上传者本人。
+- 用户端删除、恢复、回收站、引用查询仅限当前空间本人名下的资产。
 - 生成任务的输入素材（`inputs`）：自己的，或任务所在团队空间的资产；个人空间任务只能用自己的。
 - 合成 / 镜头视图在画布上找资产：作者的，或画布项目团队空间的资产（个人项目只认作者）。
 
@@ -1629,11 +1694,11 @@ worker 每轮：
 
 ### 20.10 未覆盖 / 保持原样
 
-- 团队管理接口 `/user/team/*` 行为不变；技能模板团队共享不变；签到永远个人。
-- 画布列表 `GET /user/canvas`、项目 / 画布 / 资产回收站仍按作者列出全部空间的数据。
+- 团队管理接口不依赖请求空间头，素材复制策略见 6.7。签到仍属个人。
+- 画布列表 `GET /user/canvas`、项目和画布回收站按作者列出各空间记录。资产回收站仅列当前空间本人名下记录。
 - 分享复制画布、作品「做同款」新建的项目仍在个人空间。
 - 策划案扣费没有月度额度校验（与之前一致）。
-- 移回个人空间时仍在跑的团队任务，产物按任务的 `team_id` 进团队资产库。
+- 项目画布中排队或执行中的任务、暂停中的生成批次会阻止移动，须等任务结束或取消后重新预览。已有任务的空间和扣费记录保持原样。
 
 ## 21. 发票（2026-09-15，参照 EasyAPI）
 
@@ -2785,21 +2850,21 @@ LibTV 的 L18 是「传 5–20 张图训练专属风格模板」；我们没有�
 
 ### 36.1 素材引入 `POST /user/asset/import`
 
-粘贴的节点里带着资产 id（`assetId`、`refItems[].assetId`、`styleAssetId` 等）。贴到另一张画布时这些资产可能不在当前空间：个人素材贴进团队画布、团队素材贴回个人画布、队友的素材。用户的决定（2026-09-24）：**团队空间可以直接引用个人素材**——落地为粘贴时把素材「引入」当前空间：复制一行资产记录到当前空间（同一个文件地址，不重传、不占存储额度），节点里的 id 改指向新行，这样队友也能用它生成。
+节点里的 `assetId`、`refItems[].assetId`、`styleAssetId` 等引用跨空间使用时，先核验来源，再把可引入的素材复制为当前空间的独立资产记录。副本复用文件地址及已有文件身份，不重传文件。
 
-`UserAuth` + `EasyTV-Team`（当前空间）。body `{ "asset_ids": [1, 2, 3] }`（≤ 200 个，去重）。
+`UserAuth` + `EasyTV-Team`（目标空间）。请求体 `{ "asset_ids": [1, 2, 3] }`。输入 1 到 200 项，按正整数 ID 去重。
 
 | 情况 | 结果 |
 |---|---|
 | 资产已在当前空间可用（自己的个人资产在个人空间；当前团队空间的资产） | `status: "same"`，`to = from` |
-| 自己的资产在别的空间，或自己所在任一团队空间的资产 | 复制一行到当前空间：`user_id = 当前用户`，`team_id = 当前空间`，`source = "import"`，`import_from = 源 id`，其余（type/name/url/cover_url/mime/width/height/duration/task_id）照抄；**不带 `storage_key` 与 `size`**——回收站清理时不会把共享的文件删掉，云存储额度也不重复计；原资产进回收站被清理时，只要还有未删除的行（引入副本）指向同一 `url`，文件也保留；`status: "copied"`，`to = 新 id` |
-| 已删除 / 不存在 / 无权（不是自己的、也不在自己任何团队里） | `status: "missing"`，`to = 0` |
+| 本人的个人素材引入当前所属团队，或获准将当前团队素材引入个人空间 | 首次返回 `status: "copied"`、`to = 新 id`。目标空间已有同源有效副本时返回 `status: "same"`、`to = 既有副本 id` |
+| 已删除、不存在、无权、已退出原团队或团队策略不允许复制 | `status: "missing"`，`to = 0` |
 
-同一资产在同一空间只复制一次：先查 `source='import' AND import_from = from AND user_id/team_id = 当前` 有没有，有就直接返回那一行（新列 `asset.import_from int default 0`，AutoMigrate）。个人空间下自己的资产哪怕 `team_id>0`（当初在团队里传的）也算「别的空间」，会复制一行到个人空间——个人空间列表只认 `team_id=0`。
+即使团队素材由本人上传，复制到个人时仍须在原团队且符合第 6.7 节的策略。每次引入都先检查当前授权。个人空间按本人、团队空间按整个团队查找同源副本，并在同一事务内串行核验和写入。新记录使用当前用户、目标空间、`source="import"` 和 `import_from`（已有来源时沿用原始来源编号）。不复制 `storage_key` 和 `size`，不重复计入库内字节。退出或策略收紧不撤销已引入的独立副本，也不授予源空间访问权。
 
 响应：`{ "items": [{ "from": 1, "to": 1, "status": "same" }, { "from": 2, "to": 88, "status": "copied" }, { "from": 3, "to": 0, "status": "missing" }], "copied": 1, "missing": 1 }`。
 
-前端：粘贴信封的 `canvas_id` 与当前画布不同、或 `team_id` 与当前空间不同时，落节点后收集资产 id 调此接口，按 `to` 改写节点数据；`missing` 的把对应 id 字段去掉（地址保留，走既有「参考素材不在你的资产库里」的提示路径）。提示文案：「已把 N 个素材引入当前空间」/「N 个素材没有权限，已改为仅保留地址」。
+客户端按返回的 `to` 改写有效引用。`missing` 表示没有取得可用素材，应提示重新选择。已有 URL 不代表获得引用或复制授权。
 
 ## 37. 模型健康（生成失败可观测，2026-09-24）
 

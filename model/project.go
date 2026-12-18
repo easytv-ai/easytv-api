@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"unicode/utf8"
@@ -8,6 +9,7 @@ import (
 	"easytv-api/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Project 项目：用户创作的容器，一个项目下可有多个画布与资产。见 API.md 1.1。
@@ -24,6 +26,7 @@ type Project struct {
 	CreatedAt    int64          `json:"created_at" gorm:"bigint;comment:创建时间（Unix 秒）"`
 	UpdatedAt    int64          `json:"updated_at" gorm:"bigint;comment:更新时间（Unix 秒）"`
 	DeletedAt    gorm.DeletedAt `json:"deleted_at" gorm:"index;comment:回收站时间"`
+	TrashBatch   string         `json:"-" gorm:"type:char(32);comment:项目级联移除批次"`
 
 	// CanvasId 列表附带：该项目最近更新的画布 id（非表字段）
 	CanvasId int `json:"canvas_id" gorm:"-"`
@@ -313,48 +316,108 @@ func TouchProject(id int) {
 
 // TrashProject 项目进回收站，级联其画布。
 func TrashProject(userId, id int) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
-		result := tx.Where("id = ? AND user_id = ?", id, userId).Delete(&Project{})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return ErrNotFound
-		}
-		return tx.Where("project_id = ? AND user_id = ?", id, userId).Delete(&Canvas{}).Error
-	})
+	if userId <= 0 {
+		return ErrNotFound
+	}
+	return setProjectTrash(userId, id, true, nil)
 }
 
-// RestoreProject 从回收站恢复项目及其画布。
+// RestoreProject 仅联动本次项目移除的画布，历史无批次的画布仍可逐张恢复。
 func RestoreProject(userId, id int) error {
+	if userId <= 0 {
+		return ErrNotFound
+	}
+	return setProjectTrash(userId, id, false, &ProjectRecovery{})
+}
+
+type RecoveryCanvas struct {
+	Id        int            `json:"id"`
+	Name      string         `json:"name"`
+	DeletedAt gorm.DeletedAt `json:"deleted_at"`
+}
+
+type ProjectRecovery struct {
+	CanvasIDs []int            `json:"-"`
+	Choices   []RecoveryCanvas `json:"canvases,omitempty"`
+	Restored  int64            `json:"restored"`
+}
+
+var ErrChooseCanvases = errors.New("旧项目没有删除批次，请选择要一起恢复的画布")
+
+// 权限由调用方确认。旧版没有记录哪些画布单独删除过，不按时间猜测删除意图。
+func RestoreProjectSelection(owner, id int, ids []int) (ProjectRecovery, error) {
+	r := ProjectRecovery{CanvasIDs: ids}
+	err := setProjectTrash(owner, id, false, &r)
+	return r, err
+}
+
+// userId=0 仅允许管理端调用。保留 GORM Delete 回调中的旧作品保护。
+func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
-		result := tx.Unscoped().Model(&Project{}).
-			Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).
-			Update("deleted_at", nil)
-		if result.Error != nil {
-			return result.Error
+		project := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id)
+		canvases := tx.Model(&Canvas{}).Where("project_id = ?", id)
+		if userId != 0 {
+			project = project.Where("user_id = ?", userId)
+			canvases = canvases.Where("user_id = ?", userId)
 		}
-		if result.RowsAffected == 0 {
+		if !trash {
+			project = project.Unscoped().Where("deleted_at IS NOT NULL")
+		}
+		var p Project
+		if err := project.First(&p).Error; err != nil {
+			return wrapNotFound(err)
+		}
+		if trash {
+			batch := common.GetRandomString(32)
+			if err := tx.Model(&p).Update("trash_batch", batch).Error; err != nil {
+				return err
+			}
+			if err := tx.Delete(&p).Error; err != nil {
+				return err
+			}
+			if err := canvases.Session(&gorm.Session{}).Updates(map[string]any{
+				"trash_batch": batch, "share_enabled": false, "share_token": "",
+			}).Error; err != nil {
+				return err
+			}
+			return canvases.Where("trash_batch = ?", batch).Delete(&Canvas{}).Error
+		}
+		old := canvases.Unscoped().Where("deleted_at IS NOT NULL")
+		if p.TrashBatch == "" {
+			old = old.Where("COALESCE(trash_batch,'') = ''").Session(&gorm.Session{})
+			if err := old.Select("id, name, deleted_at").Clauses(clause.Locking{Strength: "UPDATE"}).Order("id").Find(&recovery.Choices).Error; err != nil {
+				return err
+			}
+			if len(recovery.Choices) > 0 && len(recovery.CanvasIDs) == 0 {
+				return ErrChooseCanvases
+			}
+			old = old.Where("id IN ?", recovery.CanvasIDs)
+		} else {
+			if recovery.CanvasIDs != nil {
+				return ErrNotFound
+			}
+			old = old.Where("trash_batch = ?", p.TrashBatch)
+		}
+		if err := tx.Unscoped().Model(&Project{}).Where("id = ?", p.Id).
+			Updates(map[string]any{"deleted_at": nil, "trash_batch": ""}).Error; err != nil {
+			return err
+		}
+		res := old.Updates(canvasRestoreFields())
+		if res.Error != nil {
+			return res.Error
+		}
+		if p.TrashBatch == "" && int(res.RowsAffected) != len(recovery.CanvasIDs) {
 			return ErrNotFound
 		}
-		return tx.Unscoped().Model(&Canvas{}).
-			Where("project_id = ? AND user_id = ?", id, userId).
-			Update("deleted_at", nil).Error
+		recovery.Restored = res.RowsAffected
+		recovery.Choices = nil
+		return nil
 	})
 }
 
-// PurgeTrashedBefore 物理删除回收站中早于 cutoff（Unix 秒）的项目与画布。
+// PurgeTrashedBefore 迁移前保留所有仍可能恢复的历史工程。
 func PurgeTrashedBefore(cutoff int64) (int64, error) {
-	var count int64
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		r := tx.Unscoped().Where("deleted_at IS NOT NULL AND UNIX_TIMESTAMP(deleted_at) < ?", cutoff).Delete(&Project{})
-		if r.Error != nil {
-			return r.Error
-		}
-		count = r.RowsAffected
-		return tx.Unscoped().Where("deleted_at IS NOT NULL AND UNIX_TIMESTAMP(deleted_at) < ?", cutoff).Delete(&Canvas{}).Error
-	})
-	return count, err
+	return 0, ErrPurgePaused
 }
 
 // GetAllProjects 管理端列表。
@@ -399,59 +462,17 @@ func GetAllProjectsAdmin(userId int, keyword, trashed string, pageInfo *common.P
 
 // AdminTrashProject 管理端移入回收站（级联画布）。
 func AdminTrashProject(id int) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
-		result := tx.Where("id = ?", id).Delete(&Project{})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return ErrNotFound
-		}
-		return tx.Where("project_id = ?", id).Delete(&Canvas{}).Error
-	})
+	return setProjectTrash(0, id, true, nil)
 }
 
 // AdminRestoreProject 管理端恢复。
 func AdminRestoreProject(id int) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
-		result := tx.Unscoped().Model(&Project{}).Where("id = ? AND deleted_at IS NOT NULL", id).Update("deleted_at", nil)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return ErrNotFound
-		}
-		return tx.Unscoped().Model(&Canvas{}).Where("project_id = ?", id).Update("deleted_at", nil).Error
-	})
+	return setProjectTrash(0, id, false, &ProjectRecovery{})
 }
 
-// PurgeUserProject 彻底删除回收站里的项目及其画布。不在回收站的项目不会被删。
-func PurgeUserProject(userId, id int) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
-		result := tx.Unscoped().Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).Delete(&Project{})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return ErrNotFound
-		}
-		return tx.Unscoped().Where("project_id = ? AND user_id = ?", id, userId).Delete(&Canvas{}).Error
-	})
-}
+func PurgeUserProject(userId, id int) error { return ErrPurgePaused }
 
-// AdminDeleteProject 管理端物理删除（含画布）。
-func AdminDeleteProject(id int) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
-		result := tx.Unscoped().Where("id = ?", id).Delete(&Project{})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return ErrNotFound
-		}
-		return tx.Unscoped().Where("project_id = ?", id).Delete(&Canvas{}).Error
-	})
-}
+func AdminDeleteProject(id int) error { return ErrPurgePaused }
 
 // GetTeamProjects 团队空间的项目（API.md 20）：team_id = 该团队的全部项目，不分作者。
 func GetTeamProjects(teamId int, keyword string, pageInfo *common.PageInfo) (list []*Project, total int64, err error) {
@@ -488,21 +509,8 @@ func GetProjectById(id int) (*Project, error) {
 // MoveProjectToTeam 项目换空间（API.md 20）：改 project.team_id，并把作者在这个项目里的资产
 // （上传到项目的、项目画布上生成的）一起改成同一空间，队友才能在团队里用到这些素材。
 func MoveProjectToTeam(authorId, projectId, teamId int) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
-		result := tx.Model(&Project{}).Where("id = ? AND user_id = ?", projectId, authorId).
-			Updates(map[string]any{"team_id": teamId, "updated_at": common.GetTimestamp()})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return ErrNotFound
-		}
-		canvasIds := tx.Unscoped().Model(&Canvas{}).Select("id").Where("project_id = ?", projectId)
-		taskAssets := tx.Model(&GenerationTask{}).Select("result_asset_id").Where("canvas_id IN (?) AND result_asset_id > 0", canvasIds)
-		return tx.Unscoped().Model(&Asset{}).
-			Where("user_id = ? AND (project_id = ? OR id IN (?))", authorId, projectId, taskAssets).
-			Update("team_id", teamId).Error
-	})
+	_, err := ProjectMove(context.Background(), authorId, projectId, teamId, "", false)
+	return err
 }
 
 // attachProjectOwners 填充所有者昵称。

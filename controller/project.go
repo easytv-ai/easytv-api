@@ -201,7 +201,7 @@ func TrashProject(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
-// PurgeProject 彻底删除回收站中的项目（DELETE /user/project/:id/purge）。只删已经在回收站里的，删后不可恢复。
+// PurgeProject 保留旧接口与归属校验，保护期拒绝物理删除。
 func PurgeProject(c *gin.Context) {
 	userId := c.GetInt("id")
 	id := paramInt(c, "id")
@@ -209,21 +209,10 @@ func PurgeProject(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的项目 ID")
 		return
 	}
-	ownerId, ok := projectOwnerForAdmin(c, userId, id, true)
-	if !ok {
+	if _, ok := projectOwnerForAdmin(c, userId, id, true); !ok {
 		return
 	}
-	graphs, err := model.CanvasGraphsByProject(id, ownerId, true)
-	if err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	if err := model.PurgeUserProject(ownerId, id); err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	service.ReleaseCanvasGraphs(graphs)
-	common.ApiSuccess(c, nil)
+	respondModelError(c, model.ErrPurgePaused, "删除失败")
 }
 
 // RestoreProject 从回收站恢复（POST /user/project/:id/restore）。
@@ -238,14 +227,30 @@ func RestoreProject(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := model.RestoreProject(ownerId, id); err != nil {
+	var req struct {
+		CanvasIDs []int `json:"canvas_ids"`
+	}
+	if c.Request.ContentLength != 0 && common.DecodeJson(c.Request.Body, &req) != nil {
+		common.ApiErrorMsg(c, "无效的画布选项")
+		return
+	}
+	restoreSelectedProject(c, ownerId, id, req.CanvasIDs)
+}
+
+func restoreSelectedProject(c *gin.Context, ownerId, id int, ids []int) {
+	recovery, err := model.RestoreProjectSelection(ownerId, id, ids)
+	if err == model.ErrChooseCanvases {
+		common.ApiErrorData(c, err.Error(), gin.H{"reason": "choose_canvases", "canvases": recovery.Choices})
+		return
+	}
+	if err != nil {
 		respondModelError(c, err, "恢复失败")
 		return
 	}
 	if graphs, err := model.CanvasGraphsByProject(id, ownerId, false); err == nil {
 		service.RestoreCanvasGraphs(graphs)
 	}
-	common.ApiSuccess(c, nil)
+	common.ApiSuccess(c, recovery)
 }
 
 // projectOwnerForAdmin 删除 / 恢复项目的操作对象：自己的项目返回自己；团队空间里队友的项目要求操作者是该团队所有者或管理员（API.md 15 / 20）。
@@ -277,7 +282,11 @@ func projectOwnerForAdmin(c *gin.Context, userId, projectId int, trashed bool) (
 //   - team_id = 0：移回个人空间。
 //
 // 项目里作者的资产（上传到项目的、项目画布上生成的）一起换空间。返回更新后的项目。
-func MoveProject(c *gin.Context) {
+func MoveProject(c *gin.Context) { projectMoveRequest(c, false) }
+
+func PreviewProjectMove(c *gin.Context) { projectMoveRequest(c, true) }
+
+func projectMoveRequest(c *gin.Context, preview bool) {
 	userId := c.GetInt("id")
 	id := paramInt(c, "id")
 	if id == 0 {
@@ -285,9 +294,11 @@ func MoveProject(c *gin.Context) {
 		return
 	}
 	var req struct {
-		TeamId *int `json:"team_id"`
+		TeamId      *int   `json:"team_id"`
+		Revision    string `json:"revision"`
+		CopyCurrent bool   `json:"copy_current"`
 	}
-	if err := common.DecodeJson(c.Request.Body, &req); err != nil || req.TeamId == nil || *req.TeamId < 0 {
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil || req.TeamId == nil || *req.TeamId < 0 || (req.CopyCurrent && (preview || req.Revision == "")) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
@@ -297,6 +308,10 @@ func MoveProject(c *gin.Context) {
 		return
 	}
 	member := service.MembershipOf(userId)
+	if req.Revision != "" && p.TeamId == *req.TeamId {
+		common.ApiErrorData(c, model.ErrProjectMoveChanged.Error(), gin.H{"reason": "project_move_changed"})
+		return
+	}
 	if err := service.CheckProjectMove(p, member, *req.TeamId); err != nil {
 		if respondSpaceError(c, err) {
 			return
@@ -304,9 +319,31 @@ func MoveProject(c *gin.Context) {
 		common.ApiErrorMsg(c, err.Error())
 		return
 	}
-	if err := model.MoveProjectToTeam(userId, id, *req.TeamId); err != nil {
-		respondModelError(c, err, "移动失败")
+	var plan *model.ProjectMovePlan
+	if req.CopyCurrent {
+		plan, err = model.CopyCurrentProject(c.Request.Context(), userId, id, *req.TeamId, req.Revision)
+	} else {
+		plan, err = model.ProjectMove(c.Request.Context(), userId, id, *req.TeamId, req.Revision, preview)
+	}
+	if err != nil {
+		switch err {
+		case model.ErrProjectMoveChanged:
+			common.ApiErrorData(c, err.Error(), gin.H{"reason": "project_move_changed"})
+		case model.ErrProjectMoveBlocked:
+			common.ApiErrorData(c, err.Error(), gin.H{"reason": "project_move_blocked"})
+		default:
+			if !respondSpaceError(c, err) {
+				respondModelError(c, err, "项目移动核验失败")
+			}
+		}
 		return
+	}
+	if preview {
+		common.ApiSuccess(c, plan)
+		return
+	}
+	if req.CopyCurrent {
+		id = plan.CopiedProjectId
 	}
 	p, err = model.GetUserProject(userId, id)
 	if err != nil {

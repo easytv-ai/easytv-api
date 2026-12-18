@@ -40,6 +40,24 @@ func GetMyTeams(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{"items": service.MyTeams(c.GetInt("id"))})
 }
 
+func UpdateAssetCopyPolicy(c *gin.Context) {
+	var req struct {
+		TeamID   int    `json:"team_id"`
+		Revision *int64 `json:"revision"`
+		Policy   string `json:"policy"`
+		Members  []int  `json:"members"`
+	}
+	if common.DecodeJson(c.Request.Body, &req) != nil || req.Revision == nil || len(req.Members) > 10000 {
+		common.ApiErrorMsg(c, "无效的团队素材设置")
+		return
+	}
+	if err := model.SetAssetCopyPolicy(c.GetInt("id"), req.TeamID, *req.Revision, req.Policy, req.Members); err != nil {
+		respondModelError(c, err, "保存素材复制权限失败，请刷新后重试")
+		return
+	}
+	common.ApiSuccess(c, nil)
+}
+
 // RenameMyTeam 改团队名（PUT /user/team {name}），仅 owner。
 func RenameMyTeam(c *gin.Context) {
 	var req struct {

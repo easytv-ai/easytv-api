@@ -44,11 +44,11 @@ func TestReferenceOnlyShotDependsOnOrder(t *testing.T) {
 	previous := &model.GenerationBatchItem{Status: model.BatchItemSubmitted, AssetId: 9}
 	nodes := map[string]*model.GenerationBatchItem{"a": previous}
 	item := &model.GenerationBatchItem{Inputs: `[{"asset_id":42,"role":"reference"}]`, Depends: `[{"node_id":"a","role":""}]`}
-	if _, ok := batchInputs(nil, item, nodes, nil); ok {
+	if _, ok, err := batchInputs(nil, item, nodes, nil); ok || err != nil {
 		t.Fatal("second shot did not wait")
 	}
 	previous.Status = model.BatchItemSucceeded
-	if refs, ok := batchInputs(nil, item, nodes, nil); !ok || len(refs) != 1 || refs[0].AssetId != 42 {
+	if refs, ok, err := batchInputs(nil, item, nodes, nil); err != nil || !ok || len(refs) != 1 || refs[0].AssetId != 42 {
 		t.Fatalf("unexpected references: %+v", refs)
 	}
 }
@@ -206,15 +206,15 @@ func TestBatchInputsLastFrame(t *testing.T) {
 		Inputs:  `[{"asset_id":7,"role":"reference_video"}]`,
 		Depends: `[{"node_id":"video-1","role":"first_frame","from":"last_frame"}]`,
 	}
-	if _, ready := batchInputs(b, waiting, byNode, &graph); ready {
+	if _, ready, err := batchInputs(b, waiting, byNode, &graph); ready || err != nil {
 		t.Fatal("末帧还没抽，不该提交")
 	}
 	readyItem := &model.GenerationBatchItem{
 		Inputs:  `[{"asset_id":7,"role":"reference_video"}]`,
 		Depends: `[{"node_id":"video-1","role":"first_frame","from":"last_frame","asset_id":900}]`,
 	}
-	inputs, ready := batchInputs(b, readyItem, byNode, &graph)
-	if !ready {
+	inputs, ready, err := batchInputs(b, readyItem, byNode, &graph)
+	if !ready || err != nil {
 		t.Fatal("末帧已抽，应该可以提交")
 	}
 	got := ""

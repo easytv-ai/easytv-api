@@ -197,7 +197,7 @@ func SaveCanvas(c *gin.Context) {
 		return
 	}
 	// 按作者 user_id 落库；队友编辑时版本快照也记在作者名下，备注里写上是谁改的
-	newVersion, updatedAt, err := model.SaveCanvas(cv.UserId, id, req.Version, fields)
+	newVersion, updatedAt, err := model.SaveCanvasDraft(userId, cv, req.Version, fields)
 	if err != nil {
 		respondModelError(c, err, "保存失败")
 		return
@@ -222,12 +222,6 @@ func SaveCanvas(c *gin.Context) {
 			common.SysError("canvas snapshot failed: " + err.Error())
 		}
 	}
-	// 改名同步到项目；任何保存都刷新项目 updated_at
-	if newName != "" && cv.ProjectId > 0 {
-		_ = model.UpdateProjectFields(cv.UserId, cv.ProjectId, map[string]any{"name": newName})
-	} else {
-		model.TouchProject(cv.ProjectId)
-	}
 	service.CanvasLive().Saved(id, userId, newVersion)
 	if graph, ok := fields["graph"].(string); ok {
 		service.ReleaseDroppedMedia(cv.UserId, cv.Graph, graph)
@@ -235,9 +229,10 @@ func SaveCanvas(c *gin.Context) {
 		service.ReviveGraphMedia(cv.UserId, graph)
 	}
 	common.ApiSuccess(c, gin.H{
-		"id":         id,
-		"version":    newVersion,
-		"updated_at": updatedAt,
+		"id":           id,
+		"version":      newVersion,
+		"updated_at":   updatedAt,
+		"frozen_works": cv.FrozenWorks,
 	})
 }
 

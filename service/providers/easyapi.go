@@ -350,11 +350,10 @@ func VideoRoleType(role string) (string, string, bool) {
 // 校验素材归属当前用户、资产类型与角色匹配，并按角色推导 input_references.type。
 // 网关拉不到的图片（本地磁盘存储）内联成 data URL，见 gatewayAssetUrl。
 func ExtractInputReferences(task *model.GenerationTask) ([]InputReference, error) {
-	var inputs []struct {
-		AssetId int    `json:"asset_id"`
-		Role    string `json:"role"`
+	inputs, err := service.DecodeTaskInputs(task.Inputs)
+	if err != nil {
+		return nil, err
 	}
-	_ = json.Unmarshal([]byte(task.Inputs), &inputs)
 	refs := make([]InputReference, 0, len(inputs))
 	replaced := map[int]int{}
 	for _, in := range inputs {
@@ -397,10 +396,11 @@ func ExtractInputReferences(task *model.GenerationTask) ([]InputReference, error
 		refs = append(refs, InputReference{Type: refType, Url: refUrl, Role: refRole})
 	}
 	if len(replaced) > 0 {
-		if next, ok := replaceInputAssetIDs(task.Inputs, replaced); ok {
-			task.Inputs = next
-			_ = model.SetTaskInputs(task.Id, next)
+		next, ok := replaceInputAssetIDs(task.Inputs, replaced)
+		if !ok || model.SetTaskInputs(task.Id, next) != nil {
+			return nil, errors.New("首帧素材关联保存失败，请重试")
 		}
+		task.Inputs = next
 	}
 	return refs, nil
 }
@@ -991,7 +991,7 @@ func OpenAIMaskFromMark(data []byte) ([]byte, error) {
 
 // 图片任务里当作「原图 / 参考图」的素材角色；mask 单独处理。
 var imageRefRoles = map[string]bool{
-	"image": true, "reference": true, "first_frame": true, "character": true, "scene": true, "style": true, "subject": true,
+	"": true, "image": true, "reference": true, "reference_image": true, "first_frame": true, "character": true, "scene": true, "style": true, "subject": true,
 }
 
 const (
@@ -1001,14 +1001,16 @@ const (
 
 // imageTaskRefs 取图片任务的参考图与蒙版素材（本人或同团队资产，类型必须是图片）。
 func imageTaskRefs(task *model.GenerationTask) (refs []*model.Asset, mask *model.Asset, err error) {
-	var inputs []struct {
-		AssetId int    `json:"asset_id"`
-		Role    string `json:"role"`
+	inputs, err := service.DecodeTaskInputs(task.Inputs)
+	if err != nil {
+		return nil, nil, err
 	}
-	_ = json.Unmarshal([]byte(task.Inputs), &inputs)
 	seen := map[int]bool{}
 	for _, in := range inputs {
-		if in.AssetId <= 0 || seen[in.AssetId] || (in.Role != "mask" && !imageRefRoles[in.Role]) {
+		if in.Role != "mask" && !imageRefRoles[in.Role] {
+			return nil, nil, fmt.Errorf("图片任务不支持的素材角色：%s", in.Role)
+		}
+		if seen[in.AssetId] {
 			continue
 		}
 		seen[in.AssetId] = true
@@ -1020,12 +1022,16 @@ func imageTaskRefs(task *model.GenerationTask) (refs []*model.Asset, mask *model
 			return nil, nil, fmt.Errorf("素材 %d 不是图片，不能作为参考图", in.AssetId)
 		}
 		if in.Role == "mask" {
+			if mask != nil {
+				return nil, nil, errors.New("一次只能使用一张蒙版")
+			}
 			mask = asset
 			continue
 		}
-		if len(refs) < imageRefMax {
-			refs = append(refs, asset)
+		if len(refs) >= imageRefMax {
+			return nil, nil, fmt.Errorf("一次最多使用 %d 张参考图", imageRefMax)
 		}
+		refs = append(refs, asset)
 	}
 	return refs, mask, nil
 }
@@ -2125,18 +2131,18 @@ func (p *EasyAPIProvider) finishWithAssetContext(ctx context.Context, task *mode
 	}
 	key := service.NewStorageKey(task.TaskNo + ext)
 	counter := &limitedCounter{r: r, limit: easyAPIDownloadLimit}
-	url, err := service.DefaultStorage.Save(key, counter)
+	url, err := service.SaveStorageObject(key, counter)
 	if ctx.Err() != nil {
-		_ = service.DefaultStorage.Remove(key)
+		service.RemoveStored(key)
 		return
 	}
 	if err != nil {
-		_ = service.DefaultStorage.Remove(key)
+		service.RemoveStored(key)
 		_ = service.FailTask(task.Id, "保存生成结果失败："+err.Error())
 		return
 	}
 	if counter.n == 0 {
-		_ = service.DefaultStorage.Remove(key)
+		service.RemoveStored(key)
 		_ = service.FailTask(task.Id, "网关返回的产物为空")
 		return
 	}
@@ -2154,7 +2160,7 @@ func (p *EasyAPIProvider) finishWithAssetContext(ctx context.Context, task *mode
 		TaskId:     task.Id,
 	}
 	if err := service.CompleteTaskWithAsset(task.Id, asset); err != nil {
-		_ = service.DefaultStorage.Remove(key)
+		service.RemoveStored(key)
 		if errors.Is(err, model.ErrTaskStatus) {
 			common.SysLog(fmt.Sprintf("easyapi: task %s left running before result saved, drop asset", task.TaskNo))
 			return

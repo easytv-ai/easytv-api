@@ -20,6 +20,7 @@ type GenerationTask struct {
 	CanvasId     int    `json:"canvas_id" gorm:"index;index:idx_task_canvas_node,priority:1;default:0;comment:所属画布ID"`
 	NodeId       string `json:"node_id" gorm:"type:varchar(64);index:idx_task_canvas_node,priority:2;default:'';comment:画布节点ID"`
 	SkillId      int    `json:"skill_id" gorm:"index;default:0;comment:使用的技能 ID（T26 作者分成）"`
+	SkillPins    string `json:"-" gorm:"type:text"` // 服务端选中的技能版本与指令指纹；重试不可静默换版
 	ParentTaskId int    `json:"parent_task_id" gorm:"index;default:0;comment:续写来源任务（F4）"`
 	RetakeOf     int    `json:"retake_of" gorm:"index;default:0;comment:重拍 / 超分来源任务（F4）"`
 	// RerollOf 同一画布节点上被这次生成顶替的上一条成功任务（0 = 该节点第一次出结果），服务端自动填（API.md 39.1）

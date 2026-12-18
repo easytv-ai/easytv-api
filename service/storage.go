@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"easytv-api/common"
+	"easytv-api/model"
 	"easytv-api/setting"
 )
 
@@ -18,7 +19,7 @@ import (
 type Storage interface {
 	// Save 写入文件，返回可访问的 URL。key 形如 "2026/09/08/xxx.png"。
 	Save(key string, r io.Reader) (url string, err error)
-	// Remove 删除文件（不存在不报错）。
+	// Remove 兼容旧接口，当前禁止物理删除。
 	Remove(key string) error
 }
 
@@ -76,14 +77,18 @@ func (s *LocalStorage) Save(key string, r io.Reader) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return "", err
 	}
-	f, err := os.Create(full)
+	// 旧对象可能尚未登记。即使上传 key 撞名也不能截断或移除原文件。
+	f, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
-	if _, err := io.Copy(f, r); err != nil {
-		_ = os.Remove(full)
-		return "", err
+	_, copyErr := io.Copy(f, r)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return "", copyErr
+	}
+	if closeErr != nil {
+		return "", closeErr
 	}
 	if s.BaseUrl != "" {
 		return s.BaseUrl + "/" + key, nil
@@ -91,16 +96,7 @@ func (s *LocalStorage) Save(key string, r io.Reader) (string, error) {
 	return "/upload/" + key, nil
 }
 
-func (s *LocalStorage) Remove(key string) error {
-	if !isSafeKey(key) {
-		return errors.New("invalid storage key")
-	}
-	err := os.Remove(filepath.Join(s.Dir, filepath.FromSlash(key)))
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
-}
+func (s *LocalStorage) Remove(key string) error { return model.ErrPurgePaused }
 
 // NewStorageKey 生成按日期分目录的存储 key，保留原扩展名。
 func NewStorageKey(filename string) string {

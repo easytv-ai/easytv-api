@@ -8,6 +8,7 @@ import (
 
 // UgcSubmission 站外发布返积分投稿。
 type UgcSubmission struct {
+	WorkPublication
 	Id           int    `json:"id"`
 	UserId       int    `json:"user_id" gorm:"index"`
 	WorkId       int    `json:"work_id" gorm:"default:0"`
@@ -50,6 +51,11 @@ var UgcPlatforms = map[string]bool{"douyin": true, "xiaohongshu": true, "bilibil
 func (u *UgcSubmission) Insert() error {
 	u.CreatedAt = common.GetTimestamp()
 	return DB.Create(u).Error
+}
+
+// 审核只允许从待审状态写入，防止并发驳回覆盖已创建推荐的审批结果。
+func ReviewPendingUgc(id int, fields map[string]any) error {
+	return updateOne(DB.Model(&UgcSubmission{}).Where("id = ? AND status = ?", id, UgcStatusPending), fields)
 }
 
 type UgcFilter struct {
@@ -95,7 +101,7 @@ func AttachUgcRefs(list []*UgcSubmission) {
 	works := map[int]*Work{}
 	if len(workIds) > 0 {
 		var ws []*Work
-		DB.Select("id, title, cover_url").Where("id IN ?", workIds).Find(&ws)
+		DB.Select("id, user_id, title, asset_id, video_url, cover_url, snapshot_id").Where("id IN ?", workIds).Find(&ws)
 		for _, w := range ws {
 			works[w.Id] = w
 		}
@@ -103,7 +109,7 @@ func AttachUgcRefs(list []*UgcSubmission) {
 	for _, u := range list {
 		u.Nickname = names[u.UserId]
 		u.User = &WorkAuthor{Id: u.UserId, Nickname: u.Nickname}
-		if w := works[u.WorkId]; w != nil {
+		if w := works[u.WorkId]; u.WorkPublication.Matches(w) && (u.WorkSnapshotId == nil || w.UserId == u.UserId) {
 			u.WorkTitle, u.WorkCover = w.Title, w.CoverUrl
 			u.Work = &UgcWork{Id: w.Id, Title: w.Title, CoverUrl: w.CoverUrl}
 		}

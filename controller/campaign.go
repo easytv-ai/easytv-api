@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"regexp"
 	"strings"
 
@@ -62,8 +63,7 @@ func GetCampaignEntries(c *gin.Context) {
 	if sort == "likes" && x.Status != model.CampaignStatusSettled {
 		model.RefreshCampaignLikes(x.Id)
 	}
-	approved := model.CampaignEntryApproved
-	list, total, err := model.GetCampaignEntries(x.Id, &approved, sort, parsePageInfo(c))
+	list, total, err := model.GetPublicCampaignEntries(x.Id, sort, parsePageInfo(c))
 	if err != nil {
 		common.ApiErrorMsg(c, "查询失败")
 		return
@@ -74,14 +74,20 @@ func GetCampaignEntries(c *gin.Context) {
 // EnterCampaign POST /user/work/:id/enter { campaign_id }
 func EnterCampaign(c *gin.Context) {
 	var req struct {
-		CampaignId int `json:"campaign_id"`
+		CampaignId    int    `json:"campaign_id"`
+		ResubmitToken string `json:"resubmit_token"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil || req.CampaignId <= 0 {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	e, err := service.EnterCampaign(c.GetInt("id"), paramInt(c, "id"), req.CampaignId)
+	e, err := service.EnterCampaign(c.GetInt("id"), paramInt(c, "id"), req.CampaignId, req.ResubmitToken)
 	if err != nil {
+		var stale *model.CampaignResubmitRequired
+		if errors.As(err, &stale) {
+			common.ApiErrorData(c, stale.Error(), gin.H{"resubmit_token": stale.Token})
+			return
+		}
 		common.ApiErrorMsg(c, err.Error())
 		return
 	}
@@ -298,7 +304,8 @@ func AdminGetCampaignEntries(c *gin.Context) {
 // AdminReviewCampaignEntry PUT /admin/campaign/entry/:id/review { action }
 func AdminReviewCampaignEntry(c *gin.Context) {
 	var req struct {
-		Action string `json:"action"`
+		Action   string `json:"action"`
+		Revision int    `json:"revision"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -314,7 +321,11 @@ func AdminReviewCampaignEntry(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的操作")
 		return
 	}
-	if err := model.UpdateCampaignEntryFields(paramInt(c, "id"), map[string]any{"status": status}); err != nil {
+	if err := model.UpdateCampaignEntryRevision(paramInt(c, "id"), req.Revision, map[string]any{"status": status}); err != nil {
+		if errors.Is(err, model.ErrNotFound) {
+			common.ApiErrorMsg(c, model.ErrPublicationChanged.Error())
+			return
+		}
 		respondModelError(c, err, "保存失败")
 		return
 	}

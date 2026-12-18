@@ -114,10 +114,9 @@ func settleLastFrameItem(userId int, it *model.GenerationBatchItem, upstream fun
 }
 
 func settleLastFrameWith(userId int, it *model.GenerationBatchItem, extract func(int, *model.Asset) (*model.Asset, error), upstream func(nodeId string) (*model.Asset, bool)) (fail string, changed bool) {
-	deps := it.ParseDepends()
-	var inputs []BatchInput
-	if it.Inputs != "" && it.Inputs != "null" {
-		_ = json.Unmarshal([]byte(it.Inputs), &inputs)
+	inputs, deps, sourceErr := batchSources(it)
+	if sourceErr != nil {
+		return sourceErr.Error(), false
 	}
 	if inputs == nil {
 		inputs = []BatchInput{}

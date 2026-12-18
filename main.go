@@ -24,6 +24,7 @@ import (
 func main() {
 	startTime := time.Now()
 	port := flag.Int("port", 0, "服务端口（覆盖 PORT 环境变量）")
+	assetLab := flag.Bool("asset-lab", false, "仅监听本机，使用隔离资产测试库，关闭旧回填和后台工作进程")
 	envFile := flag.String("env-file", "", "环境变量文件路径（默认 .env）")
 	logDir := flag.String("log-dir", "./logs", "日志目录（默认 ./logs）")
 	flag.Parse()
@@ -51,14 +52,22 @@ func main() {
 	if workerOnly {
 		initDB = model.InitWorkerDB
 	}
+	if *assetLab {
+		if *envFile == "" || workerOnly {
+			common.FatalLog("资产联调需要单独的环境文件和 API 进程")
+		}
+		initDB = model.InitAssetLabDB
+	}
 	if err := initDB(); err != nil {
 		common.FatalLog("init db failed: " + err.Error())
 	}
 	defer closeDB()
 
-	if err := common.InitRedisClient(); err != nil {
-		// Redis 不可用时降级运行（验证码走内存兜底，限流放行）
-		logger.LogWarn(nil, "init redis failed, fallback to in-memory mode: "+err.Error())
+	if !*assetLab {
+		if err := common.InitRedisClient(); err != nil {
+			// Redis 不可用时降级运行（验证码走内存兜底，限流放行）
+			logger.LogWarn(nil, "init redis failed, fallback to in-memory mode: "+err.Error())
+		}
 	}
 
 	if err := model.InitSettingMap(); err != nil {
@@ -86,16 +95,18 @@ func main() {
 	service.ApplyMediaConfig()
 
 	// 在任何新任务启动之前处理上次中断的图片。拿不到独占锁时不接管其他进程。
-	if release, err := service.InitImageRunner(); err != nil {
-		common.SysError("图片生成重启恢复未启用，沿用全局超时处理: " + err.Error())
-	} else {
-		defer release()
-	}
+	if !*assetLab {
+		if release, err := service.InitImageRunner(); err != nil {
+			common.SysError("图片生成重启恢复未启用，沿用全局超时处理: " + err.Error())
+		} else {
+			defer release()
+		}
 
-	// ===== 生成网关（配置经 DB setting，管理端 /admin/gateway/config 热更新）=====
-	// 存量迁移：model_price 为空时用旧 env EASYAPI_*_MODELS 补种；随后按 setting 注册 provider。
-	model.SeedModelsFromEnvIfEmpty()
-	providers.RegisterProviderFromSettings()
+		// ===== 生成网关（配置经 DB setting，管理端 /admin/gateway/config 热更新）=====
+		// 存量迁移：model_price 为空时用旧 env EASYAPI_*_MODELS 补种；随后按 setting 注册 provider。
+		model.SeedModelsFromEnvIfEmpty()
+		providers.RegisterProviderFromSettings()
+	}
 
 	// ===== 风格库（API.md 34）：表为空时写入官方内置风格，已有数据不动 =====
 	if n, err := model.SeedStyles(); err != nil {
@@ -105,10 +116,13 @@ func main() {
 	}
 
 	// ===== 后台任务 =====
-	if concurrency > 0 {
-		go service.ServeMediaQueue(context.Background(), concurrency)
+	if !*assetLab {
+		if concurrency > 0 {
+			go service.ServeMediaQueue(context.Background(), concurrency)
+		}
+		go startBackgroundTasks()
+		go monitorAssetStorage()
 	}
-	go startBackgroundTasks()
 
 	// ===== HTTP 服务 =====
 	gin.SetMode(gin.ReleaseMode)
@@ -125,6 +139,15 @@ func main() {
 	router.SetRouter(server)
 
 	addr := fmt.Sprintf(":%d", common.Port)
+	if *assetLab {
+		addr = "127.0.0.1" + addr
+		// The integration harness must positively identify the isolated server
+		// before sending its fixture credentials or creating test assets.
+		server.GET("/__asset-lab", func(c *gin.Context) {
+			c.Header("X-EasyTV-Lab", "isolated")
+			c.Status(http.StatusNoContent)
+		})
+	}
 	common.SysLog(common.SystemName + " " + common.Version + " started")
 	if common.DebugEnabled {
 		common.SysLog("running in debug mode")
@@ -265,43 +288,8 @@ func startBackgroundTasks() {
 			time.Sleep(24 * time.Hour)
 		}
 	}()
-	// 没删掉的存储文件重试（每 10 分钟）：删行之后删文件失败的，按退避再删
-	go func() {
-		for {
-			time.Sleep(10 * time.Minute)
-			service.RunStorageGarbageSweep()
-		}
-	}()
-	// 回收站清理（每 6 小时，删除超过 30 天的项目/画布）
-	go func() {
-		for {
-			time.Sleep(6 * time.Hour)
-			purgeTrash()
-		}
-	}()
-}
-
-// purgeTrash 物理删除回收站中超过 30 天的项目与画布。
-func purgeTrash() {
-	cutoff := time.Now().Add(-30 * 24 * time.Hour).Unix()
-	count, err := model.PurgeTrashedBefore(cutoff)
-	if err != nil {
-		common.SysError("purge trash failed: " + err.Error())
-		return
-	}
-	if count > 0 {
-		common.SysLog(fmt.Sprintf("purged %d trashed projects", count))
-	}
-	keys, err := model.PurgeTrashedAssetsBefore(cutoff)
-	if err != nil {
-		common.SysError("purge trashed assets failed: " + err.Error())
-	}
-	for _, key := range keys {
-		service.RemoveStored(key)
-	}
-	if len(keys) > 0 {
-		common.SysLog(fmt.Sprintf("purged %d trashed assets", len(keys)))
-	}
+	// 兼容期保留回收站和历史存储队列，等文件归属及旧引用核验完成后再另行放行。
+	common.SysLog("asset protection active: trash purge and storage delete retries are paused")
 }
 
 // purgeAuditLogs 按 AuditLogRetentionDays 删除过期审计日志（每批 5000 条）。

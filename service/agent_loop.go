@@ -533,6 +533,7 @@ type agentTaskParams struct {
 
 // AgentRequest POST /user/canvas/:id/agent 请求体。
 type AgentRequest struct {
+	TeamId       int          `json:"-"` // 由控制器按实际画布空间确定
 	WorkCategory string       `json:"work_category"`
 	Question     string       `json:"question"`
 	Mode         string       `json:"mode"` // generate / patch，缺省 patch
@@ -712,9 +713,10 @@ func agentLoopNodes(refs []agentNodeRef) ([]AssistNode, map[string]*AgentNodeRec
 }
 
 // loadAgentSkills 读取这次选中的技能，多个按选择顺序拼进同一段手册。
-// 权限与 POST /user/task 的 skill_id 相同：官方或已上架，或本人的技能。
-func loadAgentSkills(userId int, ids []int) (title, guide string, err error) {
+// 权限与 POST /user/task 的 skill_id 相同。保留所有指令指纹，重试需逐一核对。
+func loadAgentSkills(userId, teamId int, ids []int) (title, guide, pins string, err error) {
 	seen := map[int]bool{}
+	var skills []*model.Skill
 	var titles []string
 	var guides []string
 	for _, id := range ids {
@@ -725,31 +727,21 @@ func loadAgentSkills(userId int, ids []int) (title, guide string, err error) {
 		if len(seen) > 8 {
 			break
 		}
-		oneTitle, oneGuide, oneErr := loadAgentSkill(userId, id)
-		if oneErr != nil {
-			return "", "", oneErr
+		s, err := model.GetSkillById(id)
+		if err != nil || !s.CanUse(model.DB, userId, teamId) {
+			return "", "", "", errors.New("技能不存在或未上架")
 		}
+		oneTitle, oneGuide := clipRunes(strings.TrimSpace(s.Title), 80), agentSkillGuideText(s)
 		if oneTitle == "" && oneGuide == "" {
 			continue
 		}
+		skills = append(skills, s)
 		titles = append(titles, oneTitle)
 		if strings.TrimSpace(oneGuide) != "" {
 			guides = append(guides, "【"+oneTitle+"】\n"+oneGuide)
 		}
 	}
-	return strings.Join(titles, "、"), clipRunes(strings.Join(guides, "\n\n"), 8000), nil
-}
-
-// loadAgentSkill 读取一个技能。skillId<=0 表示没选。
-func loadAgentSkill(userId, skillId int) (title, guide string, err error) {
-	if skillId <= 0 {
-		return "", "", nil
-	}
-	s, e := model.GetSkillById(skillId)
-	if e != nil || s == nil || !(s.PublicVisible() || s.UserId == userId) {
-		return "", "", errors.New("技能不存在或未上架")
-	}
-	return clipRunes(strings.TrimSpace(s.Title), 80), agentSkillGuideText(s), nil
+	return strings.Join(titles, "、"), clipRunes(strings.Join(guides, "\n\n"), 8000), model.TaskSkillPins(skills...), nil
 }
 
 // loadAgentImages 校验本轮附带的图片。最多 4 张，必须是本人的图片。
@@ -819,7 +811,7 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	if len(skillIds) == 0 && req.SkillId > 0 {
 		skillIds = []int{req.SkillId}
 	}
-	skillTitle, skillGuide, err := loadAgentSkills(userId, skillIds)
+	skillTitle, skillGuide, pins, err := loadAgentSkills(userId, req.TeamId, skillIds)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -860,9 +852,8 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 		Question: question, WorkCategory: category, SkillTitle: skillTitle, SkillGuide: skillGuide,
 		HasImages: len(imageIds) > 0,
 		Round:     1, MaxRounds: maxRounds,
-		Knowledge: setting.GetChatKnowledge(),
-		// 建任务时还没解析团队空间（resolveTaskTeam 在控制器里后才调），事实按个人空间算，不为此改签名。
-		Facts:      agentFactsFor(userId, 0, freeChat),
+		Knowledge:  setting.GetChatKnowledge(),
+		Facts:      agentFactsFor(userId, req.TeamId, freeChat),
 		ImageModel: imageModel, VideoModel: videoModel,
 	})
 	params := agentTaskParams{Agent: &AgentParams{
@@ -874,6 +865,8 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 	raw, _ := json.Marshal(params)
 	return &model.GenerationTask{
 		UserId:    userId,
+		TeamId:    req.TeamId,
+		SkillPins: pins,
 		ProjectId: cv.ProjectId,
 		CanvasId:  cv.Id,
 		Type:      model.TaskTypeText,
@@ -976,6 +969,8 @@ func NewAgentRetryTask(userId int, cv *model.Canvas, src *model.GenerationTask, 
 		ProjectId:    cv.ProjectId,
 		CanvasId:     cv.Id,
 		ParentTaskId: src.Id,
+		SkillId:      src.SkillId,
+		SkillPins:    src.SkillPins,
 		Type:         model.TaskTypeText,
 		Provider:     provider.Name(),
 		Model:        src.Model,

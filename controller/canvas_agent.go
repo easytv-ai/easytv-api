@@ -28,12 +28,15 @@ func CreateCanvasAgent(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
+	teamId, err := service.ResolveTaskTeam(userId, teamIdOf(c), cv.ProjectId)
+	if err != nil {
+		respondModelError(c, err, "查询项目失败")
+		return
+	}
+	req.TeamId = teamId
 	task, provider, err := service.NewAgentTask(userId, cv, req)
 	if err != nil {
 		common.ApiErrorMsg(c, err.Error())
-		return
-	}
-	if !resolveTaskTeam(c, task) {
 		return
 	}
 	model.RecordSimpleAudit(c, model.AuditCategoryUsage, "agent.plan.create",

@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"easytv-api/model"
+	"gorm.io/gorm"
 )
 
 // 跨空间素材引入（API.md 36.1）：粘贴的节点带着别的空间的资产 id，把它们复制一行到当前空间。
@@ -32,10 +33,11 @@ type AssetImportResult struct {
 
 // assetImportDecision 纯函数：一个资产对（userId, teamId 当前空间；memberTeamId 用户所在团队）该怎么处理。
 //   - same：已在当前空间可用（个人空间：自己的 team_id=0 资产；团队空间：该团队的资产）
-//   - copy：自己的但在别的空间，或自己所在团队空间的资产
+//   - copy：自己的个人素材进入当前团队，或当前团队素材进入个人空间
 //   - missing：已删除 / 无权
 func assetImportDecision(a *model.Asset, userId, teamId, memberTeamId int) string {
-	if a == nil || a.DeletedAt.Valid {
+	if a == nil || a.DeletedAt.Valid || userId <= 0 || teamId < 0 ||
+		(teamId > 0 && teamId != memberTeamId) || (a.TeamId > 0 && a.TeamId != memberTeamId) {
 		return AssetImportMissing
 	}
 	if teamId > 0 {
@@ -56,49 +58,77 @@ func ImportAssets(userId, teamId int, ids []int) (*AssetImportResult, error) {
 	if len(ids) > assetImportMax {
 		return nil, errors.New("一次最多引入 200 个素材")
 	}
-	memberTeamId := 0
-	if m, err := model.GetTeamMembership(userId); err == nil && m != nil {
-		memberTeamId = m.TeamId
-	}
 	res := &AssetImportResult{Items: make([]AssetImportItem, 0, len(ids))}
+	unique := make([]int, 0, len(ids))
 	seen := map[int]bool{}
 	for _, id := range ids {
-		if id <= 0 || seen[id] {
-			continue
-		}
-		seen[id] = true
-		a, err := model.GetAssetByIdUnscoped(id)
-		if err != nil {
-			a = nil
-		}
-		switch assetImportDecision(a, userId, teamId, memberTeamId) {
-		case AssetImportSame:
-			res.Items = append(res.Items, AssetImportItem{From: id, To: id, Status: AssetImportSame})
-		case "copy":
-			// 引入过就复用那一行；引入行本身再被引入时追到最初的源
-			from := id
-			if a.ImportFrom > 0 {
-				from = a.ImportFrom
-			}
-			if existing, err := model.FindImportedAsset(userId, teamId, from); err == nil && existing != nil {
-				res.Items = append(res.Items, AssetImportItem{From: id, To: existing.Id, Status: AssetImportSame})
-				continue
-			}
-			// 不带 storage_key 与 size：回收站清理时不会把共享的文件删掉，云存储额度也不重复计
-			copyRow := &model.Asset{
-				UserId: userId, TeamId: teamId, Type: a.Type, Name: a.Name, Url: a.Url, CoverUrl: a.CoverUrl,
-				Mime: a.Mime, Width: a.Width, Height: a.Height, Duration: a.Duration,
-				Source: model.AssetSourceImport, TaskId: a.TaskId, ImportFrom: from,
-			}
-			if err := copyRow.Insert(); err != nil {
-				return nil, err
-			}
-			res.Copied++
-			res.Items = append(res.Items, AssetImportItem{From: id, To: copyRow.Id, Status: AssetImportCopied})
-		default:
-			res.Missing++
-			res.Items = append(res.Items, AssetImportItem{From: id, To: 0, Status: AssetImportMissing})
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
 		}
 	}
+	if len(unique) == 0 {
+		return res, nil
+	}
+	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		memberTeamId, err := model.LockAssetImportScope(tx, userId, teamId)
+		if err != nil {
+			return err
+		}
+		sources, err := model.LockImportSources(tx, userId, memberTeamId, unique)
+		if err != nil {
+			return err
+		}
+		origins := make([]int, 0, len(unique))
+		for _, id := range unique {
+			a := sources[id]
+			if assetImportDecision(a, userId, teamId, memberTeamId) == "copy" {
+				origins = append(origins, importOrigin(a))
+			}
+		}
+		existing, err := model.ImportedAssetIds(tx, userId, teamId, origins)
+		if err != nil {
+			return err
+		}
+		for _, id := range unique {
+			a := sources[id]
+			item := AssetImportItem{From: id, Status: assetImportDecision(a, userId, teamId, memberTeamId)}
+			switch item.Status {
+			case AssetImportSame:
+				item.To = id
+			case "copy":
+				from := importOrigin(a)
+				if copyId := existing[from]; copyId != 0 {
+					item.To, item.Status = copyId, AssetImportSame
+					break
+				}
+				copyRow := a.NewImportCopy(userId, teamId, from)
+				copyRow.TaskId = a.TaskId // 沿用粘贴引入的来源记录，项目复制不带任务。
+				if err := copyRow.InsertTx(tx); err != nil {
+					return err
+				}
+				existing[from] = copyRow.Id
+				res.Copied++
+				item.To, item.Status = copyRow.Id, AssetImportCopied
+			default:
+				res.Missing++
+			}
+			res.Items = append(res.Items, item)
+		}
+		return nil
+	})
+	if errors.Is(err, model.ErrNotTeamMember) {
+		return nil, model.ErrNotTeamMember
+	}
+	if err != nil {
+		return nil, errors.New("引入素材失败，请稍后重试")
+	}
 	return res, nil
+}
+
+func importOrigin(a *model.Asset) int {
+	if a.ImportFrom > 0 {
+		return a.ImportFrom
+	}
+	return a.Id
 }

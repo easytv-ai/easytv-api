@@ -7,6 +7,7 @@ import (
 
 	"easytv-api/common"
 
+	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -15,12 +16,14 @@ import (
 
 // Team 团队：购买团队版会员的用户自动成为 owner，成员共享 owner 的积分池与会员价。
 type Team struct {
-	Id        int    `json:"id"`
-	OwnerId   int    `json:"owner_id" gorm:"uniqueIndex;comment:团队所有者（购买团队版会员的用户）"`
-	Name      string `json:"name" gorm:"type:varchar(50);comment:团队名"`
-	Seats     int    `json:"seats" gorm:"default:2;comment:席位数（含 owner）"`
-	CreatedAt int64  `json:"created_at" gorm:"bigint"`
-	UpdatedAt int64  `json:"updated_at" gorm:"bigint"`
+	Id              int    `json:"id"`
+	OwnerId         int    `json:"owner_id" gorm:"uniqueIndex;comment:团队所有者（购买团队版会员的用户）"`
+	Name            string `json:"name" gorm:"type:varchar(50);comment:团队名"`
+	Seats           int    `json:"seats" gorm:"default:2;comment:席位数（含 owner）"`
+	AssetCopyPolicy string `json:"asset_copy_policy" gorm:"type:varchar(12);default:null"`
+	CopyRevision    int64  `json:"copy_revision" gorm:"default:null"`
+	CreatedAt       int64  `json:"created_at" gorm:"bigint"`
+	UpdatedAt       int64  `json:"updated_at" gorm:"bigint"`
 }
 
 func (Team) TableName() string { return "team" }
@@ -32,8 +35,9 @@ type TeamMember struct {
 	UserId int    `json:"user_id" gorm:"uniqueIndex"`
 	Role   string `json:"role" gorm:"type:varchar(10);default:'member';comment:owner/member"`
 	// Permission 成员权限（API.md 15）：admin 管理员 / editor 编辑者 / viewer 查看者；owner 不看这个字段，恒为管理员
-	Permission string `json:"permission" gorm:"type:varchar(10);default:'editor';comment:admin/editor/viewer"`
-	JoinedAt   int64  `json:"joined_at" gorm:"bigint"`
+	Permission     string `json:"permission" gorm:"type:varchar(10);default:'editor';comment:admin/editor/viewer"`
+	JoinedAt       int64  `json:"joined_at" gorm:"bigint"`
+	AllowAssetCopy bool   `json:"allow_asset_copy" gorm:"default:null"`
 	// 成员月度积分上限：0 不限；每月 1 日按 limit_reset_at 重置 points_used
 	PointsLimit  int   `json:"points_limit" gorm:"default:0"`
 	PointsUsed   int   `json:"points_used" gorm:"default:0"`
@@ -135,8 +139,14 @@ func UpsertTeam(tx *gorm.DB, ownerId, seats int, defaultName string) (*Team, err
 	default:
 		return nil, err
 	}
-	// owner 若已在别的团队当成员，先移出
-	if err := tx.Where("user_id = ? AND role = ?", ownerId, TeamRoleMember).Delete(&TeamMember{}).Error; err != nil {
+	// 开通团队时也可能离开旧团队，沿用退出时的共享撤销，不能留下旧授权。
+	var previous TeamMember
+	err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("user_id = ? AND role = ?", ownerId, TeamRoleMember).Take(&previous).Error
+	if err == nil {
+		if err := removeTeamMemberTx(tx, &previous); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, err
 	}
 	var count int64
@@ -180,22 +190,102 @@ func CountTeamMembers(tx *gorm.DB, teamId int) int64 {
 	return n
 }
 
-// AddTeamMember 加入（事务内，校验席位与唯一归属）。
+// AddTeamMember 在入团事务的第一次普通读之前锁住团队。这样等待最后一个席位的
+// 请求会在前一个事务提交后才建立读快照，同时使用锁内重新读取的席位数。
 func AddTeamMember(tx *gorm.DB, team *Team, userId int) error {
+	var current Team
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", team.Id).Take(&current).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return ErrInviteInvalid
+	}
+	if err != nil {
+		return err
+	}
+	if current.OwnerId == userId {
+		return errors.New("你已经是该团队的所有者")
+	}
+	var ms Membership
+	err = tx.Where("user_id = ?", current.OwnerId).Take(&ms).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	if !ms.IsActive() || ms.Edition != EditionTeam {
+		return errors.New("该团队的团队版会员已过期，暂不能加入")
+	}
 	var existing int64
-	tx.Model(&TeamMember{}).Where("user_id = ?", userId).Count(&existing)
+	if err := tx.Model(&TeamMember{}).Where("user_id = ?", userId).Count(&existing).Error; err != nil {
+		return err
+	}
 	if existing > 0 {
 		return ErrAlreadyInTeam
 	}
-	if CountTeamMembers(tx, team.Id) >= int64(team.Seats) {
+	var used int64
+	if err := tx.Model(&TeamMember{}).Where("team_id = ?", current.Id).Count(&used).Error; err != nil {
+		return err
+	}
+	if used >= int64(current.Seats) {
 		return ErrTeamFull
 	}
-	return tx.Create(&TeamMember{TeamId: team.Id, UserId: userId, Role: TeamRoleMember, JoinedAt: common.GetTimestamp()}).Error
+	err = tx.Create(&TeamMember{TeamId: current.Id, UserId: userId, Role: TeamRoleMember, JoinedAt: common.GetTimestamp()}).Error
+	// 同一人同时加入不同团队时，最终由 user_id 唯一索引裁决。
+	var duplicate *mysql.MySQLError
+	if errors.Is(err, gorm.ErrDuplicatedKey) || (errors.As(err, &duplicate) && duplicate.Number == 1062) {
+		return ErrAlreadyInTeam
+	}
+	if err != nil {
+		return err
+	}
+	*team = current
+	return nil
+}
+
+// LockTeamMembership 确认授权与写入共享内容共用同一事务。新增授权和
+// 撤销授权都先锁成员，避免较早发出的分享请求在成员退出后重新生效。
+func LockTeamMembership(tx *gorm.DB, teamId, userId int) (*TeamMember, error) {
+	if userId <= 0 || teamId <= 0 {
+		return nil, ErrNotTeamMember
+	}
+	var member TeamMember
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("team_id = ? AND user_id = ?", teamId, userId).Take(&member).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, ErrNotTeamMember
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &member, nil
 }
 
 // RemoveTeamMember 移除普通成员（owner 不可移除）。
 func RemoveTeamMember(teamId, userId int) error {
-	result := DB.Where("team_id = ? AND user_id = ? AND role = ?", teamId, userId, TeamRoleMember).Delete(&TeamMember{})
+	return DB.Transaction(func(tx *gorm.DB) error {
+		member, err := LockTeamMembership(tx, teamId, userId)
+		if errors.Is(err, ErrNotTeamMember) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return removeTeamMemberTx(tx, member)
+	})
+}
+
+func removeTeamMemberTx(tx *gorm.DB, member *TeamMember) error {
+	if member.Role != TeamRoleMember {
+		return ErrNotFound
+	}
+	teamId, userId := member.TeamId, member.UserId
+	// skill.team_id 仅表示共享目标，subject.team_id 是团队的主体归属。
+	// 授权字段独立于审核状态、版本和已有导入副本，不改线上内容。
+	if err := tx.Model(&Skill{}).Omit("updated_at").Where("team_id = ? AND user_id = ? AND shared = 1", teamId, userId).
+		Updates(map[string]any{"shared": 0, "team_id": 0}).Error; err != nil {
+		return err
+	}
+	if err := tx.Model(&Subject{}).Omit("updated_at").Where("team_id = ? AND user_id = ? AND shared = 1", teamId, userId).
+		Update("shared", 0).Error; err != nil {
+		return err
+	}
+	result := tx.Where("team_id = ? AND user_id = ? AND role = ?", teamId, userId, TeamRoleMember).Delete(&TeamMember{})
 	if result.Error != nil {
 		return result.Error
 	}
@@ -248,7 +338,16 @@ func GetInviteByCode(code string) (*TeamInvite, error) {
 }
 
 func IncrInviteUses(tx *gorm.DB, id int) error {
-	return tx.Model(&TeamInvite{}).Where("id = ?", id).Update("uses", gorm.Expr("uses + 1")).Error
+	// 在等待团队锁期间邀请码可能被替换、过期或用尽，条件不再成立时回滚本次入团。
+	result := tx.Model(&TeamInvite{}).Where("id = ? AND (expires_at = 0 OR expires_at > ?) AND (max_uses = 0 OR uses < max_uses)", id, common.GetTimestamp()).
+		Update("uses", gorm.Expr("uses + 1"))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrInviteInvalid
+	}
+	return nil
 }
 
 // ---- 成员积分月度上限 ----

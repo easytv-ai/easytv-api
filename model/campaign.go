@@ -2,11 +2,14 @@ package model
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 
 	"easytv-api/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Campaign 活动：投稿墙 + 榜单 + 按名次发奖。
@@ -54,6 +57,9 @@ type CampaignPrize struct {
 
 // CampaignEntry 投稿。
 type CampaignEntry struct {
+	WorkPublication
+	Revision      int   `json:"revision" gorm:"default:null"`
+	Invalid       bool  `json:"invalid" gorm:"-"`
 	Id            int   `json:"id"`
 	CampaignId    int   `json:"campaign_id" gorm:"uniqueIndex:idx_campaign_work,priority:1"`
 	WorkId        int   `json:"work_id" gorm:"uniqueIndex:idx_campaign_work,priority:2"`
@@ -167,13 +173,69 @@ func DeleteCampaign(id int) error {
 
 // ---- 投稿 ----
 
-func (e *CampaignEntry) Insert() error {
-	e.CreatedAt = common.GetTimestamp()
-	if err := DB.Create(e).Error; err != nil {
-		return err
-	}
-	DB.Model(&Campaign{}).Where("id = ?", e.CampaignId).Update("entries_count", gorm.Expr("entries_count + 1"))
-	return nil
+// CampaignResubmitRequired 只有作者确认同一条失效投稿和当前作品版本后才能重新送审。
+type CampaignResubmitRequired struct{ Token string }
+
+var ErrCampaignAlreadyEntered = errors.New("这个作品已经投过这个活动")
+
+func (*CampaignResubmitRequired) Error() string {
+	return "原投稿的作品版本已变更，请确认以当前版本重新投稿"
+}
+
+func (e *CampaignEntry) Insert() error { return e.Submit("") }
+
+func (e *CampaignEntry) Submit(resubmitToken string) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		w, err := lockPublicationWork(tx, e.WorkId)
+		if err != nil {
+			return err
+		}
+		if w.UserId != e.UserId || w.Status != WorkStatusPublished || !e.WorkPublication.Matches(w) {
+			return ErrPublicationChanged
+		}
+		e.WorkPublication = PublicationOf(w)
+		e.CreatedAt = common.GetTimestamp()
+		var campaign Campaign
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,status,starts_at,ends_at").Where("id=?", e.CampaignId).First(&campaign).Error; err != nil {
+			return err
+		}
+		now := common.GetTimestamp()
+		if campaign.EffectiveStatus(now) != CampaignStatusActive || campaign.StartsAt > now {
+			return ErrPublicationChanged
+		}
+		var prior CampaignEntry
+		err = tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("campaign_id=? AND work_id=?", e.CampaignId, e.WorkId).First(&prior).Error
+		if err == nil {
+			if prior.UserId != w.UserId || prior.Rank > 0 {
+				return ErrPublicationChanged
+			}
+			if prior.Matches(w) {
+				return ErrCampaignAlreadyEntered
+			}
+			token := digest(fmt.Sprintf("%d.%d.%d.%s", prior.Id, prior.Revision, w.SnapshotId, e.WorkMediaHash))
+			if resubmitToken == "" {
+				return &CampaignResubmitRequired{Token: token}
+			}
+			if resubmitToken != token {
+				return ErrPublicationChanged
+			}
+			e.Id, e.Status, e.Revision = prior.Id, CampaignEntryPending, prior.Revision+1
+			return updateOne(tx.Model(&CampaignEntry{}).Where("id=? AND COALESCE(revision,0)=?", prior.Id, prior.Revision), map[string]any{
+				"work_snapshot_id": w.SnapshotId, "work_media_hash": e.WorkMediaHash, "revision": e.Revision, "created_at": now, "status": e.Status,
+				"likes_snapshot": e.LikesSnapshot, "rank": 0, "prize_points": 0, "prize_days": 0,
+			})
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if resubmitToken != "" {
+			return ErrPublicationChanged
+		}
+		if err := tx.Create(e).Error; err != nil {
+			return err
+		}
+		return updateOne(tx.Model(&Campaign{}).Where("id = ?", e.CampaignId), map[string]any{"entries_count": gorm.Expr("entries_count + 1")})
+	})
 }
 
 func GetCampaignEntryById(id int) (*CampaignEntry, error) {
@@ -186,15 +248,35 @@ func GetCampaignEntryById(id int) (*CampaignEntry, error) {
 
 func GetUserCampaignEntry(campaignId, userId int) *CampaignEntry {
 	e := &CampaignEntry{}
-	if err := DB.Where("campaign_id = ? AND user_id = ?", campaignId, userId).Order("id desc").First(e).Error; err != nil {
+	if err := DB.Where("campaign_id = ? AND user_id = ?", campaignId, userId).Order("created_at desc, id desc").First(e).Error; err != nil {
 		return nil
 	}
+	// 个人状态只返回是否失效，不把作品详情拼进此响应。
+	var w Work
+	err := DB.Select("id,user_id,status,snapshot_id,asset_id,video_url,cover_url").Where("id=?", e.WorkId).First(&w).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	e.Invalid = !e.activeFor(&w)
 	return e
 }
 
 // GetCampaignEntries 投稿列表；sort=likes 按作品当前点赞排序（已发奖后按 rank）。
 func GetCampaignEntries(campaignId int, status *int, sort string, pageInfo *common.PageInfo) (list []*CampaignEntry, total int64, err error) {
+	return getCampaignEntries(campaignId, status, sort, pageInfo, false)
+}
+
+// GetPublicCampaignEntries 隐藏下架和版本失效的作品。后台仍保留原始投稿记录。
+func GetPublicCampaignEntries(campaignId int, sort string, pageInfo *common.PageInfo) ([]*CampaignEntry, int64, error) {
+	approved := CampaignEntryApproved
+	return getCampaignEntries(campaignId, &approved, sort, pageInfo, true)
+}
+
+func getCampaignEntries(campaignId int, status *int, sort string, pageInfo *common.PageInfo, public bool) (list []*CampaignEntry, total int64, err error) {
 	q := DB.Model(&CampaignEntry{}).Where("campaign_id = ?", campaignId)
+	if public {
+		q = q.Where("work_id IN (?)", publishedReferences(DB, "campaign_entry.").Where("user_id = campaign_entry.user_id"))
+	}
 	if status != nil {
 		q = q.Where("status = ?", *status)
 	}
@@ -209,14 +291,28 @@ func GetCampaignEntries(campaignId int, status *int, sort string, pageInfo *comm
 		order = "CASE WHEN `rank` > 0 THEN 0 ELSE 1 END, `rank` asc, id asc"
 	}
 	err = q.Order(order).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
-	AttachCampaignEntryRefs(list)
-	return list, total, err
+	if err != nil {
+		return nil, 0, err
+	}
+	if err = attachCampaignEntryRefs(list, public); err != nil {
+		return nil, 0, err
+	}
+	if public {
+		visible := list[:0]
+		for _, e := range list {
+			if e.Work != nil {
+				visible = append(visible, e)
+			}
+		}
+		list = visible
+	}
+	return list, total, nil
 }
 
-// AttachCampaignEntryRefs 填充作品与作者。
-func AttachCampaignEntryRefs(list []*CampaignEntry) {
+// 填充作品与作者。分页后作品可能已撤回，实际读取内容时再次限定状态。
+func attachCampaignEntryRefs(list []*CampaignEntry, public bool) error {
 	if len(list) == 0 {
-		return
+		return nil
 	}
 	workIds, userIds := []int{}, []int{}
 	for _, e := range list {
@@ -224,7 +320,13 @@ func AttachCampaignEntryRefs(list []*CampaignEntry) {
 		userIds = append(userIds, e.UserId)
 	}
 	var works []*Work
-	DB.Where("id IN ?", workIds).Find(&works)
+	q := DB.Where("id IN ?", workIds)
+	if public {
+		q = q.Where("status = ?", WorkStatusPublished)
+	}
+	if err := q.Find(&works).Error; err != nil {
+		return err
+	}
 	attachWorkAuthors(works)
 	byId := map[int]*Work{}
 	for _, w := range works {
@@ -232,16 +334,49 @@ func AttachCampaignEntryRefs(list []*CampaignEntry) {
 	}
 	names := GetUserNicknames(userIds)
 	for _, e := range list {
-		e.Work = byId[e.WorkId]
+		w := byId[e.WorkId]
+		e.Invalid = !e.activeFor(w)
+		if !e.Invalid {
+			e.Work = w
+		}
 		e.User = &WorkAuthor{Id: e.UserId, Nickname: names[e.UserId]}
 	}
+	return nil
+}
+
+func (e *CampaignEntry) activeFor(w *Work) bool {
+	return w != nil && w.Status == WorkStatusPublished && w.UserId == e.UserId && e.Matches(w)
 }
 
 func UpdateCampaignEntryFields(id int, fields map[string]any) error {
-	return updateOne(DB.Model(&CampaignEntry{}).Where("id = ?", id), fields)
+	return UpdateCampaignEntryRevision(id, 0, fields)
+}
+
+func UpdateCampaignEntryRevision(id, revision int, fields map[string]any) error {
+	q := DB.Model(&CampaignEntry{}).Where("id = ? AND COALESCE(revision,0)=?", id, revision)
+	_, settling := fields["rank"]
+	if settling {
+		q = q.Where("status=? AND COALESCE(`rank`,0)=0", CampaignEntryApproved)
+	}
+	if fields["status"] == CampaignEntryApproved || settling {
+		q = q.Where("work_id IN (?)", publishedReferences(DB, "campaign_entry.").Where("user_id = campaign_entry.user_id"))
+	}
+	return updateOne(q, fields)
+}
+
+// CampaignSettlementEntries 锁定参赛作品和投稿，先按公开状态、作者和版本过滤再排序。
+func CampaignSettlementEntries(tx *gorm.DB, campaignId int) ([]CampaignEntry, error) {
+	var entries []CampaignEntry
+	err := tx.Model(&CampaignEntry{}).Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select("campaign_entry.id, campaign_entry.user_id, campaign_entry.work_id, campaign_entry.revision, campaign_entry.`rank`, w.like_count AS likes_snapshot").
+		Joins("JOIN work w ON w.id=campaign_entry.work_id AND w.user_id=campaign_entry.user_id").
+		Where("campaign_entry.campaign_id=? AND campaign_entry.status=? AND w.status=? AND w.deleted_at IS NULL", campaignId, CampaignEntryApproved, WorkStatusPublished).
+		Where(publicationSQL("w", "campaign_entry.")).
+		Order("w.like_count DESC, campaign_entry.id ASC").Limit(100).Find(&entries).Error
+	return entries, err
 }
 
 // RefreshCampaignLikes 把作品当前点赞数刷进投稿快照。
-func RefreshCampaignLikes(campaignId int) {
-	DB.Exec("UPDATE campaign_entry e JOIN work w ON w.id = e.work_id SET e.likes_snapshot = w.like_count WHERE e.campaign_id = ?", campaignId)
+func RefreshCampaignLikes(campaignId int) error {
+	return DB.Exec("UPDATE campaign_entry e JOIN work w ON w.id = e.work_id SET e.likes_snapshot = w.like_count WHERE e.campaign_id = ? AND w.user_id=e.user_id AND w.status=? AND w.deleted_at IS NULL AND "+publicationSQL("w", "e."), campaignId, WorkStatusPublished).Error
 }

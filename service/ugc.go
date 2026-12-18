@@ -32,16 +32,19 @@ func SubmitUgc(userId int, platform, url string, workId int) (*model.UgcSubmissi
 	if model.UgcUrlExists(url) {
 		return nil, errors.New("这个链接已经提交过了")
 	}
+	var publication model.WorkPublication
 	if workId > 0 {
-		if _, err := model.GetUserWork(userId, workId); err != nil {
+		w, err := model.GetUserWork(userId, workId)
+		if err != nil {
 			return nil, errors.New("关联的作品不存在")
 		}
+		publication = model.PublicationOf(w)
 	}
 	_, entries := model.UgcMonthStats(userId, monthStart())
 	if cfg.UgcMonthlyEntries > 0 && entries >= int64(cfg.UgcMonthlyEntries) {
 		return nil, fmt.Errorf("本月最多提交 %d 条", cfg.UgcMonthlyEntries)
 	}
-	u := &model.UgcSubmission{UserId: userId, WorkId: workId, Platform: platform, Url: url, Status: model.UgcStatusPending}
+	u := &model.UgcSubmission{WorkPublication: publication, UserId: userId, WorkId: workId, Platform: platform, Url: url, Status: model.UgcStatusPending}
 	if err := u.Insert(); err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "duplicate") {
 			return nil, errors.New("这个链接已经提交过了")
@@ -76,7 +79,7 @@ func ReviewUgc(id, adminId int, r UgcReview) (*model.UgcSubmission, error) {
 	switch r.Action {
 	case "reject":
 		fields["status"] = model.UgcStatusRejected
-		if err := model.DB.Model(&model.UgcSubmission{}).Where("id = ?", id).Updates(fields).Error; err != nil {
+		if err := model.ReviewPendingUgc(id, fields); err != nil {
 			return nil, err
 		}
 		model.PushNotification(u.UserId, model.NotificationTypeSystem, "站外投稿未通过", "你的投稿未通过审核："+truncate(r.Remark, 150), "/settings?tab=partner")
@@ -101,7 +104,11 @@ func ReviewUgc(id, adminId int, r UgcReview) (*model.UgcSubmission, error) {
 		}
 		fields["status"] = model.UgcStatusApproved
 		fields["duration_tier"], fields["likes"], fields["viral"], fields["points"] = r.DurationTier, r.Likes, viral, points
-		if err := model.DB.Model(&model.UgcSubmission{}).Where("id = ?", id).Updates(fields).Error; err != nil {
+		if r.ToBanner && u.WorkId > 0 {
+			if err := model.ApproveUgcWithBanner(u, fields); err != nil {
+				return nil, err
+			}
+		} else if err := model.ReviewPendingUgc(id, fields); err != nil {
 			return nil, err
 		}
 		if points > 0 {
@@ -114,15 +121,6 @@ func ReviewUgc(id, adminId int, r UgcReview) (*model.UgcSubmission, error) {
 			msg = "你的站外投稿已通过，本月返积分已达上限"
 		}
 		model.PushNotification(u.UserId, model.NotificationTypeSystem, "站外投稿已通过", msg, "/settings?tab=partner")
-		if r.ToBanner && u.WorkId > 0 {
-			if w, err := model.GetWorkById(u.WorkId); err == nil {
-				b := &model.Banner{Title: w.Title, Subtitle: "来自创作伙伴计划", Tag: "创作伙伴", CoverUrl: w.CoverUrl, VideoUrl: w.VideoUrl,
-					LinkUrl: fmt.Sprintf("/watch/%d", w.Id), Cta: "立即观看", Status: model.ContentStatusOn, SortOrder: 0}
-				if err := b.Insert(); err != nil {
-					common.SysError(fmt.Sprintf("ugc to banner failed id=%d: %v", id, err))
-				}
-			}
-		}
 		Track(u.UserId, "ugc_approved", map[string]any{"ugc_id": id, "points": points, "viral": viral})
 	default:
 		return nil, errors.New("无效的操作")

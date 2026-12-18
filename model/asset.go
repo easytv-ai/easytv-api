@@ -11,22 +11,28 @@ import (
 
 // Asset 资产：用户上传的素材与生成任务的产物。见 API.md 1.3。
 type Asset struct {
-	Id         int     `json:"id" gorm:"comment:资产ID"`
-	UserId     int     `json:"user_id" gorm:"index;comment:所有者用户ID"`
-	ProjectId  int     `json:"project_id" gorm:"index;default:0;comment:所属项目ID（可 0）"`
-	TeamId     int     `json:"team_id" gorm:"index;default:0;comment:所属团队空间ID（0 个人空间，API.md 20）"`
-	Type       string  `json:"type" gorm:"type:varchar(20);index;comment:类型：image/video/audio/text/other"`
-	Name       string  `json:"name" gorm:"type:varchar(200);comment:文件名"`
-	Url        string  `json:"url" gorm:"type:varchar(1000);comment:访问地址"`
-	CoverUrl   string  `json:"cover_url" gorm:"type:varchar(1000);default:'';comment:封面（视频自动抽帧）"`
-	StorageKey string  `json:"storage_key" gorm:"type:varchar(500);default:'';comment:存储路径"`
-	Mime       string  `json:"mime" gorm:"type:varchar(100);default:'';comment:MIME"`
-	Size       int64   `json:"size" gorm:"default:0;comment:字节数"`
-	Width      int     `json:"width" gorm:"default:0;comment:宽（图片/视频）"`
-	Height     int     `json:"height" gorm:"default:0;comment:高（图片/视频）"`
-	Duration   float64 `json:"duration" gorm:"default:0;comment:时长秒（音视频）"`
-	Source     string  `json:"source" gorm:"type:varchar(20);default:'upload';comment:来源：upload/generated"`
-	TaskId     int     `json:"task_id" gorm:"default:0;comment:产物来源任务ID"`
+	OutputKey   *string `json:"-" gorm:"type:char(64);uniqueIndex;default:null"`
+	FileId      int     `json:"-" gorm:"index;default:null"`
+	CoverFileId int     `json:"-" gorm:"index;default:null"`
+	Id          int     `json:"id" gorm:"comment:资产ID"`
+	UserId      int     `json:"user_id" gorm:"index;comment:所有者用户ID"`
+	ProjectId   int     `json:"project_id" gorm:"index;default:0;comment:所属项目ID（可 0）"`
+	TeamId      int     `json:"team_id" gorm:"index;default:0;comment:所属团队空间ID（0 个人空间，API.md 20）"`
+	Type        string  `json:"type" gorm:"type:varchar(20);index;comment:类型：image/video/audio/text/other"`
+	Name        string  `json:"name" gorm:"type:varchar(200);comment:文件名"`
+	Url         string  `json:"url" gorm:"type:varchar(1000);comment:访问地址"`
+	CoverUrl    string  `json:"cover_url" gorm:"type:varchar(1000);default:'';comment:封面（视频自动抽帧）"`
+	StorageKey  string  `json:"storage_key" gorm:"type:varchar(500);default:'';comment:存储路径"`
+	Mime        string  `json:"mime" gorm:"type:varchar(100);default:'';comment:MIME"`
+	Size        int64   `json:"size" gorm:"default:0;comment:字节数"`
+	Width       int     `json:"width" gorm:"default:0;comment:宽（图片/视频）"`
+	Height      int     `json:"height" gorm:"default:0;comment:高（图片/视频）"`
+	Duration    float64 `json:"duration" gorm:"default:0;comment:时长秒（音视频）"`
+	Source      string  `json:"source" gorm:"type:varchar(20);default:'upload';comment:来源：upload/generated"`
+	// 来源保留生产方式。用途随跨空间副本传递，收录分类只属于当前空间中的这条记录。
+	Purpose         string `json:"purpose,omitempty" gorm:"type:varchar(16);default:null"`
+	LibraryCategory string `json:"library_category,omitempty" gorm:"type:varchar(20);default:null"`
+	TaskId          int    `json:"task_id" gorm:"default:0;comment:产物来源任务ID"`
 	// ImportFrom 跨空间引入（API.md 36.1）时的源资产 id：同一资产在同一空间只复制一行
 	ImportFrom int            `json:"import_from,omitempty" gorm:"default:0;index;comment:跨空间引入的源资产ID"`
 	CreatedAt  int64          `json:"created_at" gorm:"bigint;comment:创建时间（Unix 秒）"`
@@ -206,14 +212,15 @@ func RenameAsset(userId, teamId, id int, name string) error {
 
 // AssetFilter 资产列表过滤条件。
 type AssetFilter struct {
-	UserId     int
-	ProjectId  int
-	Unassigned bool
-	Favorite   bool
-	Sort       string
-	Type       string
-	Source     string
-	Keyword    string
+	UserId          int
+	ProjectId       int
+	Unassigned      bool
+	Favorite        bool
+	Sort            string
+	Type            string
+	Source          string
+	LibraryCategory string
+	Keyword         string
 	// OmitMedia 用户资产列表默认不收加工文件（裁切 / 抽帧 / 蒙版，source=media）。显式传 source 时不忽略。
 	OmitMedia bool
 	// 用户侧空间（API.md 20）：Space=true 时 TeamId=0 只取 team_id=0（配合 UserId），TeamId>0 取该团队全部资产（忽略 UserId）
@@ -247,12 +254,20 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	if filter.Type != "" {
 		query = query.Where("type = ?", filter.Type)
 	}
-	if sources := LibrarySources(filter.Source); sources != nil {
+	if filter.Source == AssetLibrary {
+		query = query.Where("library_category <> '' AND COALESCE(purpose, '') <> 'auxiliary'")
+		if filter.LibraryCategory != "" {
+			query = query.Where("library_category = ?", filter.LibraryCategory)
+		}
+	} else if sources := LibrarySources(filter.Source); sources != nil {
 		query = query.Where("source IN ?", sources)
+		if filter.Source == AssetSourceUpload {
+			query = query.Where("COALESCE(purpose, '') NOT IN ('project','auxiliary')")
+		}
 	} else if filter.Source != "" {
-		query = query.Where("source = ?", filter.Source)
+		query = query.Where("source = ? AND COALESCE(purpose, '') NOT IN ('project','auxiliary')", filter.Source)
 	} else if filter.OmitMedia {
-		query = query.Where("source <> ?", AssetSourceMedia)
+		query = visibleAssets(query)
 	}
 	if filter.Keyword != "" {
 		like := "%" + filter.Keyword + "%"
@@ -288,17 +303,12 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	return list, total, err
 }
 
-// DeleteUserAsset 软删除资产。
+// DeleteUserAsset 内部任务与单个用户删除共用同一套引用保护。
 func DeleteUserAsset(userId, teamId, id int) error {
-	return deleteOne(ownedSpaceAssets(userId, teamId).Where("id = ?", id), &Asset{})
-}
-
-// DeleteUserAssets 把本人的多条资产一并软删除。空列表不碰表。
-func DeleteUserAssets(userId, teamId int, ids []int) error {
-	if userId <= 0 || len(ids) == 0 {
-		return nil
+	if userId <= 0 {
+		return ErrNotFound
 	}
-	return ownedSpaceAssets(userId, teamId).Where("id IN ?", ids).Delete(&Asset{}).Error
+	return trashOneAsset(userId, teamId, id)
 }
 
 // ===== 管理端 =====
@@ -343,17 +353,8 @@ func GetAssetByIdUnscoped(id int) (*Asset, error) {
 	return a, nil
 }
 
-// AdminTrashAsset 管理端移入回收站。
-func AdminTrashAsset(id int) error {
-	result := DB.Where("id = ?", id).Delete(&Asset{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
+// AdminTrashAsset 管理员同样不能强制移除仍有旧业务依赖的记录。
+func AdminTrashAsset(id int) error { return trashOneAsset(0, 0, id) }
 
 // AdminRestoreAsset 管理端恢复。
 func AdminRestoreAsset(id int) error {
@@ -367,23 +368,18 @@ func AdminRestoreAsset(id int) error {
 	return nil
 }
 
-// AdminDeleteAsset 管理端物理删除（文件由 controller 清理）。
-func AdminDeleteAsset(id int) error {
-	result := DB.Unscoped().Where("id = ?", id).Delete(&Asset{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
+func AdminDeleteAsset(id int) error { return ErrPurgePaused }
 
-// GetUserTrashAssets 回收站仅含当前空间下本人的素材，不含加工文件。
+// GetUserTrashAssets 已收录加工素材显式删除后也能找回。
 func GetUserTrashAssets(userId, teamId int, source string, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
-	query := ownedSpaceAssets(userId, teamId).Unscoped().Where("deleted_at IS NOT NULL AND source <> ?", AssetSourceMedia)
-	if sources := LibrarySources(source); sources != nil {
+	query := visibleAssets(ownedSpaceAssets(userId, teamId).Unscoped().Where("deleted_at IS NOT NULL"))
+	if source == AssetLibrary {
+		query = query.Where("library_category <> ''")
+	} else if sources := LibrarySources(source); sources != nil {
 		query = query.Where("source IN ?", sources)
+		if source == AssetSourceUpload {
+			query = query.Where("COALESCE(purpose,'') <> 'project'")
+		}
 	} else if source != "" {
 		query = query.Where("source = ?", source)
 	}
@@ -394,23 +390,15 @@ func GetUserTrashAssets(userId, teamId int, source string, pageInfo *common.Page
 	return list, total, err
 }
 
-// PurgeUserAsset 彻底删除回收站里的一条资产。不在回收站的不会删。
-// 返回需要从存储删掉的 key；同一地址还有别的资产行用着时返回空串。
+// PurgeUserAsset 保留原有归属和回收站校验。兼容期只读，不移除资产行或返回可删文件。
 func PurgeUserAsset(userId, teamId, id int) (string, error) {
 	var asset Asset
-	trash := ownedSpaceAssets(userId, teamId).Unscoped().
-		Where("id = ? AND deleted_at IS NOT NULL AND source <> ?", id, AssetSourceMedia).Session(&gorm.Session{})
-	if err := trash.First(&asset).Error; err != nil {
+	err := visibleAssets(ownedSpaceAssets(userId, teamId).Unscoped().Select("id").
+		Where("id = ? AND deleted_at IS NOT NULL", id)).First(&asset).Error
+	if err != nil {
 		return "", wrapNotFound(err)
 	}
-	// 删除时再次限定回收站，避免把并发恢复的资产连同文件一起删掉。
-	if err := deleteOne(trash, &Asset{}); err != nil {
-		return "", err
-	}
-	if asset.StorageKey != "" && !assetUrlStillReferenced(asset.Url, asset.Id) {
-		return asset.StorageKey, nil
-	}
-	return "", nil
+	return "", ErrPurgePaused
 }
 
 // RestoreAsset 用户恢复资产。
@@ -425,24 +413,7 @@ func RestoreAsset(userId, teamId, id int) error {
 	return nil
 }
 
-// PurgeTrashedAssetsBefore 物理删除回收站中早于 cutoff 的资产，返回其 storage_key 供清理文件。
-func PurgeTrashedAssetsBefore(cutoff int64) ([]string, error) {
-	var list []*Asset
-	if err := DB.Unscoped().Where("deleted_at IS NOT NULL AND UNIX_TIMESTAMP(deleted_at) < ?", cutoff).Find(&list).Error; err != nil {
-		return nil, err
-	}
-	keys := make([]string, 0, len(list))
-	for _, a := range list {
-		if err := DB.Unscoped().Delete(a).Error; err != nil {
-			return keys, err
-		}
-		// 还有别的资产行指向同一地址——跨空间引入的副本（API.md 36.1），在回收站里的也算——文件要留着
-		if a.StorageKey != "" && !assetUrlStillReferenced(a.Url, a.Id) {
-			keys = append(keys, a.StorageKey)
-		}
-	}
-	return keys, nil
-}
+func PurgeTrashedAssetsBefore(cutoff int64) ([]string, error) { return nil, ErrPurgePaused }
 
 // assetUrlStillReferenced 除 exceptId 外是否还有资产行用着这个地址。
 // 回收站里的行也算：它还能被恢复，文件删了恢复回来就是裂图。
@@ -451,7 +422,9 @@ func assetUrlStillReferenced(url string, exceptId int) bool {
 		return false
 	}
 	var n int64
-	DB.Unscoped().Model(&Asset{}).Where("url = ? AND id <> ?", url, exceptId).Count(&n)
+	if err := DB.Unscoped().Model(&Asset{}).Where("url = ? AND id <> ?", url, exceptId).Count(&n).Error; err != nil {
+		return true
+	}
 	return n > 0
 }
 

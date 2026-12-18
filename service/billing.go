@@ -11,8 +11,10 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
+	"easytv-api/setting"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ===== 报价 / 下单（API.md 6.1 计价公式）=====
@@ -917,6 +919,18 @@ func freezeTaskPointsTx(tx *gorm.DB, task *model.GenerationTask, payer, points i
 	if points <= 0 {
 		return tx.Model(&model.GenerationTask{}).Where("id = ?", task.Id).Update("payer_id", payer).Error
 	}
+	var usage *model.TaskUsage
+	if model.StorageTrackingEnabled(tx) {
+		var err error
+		rate := 0.0
+		if task.SkillId > 0 {
+			rate = setting.GetGrowthConfig().SkillAuthorShare
+		}
+		usage, err = model.FreezeUsage(tx, task, payer, points, rate)
+		if err != nil {
+			return err
+		}
+	}
 	if payer != task.UserId {
 		// 团队成员花团队积分池时校验月度上限（API.md 10.5）。锁住成员行串行化同一成员的预扣，
 		// 已用 = 已结算 + 进行中任务的预扣，否则前一个任务没跑完时后一个也能通过。
@@ -925,7 +939,16 @@ func freezeTaskPointsTx(tx *gorm.DB, task *model.GenerationTask, payer, points i
 			return err
 		}
 		if q.Limit > 0 {
-			used := q.Used + model.SumMemberReservedPoints(tx, task.UserId)
+			var reserved int
+			if usage == nil {
+				reserved = model.SumMemberReservedPoints(tx, task.UserId)
+			} else {
+				reserved, err = model.ReservedInPeriod(tx, usage)
+				if err != nil {
+					return err
+				}
+			}
+			used := q.Used + reserved
 			if used+points > q.Limit {
 				return fmt.Errorf("本月团队额度不足（上限 %d 积分，已用及进行中 %d，本次需要 %d），请联系团队管理员", q.Limit, used, points)
 			}
@@ -955,7 +978,7 @@ func CompleteTask(taskId, assetId int, resultUrl, resultText string) error {
 
 // CompleteTaskWithAsset 媒体任务成功：资产入库与任务置成功在同一事务里。
 // 任务已经不在进行中（用户取消了 / 超时判失败，积分已退）时整体回滚并返回 model.ErrTaskStatus，
-// 调用方负责删掉已经存进存储的文件——不能让退了积分的结果照样进资产库。
+// 已上传的对象保留供对账，未成功提交的结果不进入资产库。
 func CompleteTaskWithAsset(taskId int, asset *model.Asset) error {
 	return completeTask(taskId, func(tx *gorm.DB, t *model.GenerationTask) error {
 		if err := asset.InsertTx(tx); err != nil {
@@ -970,9 +993,26 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 	if err != nil {
 		return err
 	}
+	var usage *model.TaskUsage
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if model.StorageTrackingEnabled(tx) {
+			// A partial refund can change the final amount after the first read.
+			var locked model.GenerationTask
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=?", taskId).Take(&locked).Error; err != nil {
+				return err
+			}
+			*t = locked
+		}
 		if err := succeed(tx, t); err != nil {
 			return err
+		}
+		if model.StorageTrackingEnabled(tx) {
+			var settleErr error
+			usage, settleErr = model.SettleUsage(tx, t)
+			if settleErr == nil && usage == nil && t.SkillId > 0 && t.PointsFrozen > 0 {
+				usage, settleErr = model.SettleLegacySkill(tx, t, setting.GetGrowthConfig().SkillAuthorShare)
+			}
+			return settleErr
 		}
 		// 团队成员月度已用额度（API.md 10.5）：和任务离开进行中同时生效，额度校验才不会有空窗
 		if t.PayerId > 0 && t.PayerId != t.UserId && t.PointsFrozen > 0 {
@@ -990,7 +1030,11 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 		TrackOnce(t.UserId, model.TrackEventFirstVideo, map[string]any{"task_no": t.TaskNo, "model": t.Model})
 	}
 	// 技能作者分成（API.md 8.3）：结算成功后按实际扣分记账
-	RecordSkillRevenue(t)
+	if usage != nil && usage.Share > 0 {
+		Track(usage.AuthorId, "skill_revenue", map[string]any{"skill_id": usage.SkillId, "task_id": usage.TaskId, "points": usage.Share})
+	} else if !model.StorageTrackingEnabled(model.DB) {
+		RecordSkillRevenue(t)
+	}
 	if t.PointsFrozen > 0 {
 		payer := t.PayerId
 		if payer == 0 {

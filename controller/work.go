@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -126,7 +125,24 @@ func GetPublicWork(c *gin.Context) {
 	common.ApiSuccess(c, w)
 }
 
-// validateWorkSource 做同款来源校验：来源画布必须属于发布者；Skill 必须是官方或自己的；开源必须有来源画布。
+// 旧客户端单传开源表示同时公开过程；显式关闭制作过程也要关闭做同款。
+// nil 在编辑时表示未改动，创建时默认不公开。
+func normalizeWorkSharing(show *bool, open *int) (*bool, *int, string) {
+	if open != nil && *open == 1 {
+		if show != nil && !*show {
+			return nil, nil, "开放做同款需要同时公开制作过程"
+		}
+		enabled := true
+		show = &enabled
+	}
+	if show != nil && !*show && open == nil {
+		disabled := 0
+		open = &disabled
+	}
+	return show, open, ""
+}
+
+// 做同款来源校验：来源画布必须属于发布者，技能必须已公开或属于作者。
 func validateWorkSource(userId, sourceCanvasId, sourceSkillId, openSource int) string {
 	if openSource != 0 && openSource != 1 {
 		return "open_source 只能是 0 或 1"
@@ -141,7 +157,7 @@ func validateWorkSource(userId, sourceCanvasId, sourceSkillId, openSource int) s
 	}
 	if sourceSkillId > 0 {
 		s, err := model.GetSkillById(sourceSkillId)
-		if err != nil || (s.UserId != 0 && s.UserId != userId) {
+		if err != nil || (!s.PublicVisible() && s.UserId != userId) {
 			return "Skill 不存在"
 		}
 	}
@@ -168,7 +184,7 @@ func CloneWork(c *gin.Context) {
 		common.ApiErrorMsg(c, "作者未开放做同款")
 		return
 	}
-	src, err := model.GetUserCanvas(w.UserId, w.SourceCanvasId)
+	src, err := w.CloneSource()
 	if err != nil {
 		common.ApiErrorMsg(c, "来源画布已不可用")
 		return
@@ -201,7 +217,7 @@ func GetWorkClonePreview(c *gin.Context) {
 		common.ApiErrorMsg(c, "作者未开放做同款")
 		return
 	}
-	src, err := model.GetUserCanvas(w.UserId, w.SourceCanvasId)
+	src, err := w.CloneSource()
 	if err != nil {
 		common.ApiErrorMsg(c, "来源画布已不可用")
 		return
@@ -249,14 +265,15 @@ func GetMyLikedWorks(c *gin.Context) {
 func CreateWork(c *gin.Context) {
 	userId := c.GetInt("id")
 	var req struct {
-		Title       string `json:"title"`
-		Description string `json:"description"`
-		AssetId     int    `json:"asset_id"`
-		ProjectId   int    `json:"project_id"`
-		CoverUrl    string `json:"cover_url"`
-		Category    string `json:"category"`
-		CanvasId    int    `json:"canvas_id"`
-		ShowProcess *bool  `json:"show_process"`
+		Title        string  `json:"title"`
+		Description  string  `json:"description"`
+		AssetId      int     `json:"asset_id"`
+		ProjectId    int     `json:"project_id"`
+		CoverUrl     *string `json:"cover_url"`
+		CoverAssetId int     `json:"cover_asset_id"`
+		Category     string  `json:"category"`
+		CanvasId     int     `json:"canvas_id"`
+		ShowProcess  *bool   `json:"show_process"`
 		// 做同款
 		SourceCanvasId int  `json:"source_canvas_id"`
 		SourceSkillId  int  `json:"source_skill_id"`
@@ -282,6 +299,10 @@ func CreateWork(c *gin.Context) {
 		respondModelError(c, err, "查询资产失败")
 		return
 	}
+	if asset.TeamId != teamIdOf(c) {
+		common.ApiErrorMsg(c, "请在视频所属空间发布作品")
+		return
+	}
 	if asset.Type != model.AssetTypeVideo {
 		common.ApiErrorMsg(c, "只能发布视频资产")
 		return
@@ -302,9 +323,10 @@ func CreateWork(c *gin.Context) {
 			req.ProjectId = cv.ProjectId
 		}
 	}
-	showProcess := true
-	if req.ShowProcess != nil {
-		showProcess = *req.ShowProcess
+	show, _, msg := normalizeWorkSharing(req.ShowProcess, req.OpenSource)
+	if msg != "" {
+		common.ApiErrorMsg(c, msg)
+		return
 	}
 	openSource := 0
 	if req.OpenSource != nil {
@@ -318,36 +340,42 @@ func CreateWork(c *gin.Context) {
 		common.ApiErrorMsg(c, msg)
 		return
 	}
-	coverUrl := trimLimit(req.CoverUrl, 1000)
+	cover, err := service.ResolveAssetMedia(userId, teamIdOf(c), &req.CoverAssetId, model.AssetTypeImage, req.CoverUrl)
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	coverUrl := ""
+	if cover != nil {
+		coverUrl = trimLimit(*cover, 1000)
+	}
 	if coverUrl == "" {
 		// 没选封面就用视频抽帧（OSS 截帧约 1 秒，抽不到留空由前端用视频首帧）
 		coverUrl = service.EnsureAssetCover(asset)
 	}
 	w := &model.Work{
-		UserId:      userId,
-		ProjectId:   req.ProjectId,
-		AssetId:     asset.Id,
-		Title:       title,
-		Description: trimLimit(req.Description, 1000),
-		CoverUrl:    coverUrl,
-		Category:    trimLimit(req.Category, 50),
-		CanvasId:    req.CanvasId,
-		ShowProcess: showProcess,
-		VideoUrl:    asset.Url,
-		Duration:    asset.Duration,
-		Status:      model.WorkStatusPublished,
+		CoverAssetId: req.CoverAssetId,
+		UserId:       userId,
+		ProjectId:    req.ProjectId,
+		AssetId:      asset.Id,
+		Title:        title,
+		Description:  trimLimit(req.Description, 1000),
+		CoverUrl:     coverUrl,
+		Category:     trimLimit(req.Category, 50),
+		CanvasId:     req.CanvasId,
+		ShowProcess:  show != nil && *show,
+		VideoUrl:     asset.Url,
+		Duration:     asset.Duration,
+		Status:       model.WorkStatusPublished,
 
 		SourceCanvasId: req.SourceCanvasId,
 		SourceSkillId:  req.SourceSkillId,
 		OpenSource:     openSource,
 		Lang:           service.NormalizeWorkLang(req.Lang),
 	}
-	if err := w.Insert(); err != nil {
+	if err := publishWork(w, nil, true); err != nil {
 		respondModelError(c, err, "发布失败")
 		return
-	}
-	if w.CanClone() {
-		go service.SnapshotWorkTemplate(w.Id, w.UserId, w.SourceCanvasId)
 	}
 	service.TrackOnce(w.UserId, model.TrackEventFirstWork, map[string]any{"work_id": w.Id})
 	// 关注的作者发新作品：给粉丝发站内信
@@ -372,12 +400,16 @@ func UpdateMyWork(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Title       *string `json:"title"`
-		Description *string `json:"description"`
-		CoverUrl    *string `json:"cover_url"`
-		Category    *string `json:"category"`
-		Status      *int    `json:"status"`
-		ShowProcess *bool   `json:"show_process"`
+		Title           *string `json:"title"`
+		Description     *string `json:"description"`
+		CoverUrl        *string `json:"cover_url"`
+		CoverAssetId    int     `json:"cover_asset_id"`
+		Category        *string `json:"category"`
+		Status          *int    `json:"status"`
+		ShowProcess     *bool   `json:"show_process"`
+		RefreshSnapshot bool    `json:"refresh_snapshot"`
+		AssetId         *int    `json:"asset_id"`
+		VideoUrl        *string `json:"video_url"`
 		// 做同款
 		SourceCanvasId *int `json:"source_canvas_id"`
 		SourceSkillId  *int `json:"source_skill_id"`
@@ -389,15 +421,23 @@ func UpdateMyWork(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
+	w, err := model.GetUserWork(userId, id)
+	if err != nil {
+		respondModelError(c, err, "查询失败")
+		return
+	}
+	if req.AssetId != nil && *req.AssetId != w.AssetId || req.VideoUrl != nil && *req.VideoUrl != w.VideoUrl {
+		common.ApiErrorMsg(c, "已发布作品不能直接替换成片，请另发作品")
+		return
+	}
+	var msg string
+	req.ShowProcess, req.OpenSource, msg = normalizeWorkSharing(req.ShowProcess, req.OpenSource)
+	if msg != "" {
+		common.ApiErrorMsg(c, msg)
+		return
+	}
 	fields := map[string]any{}
-	snapshotCanvasId := 0
 	if req.SourceCanvasId != nil || req.SourceSkillId != nil || req.OpenSource != nil {
-		// 校验要看合并后的状态：没传的字段取作品当前值
-		w, err := model.GetUserWork(userId, id)
-		if err != nil {
-			respondModelError(c, err, "查询失败")
-			return
-		}
 		sourceCanvasId, sourceSkillId, openSource := w.SourceCanvasId, w.SourceSkillId, w.OpenSource
 		if req.SourceCanvasId != nil {
 			sourceCanvasId = *req.SourceCanvasId
@@ -415,13 +455,12 @@ func UpdateMyWork(c *gin.Context) {
 			sourceCanvasId = w.CanvasId
 			fields["source_canvas_id"] = sourceCanvasId
 		}
-		if msg := validateWorkSource(userId, sourceCanvasId, sourceSkillId, openSource); msg != "" {
-			common.ApiErrorMsg(c, msg)
-			return
-		}
-		// 开源或换了来源画布：重新拍模板快照
-		if openSource == 1 && sourceCanvasId > 0 && (w.OpenSource != 1 || w.SourceCanvasId != sourceCanvasId || w.TemplateMeta == "") {
-			snapshotCanvasId = sourceCanvasId
+		// 旧工程的源画布已消失时仍允许撤销公开。
+		if openSource != 0 && w.OpenSource != 1 || sourceCanvasId != w.SourceCanvasId || sourceSkillId != w.SourceSkillId || (openSource != 0 && openSource != 1) {
+			if msg := validateWorkSource(userId, sourceCanvasId, sourceSkillId, openSource); msg != "" {
+				common.ApiErrorMsg(c, msg)
+				return
+			}
 		}
 	}
 	if req.Title != nil {
@@ -435,17 +474,28 @@ func UpdateMyWork(c *gin.Context) {
 	if req.Description != nil {
 		fields["description"] = trimLimit(*req.Description, 1000)
 	}
-	if req.CoverUrl != nil {
-		cover := trimLimit(*req.CoverUrl, 1000)
+	if !sameAssetSelection(req.CoverAssetId, req.CoverUrl, w.CoverAssetId, w.CoverUrl) {
+		req.CoverUrl, err = service.ResolveAssetMedia(userId, teamIdOf(c), &req.CoverAssetId, model.AssetTypeImage, req.CoverUrl)
+		if err != nil {
+			common.ApiErrorMsg(c, err.Error())
+			return
+		}
+		cover := ""
+		if req.CoverUrl != nil {
+			cover = trimLimit(*req.CoverUrl, 1000)
+		}
 		if cover == "" {
 			// 「用视频首帧」：清空封面时重新抽帧
-			if w, err := model.GetUserWork(userId, id); err == nil && w.AssetId > 0 {
+			if w.AssetId > 0 {
 				if asset, err := model.GetUserAsset(userId, w.AssetId); err == nil {
 					cover = service.EnsureAssetCover(asset)
 				}
 			}
 		}
 		fields["cover_url"] = cover
+		if req.CoverAssetId != 0 || cover != w.CoverUrl {
+			fields["cover_asset_id"] = req.CoverAssetId
+		}
 	}
 	if req.Category != nil {
 		fields["category"] = trimLimit(*req.Category, 50)
@@ -467,11 +517,6 @@ func UpdateMyWork(c *gin.Context) {
 			common.ApiErrorMsg(c, "无效的状态")
 			return
 		}
-		w, err := model.GetUserWork(userId, id)
-		if err != nil {
-			respondModelError(c, err, "查询失败")
-			return
-		}
 		if w.Status == model.WorkStatusRejected {
 			common.ApiErrorMsg(c, "作品已被驳回，无法上架")
 			return
@@ -481,16 +526,13 @@ func UpdateMyWork(c *gin.Context) {
 			fields["published_at"] = common.GetTimestamp()
 		}
 	}
-	if len(fields) == 0 {
+	if len(fields) == 0 && !req.RefreshSnapshot {
 		common.ApiErrorMsg(c, "没有需要更新的字段")
 		return
 	}
-	if err := model.UpdateWorkFields(userId, id, fields); err != nil {
+	if err := publishWork(w, fields, req.RefreshSnapshot); err != nil {
 		respondModelError(c, err, "更新失败")
 		return
-	}
-	if snapshotCanvasId > 0 {
-		go service.SnapshotWorkTemplate(id, userId, snapshotCanvasId)
 	}
 	common.ApiSuccess(c, nil)
 }
@@ -550,58 +592,18 @@ func GetWorkProcess(c *gin.Context) {
 		return
 	}
 	// 开源作品制作过程一律可看，没填制作画布时用来源画布；非开源保持原策略
-	canvasId := w.CanvasId
-	if canvasId == 0 && w.CanClone() {
-		canvasId = w.SourceCanvasId
-	}
+	canvasId := w.ProcessCanvasId()
 	if (!w.ShowProcess && !w.CanClone()) || canvasId == 0 {
 		common.ApiErrorMsg(c, "作者未公开制作过程")
 		return
 	}
-	cv, err := model.GetUserCanvas(w.UserId, canvasId)
+	process, err := readWorkProcess(w)
 	if err != nil {
 		common.ApiErrorMsg(c, "制作过程已不可用")
 		return
 	}
-	var graph struct {
-		Nodes []processGraphNode `json:"nodes"`
-		Edges []struct {
-			Source string `json:"source"`
-			Target string `json:"target"`
-		} `json:"edges"`
-	}
-	if cv.Graph != "" {
-		if err := json.Unmarshal([]byte(cv.Graph), &graph); err != nil {
-			common.ApiErrorMsg(c, "制作过程数据无法解析")
-			return
-		}
-	}
-	// 组内坐标是相对父组的。公开页不挂 parent，必须先换成画布绝对坐标，否则各组的子节点会叠在同一处。
-	nodes := buildWorkProcessNodes(graph.Nodes)
-	assetIDs := make([]int, 0, len(nodes))
-	byNode := make(map[string]int, len(nodes))
-	for _, n := range graph.Nodes {
-		if n.Data.AssetId > 0 && n.Data.Content != "" && n.Data.Kind != "text" && n.Data.Kind != "group" {
-			assetIDs = append(assetIDs, n.Data.AssetId)
-			byNode[n.Id] = n.Data.AssetId
-		}
-	}
-	assets := model.GetUserAssetsByIds(w.UserId, assetIDs)
-	for _, node := range nodes {
-		if asset := assets[byNode[node["id"].(string)]]; asset != nil && node["content"] == asset.Url {
-			if info := processMediaInfo(asset, w.AssetId); len(info) > 0 {
-				node["media"] = info
-			}
-		}
-	}
-	edges := make([]gin.H, 0, len(graph.Edges))
-	for _, e := range graph.Edges {
-		edges = append(edges, gin.H{"source": e.Source, "target": e.Target})
-	}
 	common.ApiSuccess(c, gin.H{
 		"work":   gin.H{"id": w.Id, "title": w.Title, "user_id": w.UserId, "can_clone": w.CanClone()},
-		"canvas": gin.H{"id": cv.Id, "name": cv.Name, "updated_at": cv.UpdatedAt},
-		"nodes":  nodes,
-		"edges":  edges,
+		"canvas": process.Canvas, "nodes": process.Nodes, "edges": process.Edges,
 	})
 }

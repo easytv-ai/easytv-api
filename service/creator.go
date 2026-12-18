@@ -31,7 +31,7 @@ func RecordSkillRevenue(t *model.GenerationTask) {
 		return
 	}
 	s, err := model.GetSkillById(t.SkillId)
-	if err != nil || s.UserId <= 0 || s.ReviewStatus != model.SkillReviewPublished {
+	if err != nil || s.UserId <= 0 || !s.PublicVisible() {
 		return
 	}
 	payer := t.PayerId
@@ -451,7 +451,7 @@ func GetCreatorLeaderboard(period string) []LeaderboardRow {
 	out := make([]LeaderboardRow, 0, len(rows))
 	for _, r := range rows {
 		var skills int64
-		model.DB.Model(&model.Skill{}).Where("user_id = ? AND review_status = ?", r.UserId, model.SkillReviewPublished).Count(&skills)
+		model.DB.Model(&model.Skill{}).Where("user_id = ? AND status = ? AND (review_status = ? OR published_version_id > 0)", r.UserId, model.SkillStatusOn, model.SkillReviewPublished).Count(&skills)
 		out = append(out, LeaderboardRow{UserId: r.UserId, Nickname: maskNickname(names[r.UserId]), Calls: r.Calls, Revenue: int(r.Revenue), Skills: skills})
 	}
 	return out

@@ -196,16 +196,6 @@ func CreateTask(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	// 技能：必须是官方 / 已上架，或自己的技能（分成按此记账）
-	var skill *model.Skill
-	if req.SkillId > 0 {
-		s, err := model.GetSkillById(req.SkillId)
-		if err != nil || !(s.PublicVisible() || s.UserId == userId) {
-			common.ApiErrorMsg(c, "技能不存在或未上架")
-			return
-		}
-		skill = s
-	}
 	req.Type = strings.TrimSpace(req.Type)
 	req.Model = trimLimit(req.Model, 100)
 	if !model.IsValidTaskType(req.Type) {
@@ -270,6 +260,15 @@ func CreateTask(c *gin.Context) {
 		return
 	}
 
+	// 团队共享给任务实际所在团队，不能仅凭工作区请求头读取。
+	var skill *model.Skill
+	if req.SkillId > 0 {
+		skill, err = model.GetSkillById(req.SkillId)
+		if err != nil || !skill.CanUse(model.DB, userId, teamId) {
+			common.ApiErrorMsg(c, "技能不存在或未上架")
+			return
+		}
+	}
 	// 输入素材必须属于当前用户，或是任务所在团队空间的资产
 	if len(req.Inputs) > 20 {
 		common.ApiErrorMsg(c, "输入素材过多")
@@ -363,6 +362,9 @@ func CreateTask(c *gin.Context) {
 		Inputs:    inputsJSON,
 		Lang:      lang,
 	}
+	if skill != nil {
+		task.SkillPins = model.TaskSkillPins(skill)
+	}
 	service.MarkReroll(task, req.RerollReason)
 	launchTask(c, task, provider)
 }
@@ -445,6 +447,7 @@ func RetryMyTask(c *gin.Context) {
 		CanvasId:  src.CanvasId,
 		NodeId:    src.NodeId,
 		SkillId:   src.SkillId,
+		SkillPins: src.SkillPins,
 		Type:      src.Type,
 		Provider:  provider.Name(),
 		Model:     src.Model,

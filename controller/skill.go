@@ -50,10 +50,11 @@ func GetPublicSkill(c *gin.Context) {
 		return
 	}
 	s, err := model.GetSkillById(id)
-	if err != nil || s.Status != model.SkillStatusOn {
+	if err != nil || !s.PublicVisible() {
 		common.ApiErrorMsg(c, model.ErrNotFound.Error())
 		return
 	}
+	s.PublicView()
 	model.IncreaseSkillUses(id)
 	s.Uses++
 	if uid := c.GetInt("id"); uid > 0 {
@@ -77,11 +78,15 @@ func GetMySkill(c *gin.Context) {
 	}
 	// 别人的私有技能：只有同团队且已共享才可读（API.md 10.10）
 	if s.UserId != 0 && s.UserId != userId {
-		if s.Shared != 1 || s.TeamId == 0 || s.TeamId != service.TeamIdOf(userId) {
+		if !s.SharedInTeam(model.DB, service.TeamIdOf(userId)) {
 			common.ApiErrorMsg(c, model.ErrNotFound.Error())
 			return
 		}
 		s.TeamShared = true
+	}
+	if err := model.AttachSkillVersions([]*model.Skill{s}, userId); err != nil {
+		respondModelError(c, err, "读取技能版本失败")
+		return
 	}
 	s.Favorited = model.IsSkillFavorited(userId, id)
 	common.ApiSuccess(c, s.WithGraph())
@@ -143,14 +148,17 @@ func GetMySkills(c *gin.Context) {
 }
 
 type userSkillPayload struct {
+	SaveAsDraft bool `json:"save_as_draft"`
 	// CanvasId 从画布存为 Skill：把该画布的 graph（去敏）作为模板；传 0 表示清除模板
-	CanvasId    *int    `json:"canvas_id"`
-	Title       *string `json:"title"`
-	Description *string `json:"description"`
-	Category    *string `json:"category"`
-	CoverUrl    *string `json:"cover_url"`
-	VideoUrl    *string `json:"video_url"`
-	Prompt      *string `json:"prompt"`
+	CanvasId     *int    `json:"canvas_id"`
+	Title        *string `json:"title"`
+	Description  *string `json:"description"`
+	Category     *string `json:"category"`
+	CoverUrl     *string `json:"cover_url"`
+	VideoUrl     *string `json:"video_url"`
+	CoverAssetId int     `json:"cover_asset_id"`
+	VideoAssetId int     `json:"video_asset_id"`
+	Prompt       *string `json:"prompt"`
 	// Guide 技能指令（Markdown）。只注入文本任务。
 	Guide        *string `json:"guide"`
 	OutputFormat *string `json:"output_format"`
@@ -159,6 +167,35 @@ type userSkillPayload struct {
 	Output       *string `json:"output"`
 	// Shared 共享给团队（API.md 10.10）；用户不在团队时置 true 会报错
 	Shared *bool `json:"shared"`
+}
+
+// 不重新认领历史地址。编辑未触及的媒体字段时，沿用已有绑定即可。
+func sameAssetSelection(id int, url *string, existingId int, existingURL string) bool {
+	return (id == 0 || id == existingId) && (url == nil || *url == existingURL)
+}
+
+func (p *userSkillPayload) resolveMedia(userId, teamId int, current *model.Skill) error {
+	if current != nil {
+		if sameAssetSelection(p.CoverAssetId, p.CoverUrl, current.CoverAssetId, current.CoverUrl) {
+			p.CoverAssetId = 0
+			p.CoverUrl = nil
+		}
+		if sameAssetSelection(p.VideoAssetId, p.VideoUrl, current.VideoAssetId, current.VideoUrl) {
+			p.VideoAssetId = 0
+			p.VideoUrl = nil
+		}
+	}
+	var err error
+	if p.CoverAssetId != 0 || p.CoverUrl != nil {
+		p.CoverUrl, err = service.ResolveAssetMedia(userId, teamId, &p.CoverAssetId, model.AssetTypeImage, p.CoverUrl)
+		if err != nil {
+			return err
+		}
+	}
+	if p.VideoAssetId != 0 || p.VideoUrl != nil {
+		p.VideoUrl, err = service.ResolveAssetMedia(userId, teamId, &p.VideoAssetId, model.AssetTypeVideo, p.VideoUrl)
+	}
+	return err
 }
 
 func (p *userSkillPayload) fields() (map[string]any, string) {
@@ -177,9 +214,11 @@ func (p *userSkillPayload) fields() (map[string]any, string) {
 		f["category"] = trimLimit(*p.Category, 50)
 	}
 	if p.CoverUrl != nil {
+		f["cover_asset_id"] = p.CoverAssetId
 		f["cover_url"] = trimLimit(*p.CoverUrl, 1000)
 	}
 	if p.VideoUrl != nil {
+		f["video_asset_id"] = p.VideoAssetId
 		f["video_url"] = trimLimit(*p.VideoUrl, 1000)
 	}
 	if p.Prompt != nil {
@@ -271,6 +310,10 @@ func CreateMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, "请填写技能名称")
 		return
 	}
+	if err := req.resolveMedia(userId, teamIdOf(c), nil); err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
 	f, msg := req.fields()
 	if msg != "" {
 		common.ApiErrorMsg(c, msg)
@@ -297,6 +340,8 @@ func CreateMySkill(c *gin.Context) {
 		}
 	}
 	s := &model.Skill{
+		CoverAssetId: req.CoverAssetId,
+		VideoAssetId: req.VideoAssetId,
 		UserId:       userId,
 		Title:        str("title"),
 		Description:  str("description"),
@@ -382,6 +427,23 @@ func ImportMySkill(c *gin.Context) {
 	common.ApiSuccess(c, draft)
 }
 
+func editableSkill(c *gin.Context, id int, saveAsDraft bool) *model.Skill {
+	s, err := model.GetUserSkill(c.GetInt("id"), id)
+	if err != nil {
+		respondModelError(c, err, "查询失败")
+		return nil
+	}
+	if !s.Editable() && !saveAsDraft {
+		common.ApiErrorMsg(c, "请先撤回审核或下架技能，再编辑或删除")
+		return nil
+	}
+	if err := model.AttachSkillVersions([]*model.Skill{s}, s.UserId); err != nil {
+		respondModelError(c, err, "读取技能版本失败")
+		return nil
+	}
+	return s
+}
+
 // UpdateMySkill 修改私有 Skill（PUT /user/skill/:id）。
 func UpdateMySkill(c *gin.Context) {
 	id := paramInt(c, "id")
@@ -392,6 +454,14 @@ func UpdateMySkill(c *gin.Context) {
 	var req userSkillPayload
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
+		return
+	}
+	s := editableSkill(c, id, req.SaveAsDraft)
+	if s == nil {
+		return
+	}
+	if err := req.resolveMedia(c.GetInt("id"), teamIdOf(c), s); err != nil {
+		common.ApiErrorMsg(c, err.Error())
 		return
 	}
 	f, msg := req.fields()
@@ -411,8 +481,8 @@ func UpdateMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, "没有需要更新的字段")
 		return
 	}
-	if err := model.UpdateUserSkillFields(c.GetInt("id"), id, f); err != nil {
-		respondModelError(c, err, "更新失败")
+	if err := model.SaveSkillDraft(s, f); err != nil {
+		respondSkillTransitionError(c, err)
 		return
 	}
 	common.ApiSuccess(c, nil)
@@ -423,6 +493,9 @@ func DeleteMySkill(c *gin.Context) {
 	id := paramInt(c, "id")
 	if id == 0 {
 		common.ApiErrorMsg(c, "无效的 Skill ID")
+		return
+	}
+	if editableSkill(c, id, false) == nil {
 		return
 	}
 	if err := model.DeleteUserSkill(c.GetInt("id"), id); err != nil {

@@ -142,17 +142,16 @@ func buildTemplateMeta(nodes []templateNode, models map[string]nodeModel) *Templ
 	return meta
 }
 
-// SnapshotWorkTemplate 作品开源时给来源画布拍快照（失败静默，预览会退回实时统计）。
-func SnapshotWorkTemplate(workId, authorId, sourceCanvasId int) {
-	if sourceCanvasId <= 0 {
+// SnapshotWorkTemplate 用事务内固定的画布统计定价。迟到的统计不可覆盖新快照。
+func SnapshotWorkTemplate(workId, snapshotId int, cv *model.Canvas) {
+	if cv == nil || snapshotId <= 0 {
 		return
 	}
-	cv, err := model.GetUserCanvas(authorId, sourceCanvasId)
+	b, err := json.Marshal(BuildTemplateMeta(cv))
 	if err != nil {
 		return
 	}
-	b, _ := json.Marshal(BuildTemplateMeta(cv))
-	model.DB.Model(&model.Work{}).Where("id = ?", workId).Update("template_meta", string(b))
+	model.DB.Model(&model.Work{}).Where("id = ? AND snapshot_id = ?", workId, snapshotId).Update("template_meta", string(b))
 }
 
 // ClonePreviewModel 预览里的一个模型：快照时的信息 + 现在的状态。
@@ -190,10 +189,29 @@ var referenceUrlFields = map[string]string{
 	"voiceUrl": "音色参考", "castUrl": "角色参考", "setUrl": "场景参考",
 }
 
-// BuildClonePreview 基于来源画布与快照生成预览；viewerId 用于按会员价估算（未登录按标准价）。
+// 复制模板中没有任务或主体 ID。预览只合并冻结时保存的估价和主体提示。
+func previewModels(src *model.Canvas, nodes []templateNode) (map[string]nodeModel, map[string]model.WorkCloneHint) {
+	models := templateNodeModels(src, nodes)
+	var hints map[string]model.WorkCloneHint
+	if src.CloneHints != "" && json.Unmarshal([]byte(src.CloneHints), &hints) == nil {
+		for _, n := range nodes {
+			h, ok := hints[n.Id]
+			if !ok || h.Model == "" || h.Type == "" {
+				continue
+			}
+			if kind, _ := n.Data["kind"].(string); nodeTaskType(kind) == "" {
+				continue
+			}
+			models[n.Id] = nodeModel{Type: h.Type, Model: h.Model, Params: h.Params}
+		}
+	}
+	return models, hints
+}
+
+// BuildClonePreview 使用当前有效定价；冻结的模板只读取快照白名单信息。
 func BuildClonePreview(w *model.Work, src *model.Canvas, viewerId int) *ClonePreview {
 	nodes := parseTemplateNodes(src.Graph)
-	nodeModels := templateNodeModels(src, nodes)
+	nodeModels, hints := previewModels(src, nodes)
 	current := buildTemplateMeta(nodes, nodeModels)
 	var snap TemplateMeta
 	hasSnap := w.TemplateMeta != "" && json.Unmarshal([]byte(w.TemplateMeta), &snap) == nil
@@ -259,7 +277,7 @@ func BuildClonePreview(w *model.Work, src *model.Canvas, viewerId int) *ClonePre
 		if items, ok := n.Data["refItems"].([]any); ok && len(items) > 0 {
 			fields = append(fields, fmt.Sprintf("%d 张手动参考图", len(items)))
 		}
-		if ids, ok := n.Data["subjectIds"].([]any); ok && len(ids) > 0 {
+		if ids, _ := n.Data["subjectIds"].([]any); len(ids) > 0 || hints[n.Id].HasSubjects {
 			p.SubjectNodes++
 			fields = append(fields, "主体引用")
 		}

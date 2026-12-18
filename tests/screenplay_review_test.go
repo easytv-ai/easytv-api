@@ -93,11 +93,17 @@ func TestScreenplayBuildSync(t *testing.T) {
 	var plan model.Plan
 	_ = json.Unmarshal([]byte(reviewPlanRaw), &plan)
 	_ = plan.Normalize(30)
+	plan.Shots[0].Prompt = "上一稿的镜头提示词"
 	graph := service.BuildPlanGraph(&plan, service.BuildModels{Image: "img", Video: "vid", Audio: "aud"})
 	expectAuthUser(mock)
 	mock.ExpectQuery("SELECT .* FROM `screenplay`").WillReturnRows(screenplayRow(2, 1))
 	mock.ExpectQuery("SELECT .* FROM `canvas`").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "project_id", "name", "graph", "version"}).AddRow(29, 1, 5, "真相", graph, 3))
 	mock.ExpectBegin()
+	// 同步改稿前锁定画布，并检查是否有依赖旧画布的已发布作品。
+	mock.ExpectQuery("SELECT .* FROM `canvas` WHERE .*id=.*user_id=.*FOR UPDATE").WithArgs(29, 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "version", "name", "graph"}).AddRow(29, 1, 3, "真相", graph))
+	mock.ExpectQuery("SELECT .* FROM `work` WHERE .*user_id=.*status=.*snapshot_id.*show_process.*open_source.*source_canvas_id.*ORDER BY id FOR UPDATE").
+		WithArgs(1, model.WorkStatusPublished, 29, 29, 29).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectExec("UPDATE `canvas` SET").WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), 29, 1, 3).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	mock.ExpectBegin()

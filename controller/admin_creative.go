@@ -153,7 +153,8 @@ func AdminSetProjectStatus(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Status int `json:"status"`
+		Status    int   `json:"status"`
+		CanvasIDs []int `json:"canvas_ids"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -161,13 +162,8 @@ func AdminSetProjectStatus(c *gin.Context) {
 	}
 	switch req.Status {
 	case 1:
-		if err := model.AdminRestoreProject(id); err != nil {
-			respondModelError(c, err, "更新失败")
-			return
-		}
-		if graphs, err := model.CanvasGraphsByProject(id, 0, false); err == nil {
-			service.RestoreCanvasGraphs(graphs)
-		}
+		restoreSelectedProject(c, 0, id, req.CanvasIDs)
+		return
 	case 2:
 		graphs, err := model.CanvasGraphsByProject(id, 0, false)
 		if err != nil {
@@ -186,25 +182,14 @@ func AdminSetProjectStatus(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
-// AdminDeleteProject 物理删除（DELETE /admin/project/:id）。
+// AdminDeleteProject 保留旧接口，保护期拒绝物理删除。
 func AdminDeleteProject(c *gin.Context) {
 	id := paramInt(c, "id")
 	if id == 0 {
 		common.ApiErrorMsg(c, "无效的项目 ID")
 		return
 	}
-	graphs, err := model.CanvasGraphsByProject(id, 0, true)
-	if err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	if err := model.AdminDeleteProject(id); err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	service.ReleaseCanvasGraphs(graphs)
-	common.SysLog(fmt.Sprintf("admin %d hard-deleted project %d", c.GetInt("id"), id))
-	common.ApiSuccess(c, nil)
+	respondModelError(c, model.ErrPurgePaused, "删除失败")
 }
 
 // ----- 画布 -----
@@ -281,24 +266,14 @@ func AdminSetCanvasStatus(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
-// AdminDeleteCanvas 物理删除（DELETE /admin/canvas/:id）。
+// AdminDeleteCanvas 保留旧接口，保护期拒绝物理删除。
 func AdminDeleteCanvas(c *gin.Context) {
 	id := paramInt(c, "id")
 	if id == 0 {
 		common.ApiErrorMsg(c, "无效的画布 ID")
 		return
 	}
-	graph, err := model.CanvasGraphById(id, true)
-	if err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	if err := model.AdminDeleteCanvas(id); err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	service.ReleaseCanvasGraphs([]model.CanvasGraph{*graph})
-	common.ApiSuccess(c, nil)
+	respondModelError(c, model.ErrPurgePaused, "删除失败")
 }
 
 // ----- 资产 -----
@@ -364,7 +339,7 @@ func AdminSetAssetStatus(c *gin.Context) {
 	var err error
 	switch req.Status {
 	case 1:
-		err = model.AdminRestoreAsset(id)
+		err = service.RestoreLibraryAsset(0, 0, id, true)
 	case 2:
 		err = model.AdminTrashAsset(id)
 	default:
@@ -378,24 +353,14 @@ func AdminSetAssetStatus(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
-// AdminDeleteAsset 物理删除并清理文件（DELETE /admin/asset/:id）。
+// AdminDeleteAsset 保留旧接口，保护期拒绝物理删除。
 func AdminDeleteAsset(c *gin.Context) {
 	id := paramInt(c, "id")
 	if id == 0 {
 		common.ApiErrorMsg(c, "无效的资产 ID")
 		return
 	}
-	asset, err := model.GetAssetByIdUnscoped(id)
-	if err != nil {
-		respondModelError(c, err, "查询失败")
-		return
-	}
-	if err := model.AdminDeleteAsset(id); err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	service.RemoveStored(asset.StorageKey)
-	common.ApiSuccess(c, nil)
+	respondModelError(c, model.ErrPurgePaused, "删除失败")
 }
 
 // ----- 任务 -----
@@ -471,6 +436,8 @@ func AdminUpdateWork(c *gin.Context) {
 		Description *string `json:"description"`
 		Category    *string `json:"category"`
 		CoverUrl    *string `json:"cover_url"`
+		AssetId     *int    `json:"asset_id"`
+		VideoUrl    *string `json:"video_url"`
 		Featured    *int    `json:"featured"`
 		SortOrder   *int    `json:"sort_order"`
 	}
@@ -493,8 +460,22 @@ func AdminUpdateWork(c *gin.Context) {
 	if req.Category != nil {
 		fields["category"] = trimLimit(*req.Category, 50)
 	}
-	if req.CoverUrl != nil {
-		fields["cover_url"] = trimLimit(*req.CoverUrl, 1000)
+	var coverWork *model.Work
+	if req.CoverUrl != nil || req.AssetId != nil || req.VideoUrl != nil {
+		current, err := model.GetWorkById(id)
+		if err != nil {
+			respondModelError(c, err, "查询作品失败")
+			return
+		}
+		if req.AssetId != nil && *req.AssetId != current.AssetId || req.VideoUrl != nil && *req.VideoUrl != current.VideoUrl {
+			common.ApiErrorMsg(c, "已发布作品不能直接替换成片，请另发作品")
+			return
+		}
+		if req.CoverUrl != nil && trimLimit(*req.CoverUrl, 1000) != current.CoverUrl {
+			fields["cover_url"] = trimLimit(*req.CoverUrl, 1000)
+			fields["cover_asset_id"] = 0
+			coverWork = current
+		}
 	}
 	if req.Featured != nil {
 		if *req.Featured != 0 && *req.Featured != 1 {
@@ -510,7 +491,13 @@ func AdminUpdateWork(c *gin.Context) {
 		common.ApiErrorMsg(c, "没有需要更新的字段")
 		return
 	}
-	if err := model.AdminUpdateWork(id, fields); err != nil {
+	var updateErr error
+	if coverWork != nil {
+		updateErr = publishWork(coverWork, fields, false)
+	} else {
+		updateErr = model.AdminUpdateWork(id, fields)
+	}
+	if err := updateErr; err != nil {
 		respondModelError(c, err, "更新失败")
 		return
 	}
@@ -690,6 +677,12 @@ func AdminGetSkills(c *gin.Context) {
 		return
 	}
 	model.AttachSkillAuthors(list)
+	for _, s := range list {
+		if s.UserId > 0 && s.ReviewStatus == model.SkillReviewPending {
+			s.ReviewToken = s.SubmissionToken()
+			s.WithGraph()
+		}
+	}
 	pagedResponse(c, list, total)
 }
 
@@ -862,6 +855,10 @@ func AdminUpdateSkill(c *gin.Context) {
 	}
 	// 私有 Skill（user_id > 0）后台只能下架：不允许编辑内容、不允许重新上架
 	if s.UserId > 0 {
+		if s.PublicVisible() || s.ReviewStatus == model.SkillReviewPending {
+			common.ApiErrorMsg(c, "请刷新后通过技能审核操作处理线上或待审版本")
+			return
+		}
 		if len(fields) != 1 {
 			common.ApiErrorMsg(c, "私有 Skill 不允许编辑内容，只能下架")
 			return
@@ -875,6 +872,13 @@ func AdminUpdateSkill(c *gin.Context) {
 			common.ApiErrorMsg(c, "私有 Skill 不允许重新上架")
 			return
 		}
+		fields["review_status"] = model.SkillReviewPrivate
+		if err := model.CloseSkillReview(s, fields, true); err != nil {
+			respondSkillTransitionError(c, err)
+			return
+		}
+		common.ApiSuccess(c, nil)
+		return
 	}
 	if err := model.UpdateSkillFields(id, fields); err != nil {
 		respondModelError(c, err, "更新失败")

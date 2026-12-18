@@ -39,12 +39,14 @@ guide 要具体到别人换一批同类素材也能做出同款。不要提这�
 
 // SkillDraft 蒸馏 / 导入得到的预填，还不落库；前端打开编辑器让用户改完再保存。
 type SkillDraft struct {
-	Title       string `json:"title"`
-	Description string `json:"description"`
-	Category    string `json:"category"`
-	Guide       string `json:"guide"`
-	CoverUrl    string `json:"cover_url,omitempty"`
-	VideoUrl    string `json:"video_url,omitempty"`
+	Title        string `json:"title"`
+	Description  string `json:"description"`
+	Category     string `json:"category"`
+	Guide        string `json:"guide"`
+	CoverUrl     string `json:"cover_url,omitempty"`
+	VideoUrl     string `json:"video_url,omitempty"`
+	CoverAssetId int    `json:"cover_asset_id,omitempty"`
+	VideoAssetId int    `json:"video_asset_id,omitempty"`
 }
 
 type skillVisionChatter interface {
@@ -103,6 +105,9 @@ func DistillSkillFromVideos(ctx context.Context, userId, teamId int, assetIds, f
 		if err != nil {
 			return nil, err
 		}
+		if src.TeamId != teamId {
+			return nil, errors.New("请先将参考视频引入当前空间")
+		}
 		if src.Type != model.AssetTypeVideo {
 			return nil, fmt.Errorf("「%s」不是视频", src.Name)
 		}
@@ -122,13 +127,19 @@ func DistillSkillFromVideos(ctx context.Context, userId, teamId int, assetIds, f
 	if len(frames) == 0 {
 		return nil, errors.New("这些视频抽不出画面")
 	}
+	// 外部传入的帧只能借用，不能把可读取等同于本任务有权清理。
 	defer func() {
+		if len(frameIds) != 0 {
+			return
+		}
+		var temporary []*model.Asset
 		for _, a := range frames {
 			if keepCover != nil && a.Id == keepCover.Id {
 				continue
 			}
-			discardMediaAssets([]*model.Asset{a})
+			temporary = append(temporary, a)
 		}
+		discardMediaAssets(temporary)
 	}()
 
 	cats := skillCategoryList()
@@ -143,8 +154,10 @@ func DistillSkillFromVideos(ctx context.Context, userId, teamId int, assetIds, f
 	draft.Category = matchSkillCategory(draft.Category, cats)
 	if keepCover != nil {
 		draft.CoverUrl = keepCover.Url
+		draft.CoverAssetId = keepCover.Id
 	}
 	draft.VideoUrl = videos[0].Url
+	draft.VideoAssetId = videos[0].Id
 	if points > 0 {
 		bizNo := fmt.Sprintf("skill-distill-%d-%d", userId, common.GetTimestamp())
 		if err := model.DB.Transaction(func(tx *gorm.DB) error {
@@ -186,6 +199,9 @@ func loadDistillFrames(userId, teamId int, frameIds []int) ([]*model.Asset, erro
 		src, err := ResolveOwnedAsset(userId, teamId, id)
 		if err != nil {
 			return nil, err
+		}
+		if src.TeamId != teamId {
+			return nil, errors.New("请先将抽帧图片引入当前空间")
 		}
 		if src.Type != model.AssetTypeImage {
 			return nil, fmt.Errorf("「%s」不是抽帧图片", src.Name)

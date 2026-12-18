@@ -54,7 +54,7 @@ func AdminUpload(c *gin.Context) {
 		return
 	}
 	defer src.Close()
-	url, err := service.DefaultStorage.Save(service.NewStorageKey(filename), src)
+	url, err := service.SaveStorageObject(service.NewStorageKey(filename), src)
 	if err != nil {
 		common.SysError("admin upload save failed: " + err.Error())
 		common.ApiErrorMsg(c, "文件保存失败")
