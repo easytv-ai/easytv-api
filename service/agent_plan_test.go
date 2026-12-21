@@ -514,6 +514,22 @@ func TestAgentViralImageRules(t *testing.T) {
 	}
 }
 
+func TestAgentProductSetRules(t *testing.T) {
+	prompt := BuildAgentPrompt(AgentPromptInput{
+		Question:   "商品套图\n套图内容：商品主图、细节特写\n每套图片数量：4",
+		SkillTitle: "商品套图",
+		SkillGuide: "先交套图清单，等用户点头再写每张提示词",
+	})
+	for _, want := range []string{"【商品套图】", "image_slots", "每套图片数量", "商品名称", "商品主图", "细节特写", "使用场景", "卖点说明", "规格参数", "不要编数字", "待填", "参考图是商品实物", "不要先写文本节点", "跟随参考图"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("missing %s", want)
+		}
+	}
+	if strings.Contains(BuildAgentPrompt(AgentPromptInput{Question: "画一只猫"}), "【商品套图】") {
+		t.Fatal("ordinary question should not get product set rules")
+	}
+}
+
 func TestAgentViralVideoRules(t *testing.T) {
 	prompt := BuildAgentPrompt(AgentPromptInput{
 		Question:   "爆款视频复刻\n复刻方向：高度复刻",

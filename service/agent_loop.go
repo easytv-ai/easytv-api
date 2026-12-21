@@ -744,7 +744,7 @@ func loadAgentSkills(userId, teamId int, ids []int) (title, guide, pins string, 
 	return strings.Join(titles, "、"), clipRunes(strings.Join(guides, "\n\n"), 8000), model.TaskSkillPins(skills...), nil
 }
 
-// agentMaxImages 规划模型一次能看到的上传图。爆款图复刻最多 5 张商品图加 1 张复刻图。
+// agentMaxImages 规划模型一次能看到的上传图。爆款图复刻最多 5 张商品图加 1 张复刻图；商品套图最多 5 张商品图。
 const agentMaxImages = 6
 
 // loadAgentImages 校验本轮附带的图片。最多 agentMaxImages 张，必须是本人的图片。
@@ -804,7 +804,7 @@ func NewAgentTask(userId int, cv *model.Canvas, req AgentRequest) (*model.Genera
 		return nil, nil, errors.New("无效的成片分类")
 	}
 	limit := assistMaxQuestion
-	if category == "短剧" {
+	if category == "短剧" || category == "商业广告" {
 		limit = 6000
 	}
 	if len([]rune(question)) > limit {

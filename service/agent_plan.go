@@ -811,7 +811,7 @@ func agentPinnedModelText(image, video string) string {
 	return strings.Join(lines, "\n")
 }
 
-// dropAgentSourceSlots 商品图和复刻图是用户原图。清掉生成字段，报价里也不再算它们。
+// dropAgentSourceSlots 商品图和复刻图是用户原图。清掉生成字段，报价里也不再算它们。商品套图的商品图同样走这里。
 func dropAgentSourceSlots(plan *AgentPlan) {
 	if plan == nil || len(plan.ImageSlots) == 0 {
 		return
@@ -881,6 +881,34 @@ image_slots 把上传的图放回对应节点：index 是用户图片编号，no
 复刻图上如果有品牌 logo，而用户没有另外上传 logo：这一轮不要出图。changes 给 []，ask 写成 {"question":"参考图上有品牌 logo，要换成你的吗？","options":["我来上传 logo","不上传，成片不要 logo"]}。用户选上传后，下一轮用 {"ask":{"kind":"image","question":"请上传你的 logo"}} 收图，收到后再搭图，把这张放进 logo 节点并连到复刻结果，成片 logo 只用这一张，放在复刻图 logo 的位置。用户选不上传，或已经说过不要 logo：成片不要出现任何 logo，也不要留下复刻图上的原品牌标志。已经问过就不要再问。
 失败的成片还有三种：一张没有标题和版式的商品棚拍；海报还是复刻图里的原商品；高度复刻只换了瓶子，标题或背景仍是原商品主题（苹果汁海报换成柠檬茶后，标题还写苹果、背景还是苹果）。底部两块被合成一条，也算失败。
 画面比例：用户给了具体比例就用那个；用户写跟随复刻图时，按复刻图的宽高比就近选 21:9、16:9、9:16、4:3、3:4、1:1。写在复刻结果的 params.ratio。`
+}
+
+// agentProductSetRules 商品套图的出图规则。写在技能手册之后，两边冲突时以这里为准。
+func agentProductSetRules(title, question string) string {
+	if !strings.Contains(title+"\n"+question, "商品套图") {
+		return ""
+	}
+	return `【商品套图】这一段覆盖技能手册里相反的说法。
+用户已经上传了商品图，并在表单里定好了商品名称、套图内容、每套图片数量、平台、画面比例、图中文字语言、视觉风格、卖点和补充要求。这些都不要再问，也不要先交套图清单等用户点头。
+图片顺序写在用户要求里，从 1 开始，和你看到的图片顺序一致，全部是商品图。
+用一个 apply_graph，不要先写文本节点，不要根据文字重画一件新商品。
+图里只有两类图片节点：
+- 每个商品图一个节点，label 用「商品图」。prompt 写「原图」，model 用当前图片模型。
+- 套图结果节点。label 必须用套图内容里的名字：商品主图、细节特写、使用场景、卖点说明、规格参数。同一种要出多张时，后面加空格和序号，例如「商品主图 2」。只有这些结果节点会被生成。
+出图张数等于用户写的「每套图片数量」。按勾选的套图内容分配：数量不少于勾选种类时，每种至少一张，多出来的在已选种类里换构图再出；数量少于勾选种类时，按商品主图、细节特写、使用场景、卖点说明、规格参数的顺序取前面几种。不要出没勾选的种类。
+用 edges 把每一张商品图都连到每一个套图结果。edges 里商品图按上传顺序排。
+reference_nodes 给 []。商品图已经用连线送进结果节点，不要再绑一次。
+image_slots 把上传的图放回对应商品图节点：index 是用户图片编号，node 是商品图节点 id。不要给套图结果写 image_slots。
+每个套图结果的 prompt 开头写：「参考图是商品实物。商品的外形、颜色、材质、包装比例、logo 和包装上的字必须与商品图一致，不能换成另一件商品，也不能改款。参考图顺序以这句话为准。」
+接着按商品图逐项写看得见的细节：形状、颜色、材质、盖子或膏体切面、包装上的字。不要只写「外观与参考图一致」。
+商品主图：商品完整居中，占画面主体。简洁商业时用干净棚拍或白底，不要道具堆砌；突出优惠信息时可以留利益点文字位，文字只用用户写过的商品名称和卖点原话。
+细节特写：拍商品图上真实存在的局部，材质、接口、膏体、缝线、瓶盖，不要编造商品图里没有的结构。
+使用场景：商品出现在一个真实使用环境里，只留一个生活道具，商品仍然清楚可辨。
+卖点说明：画面讲用户写过的卖点，图中文字用用户选定的语言，需要商品名时用表单里的商品名称。没有卖点就只展示商品，不要编功效。
+规格参数：标题用商品名称。用户给了尺寸或参数就写上；没给就在画面上标「待填」，不要编数字。
+视觉风格写「简洁商业」时，不要促销贴纸、爆炸贴和折扣角标。写「突出优惠信息」时，利益点用用户原话，没有价格和优惠就不要编。
+画面比例：用户给了具体比例就用那个；用户写跟随参考图时，按第一张商品图的宽高比就近选 21:9、16:9、9:16、4:3、3:4、1:1。写在每个套图结果的 params.ratio。
+失败的成片：商品被改款或换了一件；结果图像商品图的简单裁切却冒充场景或细节；规格图编了尺寸；先出文本再按文字重画导致商品不像。`
 }
 
 // agentViralVideoRules 爆款视频复刻的提问和出片规则。写在技能手册之后，两边冲突时以这里为准。
@@ -980,6 +1008,9 @@ func BuildAgentPrompt(in AgentPromptInput) string {
 		parts = append(parts, section)
 	}
 	if extra := agentViralImageRules(in.SkillTitle, in.Question); extra != "" {
+		parts = append(parts, extra)
+	}
+	if extra := agentProductSetRules(in.SkillTitle, in.Question); extra != "" {
 		parts = append(parts, extra)
 	}
 	if extra := agentViralVideoRules(in.SkillTitle, in.Question); extra != "" {
