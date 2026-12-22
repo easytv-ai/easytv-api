@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -59,31 +60,42 @@ func TestCanvasSaveLeavesProjectNameAlone(t *testing.T) {
 		t.Run(tc.title, func(t *testing.T) {
 			m := publicationMock(t)
 			expectCanvasNameAccess(m, tc.actor)
+			if tc.actor != 2 {
+				m.ExpectQuery("SELECT .* FROM .user. WHERE id IN ").WithArgs(tc.actor).
+					WillReturnRows(sqlmock.NewRows([]string{"id", "nickname"}).AddRow(tc.actor, "编辑者"))
+			}
 			m.ExpectBegin()
 			expectCanvasNamePublicationCheck(m)
 			m.ExpectExec("UPDATE .canvas. SET .graph.=.*,.name.=.*,.updated_at.=.*,.version.=version . 1 WHERE ").
 				WithArgs(model.EmptyCanvasGraph, tc.name, sqlmock.AnyArg(), 22, 2, 4).
 				WillReturnResult(sqlmock.NewResult(0, 1))
+			m.ExpectQuery("SELECT .* FROM .canvas_version. WHERE ").WithArgs(22, "auto").
+				WillReturnRows(sqlmock.NewRows([]string{"id"}))
+			m.ExpectExec("INSERT INTO .canvas_version.").WillReturnResult(sqlmock.NewResult(1, 1))
+			m.ExpectQuery("SELECT .* FROM .canvas_version. WHERE ").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 			m.ExpectCommit()
 			m.ExpectBegin()
 			m.ExpectExec("UPDATE .project. SET .updated_at.=. WHERE id = ").
 				WithArgs(sqlmock.AnyArg(), 9).WillReturnResult(sqlmock.NewResult(0, 1))
 			m.ExpectCommit()
-			if tc.actor != 2 {
-				m.ExpectQuery("SELECT .* FROM .user. WHERE id IN ").WithArgs(tc.actor).
-					WillReturnRows(sqlmock.NewRows([]string{"id", "nickname"}).AddRow(tc.actor, "编辑者"))
-			}
-			m.ExpectQuery("SELECT .* FROM .canvas_version. WHERE ").WithArgs(22, "auto").
-				WillReturnRows(sqlmock.NewRows([]string{"id"}))
-			m.ExpectBegin()
-			m.ExpectExec("INSERT INTO .canvas_version.").WillReturnResult(sqlmock.NewResult(1, 1))
-			m.ExpectCommit()
-			m.ExpectQuery("SELECT .* FROM .canvas_version. WHERE ").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 			body := `{"version":4,"name":"` + tc.name + `","graph":` + model.EmptyCanvasGraph + `}`
 			if got := saveCanvasNameResponse(tc.actor, body); !strings.Contains(got, `"success":true`) {
 				t.Fatal(got)
 			}
 		})
+	}
+}
+
+func TestCanvasSaveRollbackOnMissingHistory(t *testing.T) {
+	m := publicationMock(t)
+	expectCanvasNameAccess(m, 2)
+	m.ExpectBegin()
+	expectCanvasNamePublicationCheck(m)
+	m.ExpectExec("UPDATE .canvas. SET .*").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("INSERT INTO .canvas_version.").WillReturnError(errors.New("version insert unavailable"))
+	m.ExpectRollback()
+	if got := saveCanvasNameResponse(2, `{"version":4,"snapshot":true,"graph":`+model.EmptyCanvasGraph+`}`); !strings.Contains(got, `"success":false`) {
+		t.Fatal(got)
 	}
 }
 

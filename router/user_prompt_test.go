@@ -108,10 +108,7 @@ func TestPersonalPromptImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
-	mock.ExpectQuery("SELECT .* FROM `membership`").WithArgs(8).WillReturnRows(sqlmock.NewRows([]string{"id"}))
-	mock.ExpectQuery("SELECT .*SUM.* FROM `asset`").WithArgs(8).WillReturnRows(sqlmock.NewRows([]string{"size"}).AddRow(0))
-	mock.ExpectQuery("SELECT .*SUM.*image_bytes.* FROM `user_prompt` WHERE user_id").WithArgs(8).
-		WillReturnRows(sqlmock.NewRows([]string{"bytes"}).AddRow(0))
+	// 保存个人配图不再查询套餐、资产或历史占用。
 	mock.ExpectBegin()
 	mock.ExpectExec("INSERT INTO `user_prompt`").WithArgs(8, "t", "c", "", "摄影", "", "", sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), nil).
 		WillReturnResult(sqlmock.NewResult(42, 1))

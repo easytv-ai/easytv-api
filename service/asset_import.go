@@ -36,6 +36,9 @@ type AssetImportResult struct {
 //   - copy：自己的个人素材进入当前团队，或当前团队素材进入个人空间
 //   - missing：已删除 / 无权
 func assetImportDecision(a *model.Asset, userId, teamId, memberTeamId int) string {
+	if a != nil && a.SourceRemoveReason == "expired" {
+		return AssetImportMissing
+	}
 	if a == nil || a.DeletedAt.Valid || userId <= 0 || teamId < 0 ||
 		(teamId > 0 && teamId != memberTeamId) || (a.TeamId > 0 && a.TeamId != memberTeamId) {
 		return AssetImportMissing

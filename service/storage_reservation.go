@@ -17,8 +17,7 @@ import (
 
 const uploadReservationTTL = 30 * time.Minute
 
-var errStorageCheck = errors.New("核验存储额度失败，请稍后重试")
-var ErrStorageFull = errors.New("云存储空间不足")
+var errStorageCheck = errors.New("核验上传请求失败，请稍后重试")
 var errUploadExpired = errors.New("上传预占已失效，请重新上传")
 
 // UploadReservation 上传文件期间不持有数据库锁。失败释放只针对本次尝试，
@@ -56,6 +55,9 @@ func uploadReservationRow(asset *model.Asset, key string, source io.ReadSeeker) 
 			row.RequestHash = uploadDigest(fmt.Sprintf("project:%d:%d:%s", asset.UserId, asset.ProjectId, key))
 		}
 		row.PayloadHash = uploadDigest(fmt.Sprintf("%d:%d:%q:%q:%q:%x", asset.ProjectId, n, asset.Name, asset.Mime, asset.Source, hash.Sum(nil)))
+		if asset.LibraryCategory != "" {
+			row.PayloadHash = uploadDigest(row.PayloadHash + ":library:" + asset.LibraryCategory)
+		}
 		if asset.Purpose != "" {
 			row.PayloadHash = uploadDigest(row.PayloadHash + ":" + asset.Purpose)
 		}
@@ -69,17 +71,17 @@ func ReserveUpload(asset *model.Asset, key string, source io.ReadSeeker) (*Uploa
 		return nil, nil, errStorageCheck
 	}
 	if !model.StorageTrackingEnabled(model.DB) {
-		return &UploadReservation{}, nil, checkAssetStorage(model.DB, QuotaFor(asset.UserId, asset.TeamId), asset.UserId, asset.TeamId, asset.Size, asset.InternalStorage(), common.GetTimestamp())
+		return &UploadReservation{}, nil, nil
 	}
 	row, err := uploadReservationRow(asset, key, source)
 	if err != nil {
 		return nil, nil, err
 	}
-	q := QuotaFor(asset.UserId, asset.TeamId)
+
 	var existing *model.Asset
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
 		var e error
-		existing, e = reserveUploadTx(tx, q, row)
+		existing, e = reserveUploadTx(tx, row)
 		return e
 	})
 	if err != nil {
@@ -137,8 +139,7 @@ func lockUploadTarget(tx *gorm.DB, row *model.StorageReservation) error {
 	return nil
 }
 
-// 个人和团队的用量可能覆盖同一成员，统一按主键顺序锁住全部涉及的用户。
-// 先取得行锁再读用量，避免等待锁期间读到旧快照。
+// 仅串行化同一上传者的请求，跨空间共享短时防滥用窗口。
 func lockUploadScope(tx *gorm.DB, row *model.StorageReservation, ids []int) error {
 	if err := lockUploadTarget(tx, row); err != nil {
 		return err
@@ -156,8 +157,8 @@ func lockUploadScope(tx *gorm.DB, row *model.StorageReservation, ids []int) erro
 	return errStorageCheck
 }
 
-func reserveUploadTx(tx *gorm.DB, q Quota, row *model.StorageReservation) (*model.Asset, error) {
-	if err := lockUploadScope(tx, row, q.userIds); err != nil {
+func reserveUploadTx(tx *gorm.DB, row *model.StorageReservation) (*model.Asset, error) {
+	if err := lockUploadScope(tx, row, []int{row.UserId}); err != nil {
 		return nil, err
 	}
 	now := common.GetTimestamp()
@@ -176,7 +177,7 @@ func reserveUploadTx(tx *gorm.DB, q Quota, row *model.StorageReservation) (*mode
 		switch previous.State {
 		case model.ReservationCommitted:
 			var asset model.Asset
-			if err := tx.Where("id = ? AND user_id = ? AND team_id = ?", previous.AssetId, row.UserId, row.TeamId).Take(&asset).Error; err != nil || asset.ProjectId != row.ProjectId {
+			if err := tx.Where("id = ? AND user_id = ? AND team_id = ?", previous.AssetId, row.UserId, row.TeamId).Take(&asset).Error; err != nil || asset.ProjectId != row.ProjectId || asset.SourceRemoveReason == "expired" {
 				return nil, errors.New("本次上传已完成，原素材当前不可用")
 			}
 			return &asset, nil
@@ -189,7 +190,7 @@ func reserveUploadTx(tx *gorm.DB, q Quota, row *model.StorageReservation) (*mode
 			return nil, errStorageCheck
 		}
 	}
-	if err := checkAssetStorage(tx, q, row.UserId, row.TeamId, row.Bytes, row.Internal, now); err != nil {
+	if err := checkUploadBurst(tx, row.UserId, row.Bytes, now); err != nil {
 		return nil, err
 	}
 	row.ExpiresAt = now + int64(uploadReservationTTL/time.Second)
@@ -206,18 +207,26 @@ func reserveUploadTx(tx *gorm.DB, q Quota, row *model.StorageReservation) (*mode
 	return nil, nil
 }
 
-// SetLibraryCategory 先锁定同一批额度所有者，再以行锁下的实际分类核对新增用量。
+// 限制短时上传流量，释放预占或切换用途不会绕过窗口。已保存的历史文件不计入。
+func checkUploadBurst(tx *gorm.DB, userID int, size, now int64) error {
+	limit := int64(common.GetEnvOrDefault("UPLOAD_BURST_MB", 2048)) << 20
+	var recent int64
+	if err := tx.Model(&model.StorageReservation{}).Where("user_id = ? AND updated_at > ?", userID, now-300).Select("COALESCE(SUM(bytes),0)").Scan(&recent).Error; err != nil || recent < 0 {
+		return errStorageCheck
+	}
+	if size <= 0 || size > limit-recent {
+		return errors.New("短时间内上传量过大，请稍后重试")
+	}
+	return nil
+}
+
 func SetLibraryCategory(userID, teamID, id int, previous, category string) error {
-	q := QuotaFor(userID, teamID)
 	return model.DB.Transaction(func(tx *gorm.DB) error {
-		if err := lockUploadScope(tx, &model.StorageReservation{UserId: userID, TeamId: teamID}, q.userIds); err != nil {
-			return err
-		}
 		return model.SetLibraryCategoryTx(tx, userID, teamID, id, previous, category, func(size int64) error {
 			if size <= 0 {
 				return errStorageCheck
 			}
-			return checkStorageWithHolds(tx, q, userID, teamID, size, common.GetTimestamp())
+			return nil
 		})
 	})
 }
@@ -249,10 +258,10 @@ func restoreAsset(userID, teamID, id int, admin, temporaryOnly bool) error {
 		}
 		return err
 	}
-	quota := QuotaFor(a.UserId, a.TeamId)
+
 	return model.DB.Transaction(func(tx *gorm.DB) error {
 		scope := model.StorageReservation{UserId: a.UserId, TeamId: a.TeamId}
-		if err := lockUploadScope(tx, &scope, quota.userIds); err != nil {
+		if err := lockUploadScope(tx, &scope, []int{a.UserId}); err != nil {
 			return err
 		}
 		var locked model.Asset
@@ -269,14 +278,9 @@ func restoreAsset(userID, teamID, id int, admin, temporaryOnly bool) error {
 		if temporaryOnly && !locked.IsTemporaryMedia() {
 			return model.ErrNotFound
 		}
-		if locked.Size != 0 {
-			if err = checkAssetStorage(tx, quota, a.UserId, a.TeamId, locked.Size, locked.InternalStorage(), common.GetTimestamp()); err != nil {
-				return err
-			}
-		}
 		updates := map[string]any{"deleted_at": nil, "media_purge_proof": nil, "media_reviewed_at": nil, "storage_check": nil, "storage_checked_at": nil, "storage_retry_at": nil}
 		if locked.RecycleAfter > 0 || locked.MediaReviewedAt > 0 || locked.IsAuxiliary() {
-			updates["recycle_after"] = common.GetTimestamp() + model.MediaRetentionSeconds
+			updates["recycle_after"] = common.GetTimestamp() + int64(model.CurrentRetentionPolicy().MediaDays)*86400
 		}
 		return tx.Unscoped().Model(&locked).Updates(updates).Error
 	})

@@ -330,11 +330,9 @@ func TestReviewSyncScreenplayCanvas(t *testing.T) {
 	mock.ExpectQuery("SELECT .* FROM .work. WHERE .*user_id=.*status=.*snapshot_id.*show_process.*open_source.*source_canvas_id.*ORDER BY id FOR UPDATE").
 		WithArgs(8, model.WorkStatusPublished, 29, 29, 29).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectExec("UPDATE `canvas` SET").WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), 29, 8, 3).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
-	mock.ExpectBegin()
 	mock.ExpectExec("INSERT INTO `canvas_version`").WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectCommit()
 	mock.ExpectQuery("SELECT `id` FROM `canvas_version`").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectCommit()
 	mock.ExpectBegin()
 	mock.ExpectExec("UPDATE `project` SET").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()

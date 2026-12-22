@@ -35,9 +35,9 @@ func TestAssetLabRemovedSources(t *testing.T) {
 		must(a.InsertTx(tx))
 		return a.Id
 	}
-	list := func(source string, fav bool, want ...int) {
+	list := func(source string, want ...int) {
 		t.Helper()
-		rows, total, err := GetAssets(AssetFilter{UserId: uid, Space: true, Source: source, Favorite: fav}, &common.PageInfo{Page: 1, PageSize: 100})
+		rows, total, err := GetAssets(AssetFilter{UserId: uid, Space: true, Source: source}, &common.PageInfo{Page: 1, PageSize: 100})
 		must(err)
 		var got []int
 		for _, row := range rows {
@@ -45,36 +45,35 @@ func TestAssetLabRemovedSources(t *testing.T) {
 		}
 		slices.Sort(got)
 		if total != int64(len(want)) || !slices.Equal(got, want) {
-			t.Fatalf("source=%q favorite=%v got %v, want %v", source, fav, got, want)
+			t.Fatalf("source=%q got %v, want %v", source, got, want)
 		}
 	}
 	linked, saved, orphan := add(AssetSourceGenerated), add(AssetSourceGenerated), add(AssetSourceCompose)
 	upload := add(AssetSourceUpload)
-	must(tx.Create(&AssetFavorite{UserId: uid, AssetId: linked}).Error)
 	must(SetLibraryCategoryTx(tx, uid, 0, linked, "", "scene", nil))
 	graph := fmt.Sprintf(`{"nodes":[{"id":"n1","data":{"kind":"image","assetId":%d}}],"edges":[]}`, linked)
 	cv := Canvas{UserId: uid, Graph: graph}
-	list(AssetSourceGenerated, false, linked, saved, orphan)
+	list(AssetSourceGenerated, linked, saved, orphan)
 	result, err := RemoveAssetRecords(uid, 0, AssetSourceGenerated, []int{orphan, linked, upload, saved})
 	must(err)
 	if !slices.Equal(result.Removed, []int{orphan, linked, saved}) || !slices.Equal(result.Missing, []int{upload}) {
 		t.Fatalf("scope or ordering changed: %+v", result)
 	}
-	list(AssetSourceGenerated, false)
-	list(AssetSourceCompose, false)
-	list(AssetSourceUpload, false, upload)
-	list(AssetLibrary, false, linked)
-	list("", true, linked)
+	list(AssetSourceGenerated)
+	list(AssetSourceCompose)
+	list(AssetSourceUpload, upload)
+	list(AssetLibrary, linked)
+	list("", linked)
 	_, err = RemoveAssetRecords(uid, 0, AssetLibrary, []int{linked})
 	must(err)
-	list("", true)
+	list("")
 	// 两个入口都移除后仍可将同一 ID 绑定到新的画布。
 	must(tx.Create(&cv).Error)
-	list(AssetLibrary, false)
+	list(AssetLibrary)
 	// 从画布重新收录不应恢复历史。已收录项、刚移除项均不能进入清理。
 	must(SetLibraryCategoryTx(tx, uid, 0, saved, "", "scene", nil))
-	list(AssetSourceGenerated, false)
-	list(AssetLibrary, false, saved)
+	list(AssetSourceGenerated)
+	list(AssetLibrary, saved)
 	ids := []int{linked, saved, orphan}
 	purge := func() *AssetPurgeResult {
 		t.Helper()

@@ -53,7 +53,6 @@ func historicalFileUsage(tx *gorm.DB, key string, mediaID int, review bool) (boo
 		number = strconv.Itoa(mediaID)
 		pattern = legacyIDPattern([]string{number})
 		cols["asset"] += " id"
-		cols["asset_favorite"] = "asset_id"
 		cols["asset_grant"] = "asset_id from_asset_id"
 		cols["generation_batch"] += " output_asset_id"
 		cols["shot_review"] = "asset_id"

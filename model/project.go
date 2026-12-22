@@ -20,13 +20,15 @@ type Project struct {
 	Name        string `json:"name" gorm:"type:varchar(100);comment:项目名"`
 	Description string `json:"description" gorm:"type:varchar(500);default:'';comment:描述"`
 	// SourceWorkId 做同款复制出来的项目记来源作品。0 表示不是从作品复制来的。不进项目接口。
-	SourceWorkId int            `json:"-" gorm:"index;default:0;comment:做同款来源作品 ID，0 表示不是从作品复制来的项目"`
-	CoverUrl     string         `json:"cover_url" gorm:"type:varchar(500);default:'';comment:封面地址"`
-	Status       int            `json:"status" gorm:"default:1;comment:状态：1=正常"`
-	CreatedAt    int64          `json:"created_at" gorm:"bigint;comment:创建时间（Unix 秒）"`
-	UpdatedAt    int64          `json:"updated_at" gorm:"bigint;comment:更新时间（Unix 秒）"`
-	DeletedAt    gorm.DeletedAt `json:"deleted_at" gorm:"index;comment:回收站时间"`
-	TrashBatch   string         `json:"-" gorm:"type:char(32);comment:项目级联移除批次"`
+	SourceWorkId   int            `json:"-" gorm:"index;default:0;comment:做同款来源作品 ID，0 表示不是从作品复制来的项目"`
+	CoverUrl       string         `json:"cover_url" gorm:"type:varchar(500);default:'';comment:封面地址"`
+	Status         int            `json:"status" gorm:"default:1;comment:状态：1=正常"`
+	CreatedAt      int64          `json:"created_at" gorm:"bigint;comment:创建时间（Unix 秒）"`
+	UpdatedAt      int64          `json:"updated_at" gorm:"bigint;comment:更新时间（Unix 秒）"`
+	DeletedAt      gorm.DeletedAt `json:"deleted_at" gorm:"index;comment:回收站时间"`
+	TrashBatch     string         `json:"-" gorm:"type:char(32);comment:项目级联移除批次"`
+	TrashPolicy    int            `json:"-" gorm:"default:0;index;comment:本次回收适用的自动清理版本，0 为不自动处理"`
+	TrashExpiresAt int64          `json:"trash_expires_at,omitempty" gorm:"default:0;index;comment:入回收站时承诺的最早自动处理时间"`
 
 	// CanvasId 列表附带：该项目最近更新的画布 id（非表字段）
 	CanvasId int `json:"canvas_id" gorm:"-"`
@@ -357,6 +359,14 @@ func RestoreProjectSelection(owner, id int, ids []int) (ProjectRecovery, error) 
 
 // userId=0 仅允许管理端调用。保留 GORM Delete 回调中的旧作品保护。
 func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) error {
+	var deadline int64
+	if trash {
+		policy, err := ReadRetentionPolicy()
+		if err != nil {
+			return err
+		}
+		deadline = common.GetTimestamp() + int64(policy.ProjectDays)*daySeconds
+	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		project := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id)
 		canvases := tx.Model(&Canvas{}).Where("project_id = ?", id)
@@ -373,7 +383,7 @@ func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) erro
 		}
 		if trash {
 			batch := common.GetRandomString(32)
-			if err := tx.Model(&p).Update("trash_batch", batch).Error; err != nil {
+			if err := tx.Model(&p).Updates(map[string]any{"trash_batch": batch, "trash_policy": projectTrashPolicy, "trash_expires_at": deadline}).Error; err != nil {
 				return err
 			}
 			if err := tx.Delete(&p).Error; err != nil {
@@ -403,7 +413,7 @@ func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) erro
 			old = old.Where("trash_batch = ?", p.TrashBatch)
 		}
 		if err := tx.Unscoped().Model(&Project{}).Where("id = ?", p.Id).
-			Updates(map[string]any{"deleted_at": nil, "trash_batch": ""}).Error; err != nil {
+			Updates(map[string]any{"deleted_at": nil, "trash_batch": "", "trash_policy": 0, "trash_expires_at": 0}).Error; err != nil {
 			return err
 		}
 		res := old.Updates(canvasRestoreFields())

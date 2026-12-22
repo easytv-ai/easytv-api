@@ -136,7 +136,7 @@ func ImportedAssetIds(tx *gorm.DB, userId, teamId int, origins []int) (map[int]i
 		return existing, nil
 	}
 	query := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "import_from", "source_removed_at").
-		Where("source = ? AND import_from IN ? AND team_id = ?", AssetSourceImport, origins, teamId)
+		Where("source = ? AND import_from IN ? AND team_id = ? AND COALESCE(source_remove_reason, '') <> 'expired'", AssetSourceImport, origins, teamId)
 	if teamId == 0 {
 		query = query.Where("user_id = ?", userId)
 	}

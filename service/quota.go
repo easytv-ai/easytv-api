@@ -5,23 +5,16 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
-	"gorm.io/gorm"
 )
 
-// ===== 套餐额度：并发路数与云存储（API.md 6.9）=====
-//
-// 额度以「付费主体」为准：创作版按用户本人；团队版按团队共享（并发 = 计划并发 × 席位，存储 = 计划存储 × 席位），
-// 团队全体成员的进行中任务与资产一起计入。未开通会员用免费额度（FREE_CONCURRENT / FREE_STORAGE_GB）。
-// 付费主体按请求空间定（API.md 20）：个人空间是本人，团队空间是团队 owner。
-
+// 个人并发按本人计算，团队按付费主体的套餐并发和席位共享。
 // Quota 生效的额度。
 type Quota struct {
-	PlanName     string `json:"plan_name"`
-	Edition      string `json:"edition"`
-	Seats        int    `json:"seats"`
-	IsMember     bool   `json:"is_member"`
-	Concurrent   int    `json:"concurrent"`
-	StorageBytes int64  `json:"storage_bytes"`
+	PlanName   string `json:"plan_name"`
+	Edition    string `json:"edition"`
+	Seats      int    `json:"seats"`
+	IsMember   bool   `json:"is_member"`
+	Concurrent int    `json:"concurrent"`
 	// Scope self / team：用量按哪一组用户统计
 	Scope   string `json:"scope"`
 	userIds []int
@@ -29,19 +22,17 @@ type Quota struct {
 
 // Usage 当前用量。
 type Usage struct {
-	ActiveTasks  int64 `json:"active_tasks"`
-	StorageBytes int64 `json:"storage_bytes"`
+	ActiveTasks int64 `json:"active_tasks"`
 }
 
 func freeQuota(userId int) Quota {
 	return Quota{
-		PlanName:     "",
-		Edition:      "free",
-		Seats:        1,
-		Concurrent:   common.GetEnvOrDefault("FREE_CONCURRENT", 1),
-		StorageBytes: int64(common.GetEnvOrDefault("FREE_STORAGE_GB", 2)) * 1024 * 1024 * 1024,
-		Scope:        "self",
-		userIds:      []int{userId},
+		PlanName:   "",
+		Edition:    "free",
+		Seats:      1,
+		Concurrent: common.GetEnvOrDefault("FREE_CONCURRENT", 1),
+		Scope:      "self",
+		userIds:    []int{userId},
 	}
 }
 
@@ -72,9 +63,9 @@ func QuotaFor(userId, teamId int) Quota {
 		Scope:    "self",
 		userIds:  []int{userId},
 	}
-	concurrent, storageGb := 1, 0
+	concurrent := 1
 	if err == nil && plan != nil {
-		concurrent, storageGb = plan.Concurrent, plan.StorageGb
+		concurrent = plan.Concurrent
 	}
 	if q.Seats <= 0 {
 		q.Seats = 1
@@ -83,16 +74,11 @@ func QuotaFor(userId, teamId int) Quota {
 		q.Scope = "team"
 		q.userIds = teamUserIds(payer, userId)
 		q.Concurrent = concurrent * q.Seats
-		q.StorageBytes = int64(storageGb) * int64(q.Seats) * 1024 * 1024 * 1024
 	} else {
 		q.Concurrent = concurrent
-		q.StorageBytes = int64(storageGb) * 1024 * 1024 * 1024
 	}
 	if q.Concurrent <= 0 {
 		q.Concurrent = 1
-	}
-	if q.StorageBytes <= 0 {
-		q.StorageBytes = freeQuota(userId).StorageBytes
 	}
 	return q
 }
@@ -124,8 +110,7 @@ func teamUserIds(ownerId, fallback int) []int {
 // UsageFor 按额度范围统计用量。
 func UsageFor(q Quota) Usage {
 	return Usage{
-		ActiveTasks:  model.CountActiveTasks(q.userIds),
-		StorageBytes: model.SumAssetSize(q.userIds),
+		ActiveTasks: model.CountActiveTasks(q.userIds),
 	}
 }
 
@@ -157,71 +142,6 @@ func CheckConcurrency(userId, teamId int) error {
 	return nil
 }
 
-// CheckStorage 上传前校验云存储额度（团队空间按团队 owner 的套餐与全队用量）。
-func CheckStorage(userId, teamId int, addBytes int64) error {
-	q := QuotaFor(userId, teamId)
-	return checkStorageWithHolds(model.DB, q, userId, teamId, addBytes, common.GetTimestamp())
-}
-
-// 加工及业务附件独立限额，按上传者合并所有空间，不能靠切换用途或并发预占绕过。
-func checkAssetStorage(tx *gorm.DB, q Quota, userID, teamID int, size int64, internal bool, now int64) error {
-	if !internal {
-		return checkStorageWithHolds(tx, q, userID, teamID, size, now)
-	}
-	limit := int64(common.GetEnvOrDefault("INTERNAL_UPLOAD_GB", 10)) << 30
-	var used, held int64
-	if err := tx.Model(&model.Asset{}).Scopes(model.InternalAssets).Where("user_id = ?", userID).
-		Select("COALESCE(SUM(size),0)").Scan(&used).Error; err != nil || used < 0 {
-		return errStorageCheck
-	}
-	if model.StorageTrackingEnabled(tx) {
-		if err := tx.Model(&model.StorageReservation{}).Where("user_id = ? AND internal = 1 AND state = ? AND expires_at > ?", userID, model.ReservationHeld, now).
-			Select("COALESCE(SUM(bytes),0)").Scan(&held).Error; err != nil || held < 0 {
-			return errStorageCheck
-		}
-	}
-	if size < 0 || limit <= 0 || used > limit || held > limit-used || size > limit-used-held {
-		return fmt.Errorf("加工素材和业务附件已达到独立容量上限，请稍后重试")
-	}
-	return nil
-}
-
-func checkStorageWithHolds(tx *gorm.DB, q Quota, userId, teamId int, addBytes, now int64) error {
-	var used int64
-	if err := tx.Model(&model.Asset{}).Scopes(model.BillableAssets).Select("COALESCE(SUM(size), 0)").Where("user_id IN ?", q.userIds).Scan(&used).Error; err != nil || used < 0 {
-		return errStorageCheck
-	}
-	// 个人提示词配图不属于资产库，也不计入团队空间的用量。
-	if teamId == 0 {
-		var privateBytes int64
-		if err := tx.Model(&model.UserPrompt{}).Where("user_id = ?", userId).Select("COALESCE(SUM(image_bytes), 0)").Scan(&privateBytes).Error; err != nil || privateBytes < 0 {
-			return fmt.Errorf("查询个人图片用量失败")
-		}
-		used += privateBytes
-	}
-	if model.StorageTrackingEnabled(tx) {
-		held, err := model.ReservedStorageBytes(tx, q.userIds, now)
-		if err != nil || held < 0 {
-			return errStorageCheck
-		}
-		used += held
-	}
-	if used < 0 || addBytes < 0 || used > q.StorageBytes || addBytes > q.StorageBytes-used {
-		return fmt.Errorf("%w（已用 %s / 上限 %s），请清理资产或升级套餐", ErrStorageFull, FormatBytes(used), FormatBytes(q.StorageBytes))
-	}
-	return nil
-}
-
-func storageUsageView(q Quota, used int64) map[string]any {
-	view := map[string]any{"used_bytes": used, "limit_bytes": q.StorageBytes}
-	if model.StorageTrackingEnabled(model.DB) {
-		if held, err := model.ReservedStorageBytes(model.DB, q.userIds, common.GetTimestamp()); err == nil {
-			view["reserved_bytes"] = held
-		}
-	}
-	return view
-}
-
 // FormatBytes 人类可读大小。
 func FormatBytes(n int64) string {
 	const unit = 1024
@@ -240,10 +160,6 @@ func FormatBytes(n int64) string {
 func UsageView(userId, teamId int) map[string]any {
 	q := QuotaFor(userId, teamId)
 	u := UsageFor(q)
-	if teamId == 0 {
-		privateBytes, _ := model.UserPromptImageBytes(userId)
-		u.StorageBytes += privateBytes
-	}
 	return map[string]any{
 		"plan": map[string]any{
 			"name":      q.PlanName,
@@ -253,7 +169,6 @@ func UsageView(userId, teamId int) map[string]any {
 			"scope":     q.Scope,
 		},
 		"concurrent": map[string]any{"used": u.ActiveTasks, "limit": q.Concurrent},
-		"storage":    storageUsageView(q, u.StorageBytes),
 	}
 }
 
@@ -275,34 +190,30 @@ func TeamUsageView(userId int) map[string]any {
 			roles[mem.UserId] = mem.Role
 		}
 	}
-	var totalTasks, totalPoints, totalStorage, totalActive int64
+	var totalTasks, totalPoints, totalActive int64
 	items := make([]map[string]any, 0, len(q.userIds))
 	for _, uid := range q.userIds {
 		r := rows[uid]
 		totalTasks += r.Tasks30d
 		totalPoints += r.Points30d
-		totalStorage += r.StorageBytes
 		totalActive += r.ActiveTasks
 		items = append(items, map[string]any{
-			"user_id":       uid,
-			"nickname":      names[uid],
-			"role":          roles[uid],
-			"tasks_30d":     r.Tasks30d,
-			"points_30d":    r.Points30d,
-			"storage_bytes": r.StorageBytes,
-			"active_tasks":  r.ActiveTasks,
+			"user_id":      uid,
+			"nickname":     names[uid],
+			"role":         roles[uid],
+			"tasks_30d":    r.Tasks30d,
+			"points_30d":   r.Points30d,
+			"active_tasks": r.ActiveTasks,
 		})
 	}
 	return map[string]any{
 		"members": items,
 		"totals": map[string]any{
-			"tasks_30d":     totalTasks,
-			"points_30d":    totalPoints,
-			"storage_bytes": totalStorage,
-			"active_tasks":  totalActive,
+			"tasks_30d":    totalTasks,
+			"points_30d":   totalPoints,
+			"active_tasks": totalActive,
 		},
 		"concurrent":   map[string]any{"used": totalActive, "limit": q.Concurrent},
-		"storage":      storageUsageView(q, totalStorage),
 		"pool_balance": model.GetPointsBalance(nil, quotaPayer(userId, teamId)),
 	}
 }

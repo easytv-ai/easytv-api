@@ -75,6 +75,20 @@ func TestProjectMoveDoesNotMovePrivateLibraryOrImportedAsset(t *testing.T) {
 	}
 }
 
+func TestProjectMoveKeepsCollectedOrExternallyUsedSource(t *testing.T) {
+	for _, category := range []string{"scene", ""} {
+		s := newProjectMoveScan(Project{Id: 5, UserId: 2}, 7)
+		s.activeCanvases = 1
+		s.position = ProjectMoveBlocker{Kind: "canvas", CanvasId: 3}
+		s.document(`{"nodes":[{"data":{"assetId":14}}]}`)
+		s.shared[14] = category == ""
+		s.classify([]Asset{{Id: 14, UserId: 2, ProjectId: 5, LibraryCategory: category, Url: "/upload/x", Size: 50}})
+		if s.CanMove || !s.CanCopyCurrent || s.MovableCount != 0 || !s.copySources[14] || s.Blockers[0].Reason != "shared" {
+			t.Fatalf("source would be lost or not copyable: %+v", s.ProjectMovePlan)
+		}
+	}
+}
+
 func TestProjectMoveHistoryLocationsAreBoundedAndPrivate(t *testing.T) {
 	for _, live := range []bool{false, true} {
 		s := newProjectMoveScan(Project{Id: 5, UserId: 2}, 7)

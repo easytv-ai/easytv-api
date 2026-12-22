@@ -57,6 +57,7 @@ func taskView(t *model.GenerationTask) map[string]any {
 		"progress":        t.Progress,
 		"result_asset_id": t.ResultAssetId,
 		"result_url":      t.ResultUrl,
+		"result_expired":  t.ResultExpired,
 		"result_text":     t.ResultText,
 		"error_msg":       t.ErrorMsg,
 		"points_frozen":   t.PointsFrozen,
@@ -432,6 +433,10 @@ func RetryMyTask(c *gin.Context) {
 		common.ApiErrorMsg(c, "只有失败或已取消的任务可以重试")
 		return
 	}
+	if src.ResultExpired {
+		common.ApiErrorMsg(c, "重试所需的素材已过期，请重新选择输入")
+		return
+	}
 	provider := service.FindProvider(src.Type, src.Model)
 	if provider == nil {
 		common.ApiErrorMsg(c, fmt.Sprintf("模型 %s 暂未接入", src.Model))
@@ -496,6 +501,10 @@ func GetMyTasks(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
+	if err := model.MaskRemovedTaskOutputs(list); err != nil {
+		respondModelError(c, err, "查询任务结果失败")
+		return
+	}
 	views := make([]map[string]any, 0, len(list))
 	for _, t := range list {
 		views = append(views, taskView(t))
@@ -513,6 +522,10 @@ func GetMyTask(c *gin.Context) {
 	t, err := model.GetUserTask(c.GetInt("id"), id)
 	if err != nil {
 		respondModelError(c, err, "查询失败")
+		return
+	}
+	if err := model.MaskRemovedTaskOutputs([]*model.GenerationTask{t}); err != nil {
+		respondModelError(c, err, "查询任务结果失败")
 		return
 	}
 	common.ApiSuccess(c, taskView(t))

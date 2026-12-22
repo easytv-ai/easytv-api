@@ -120,29 +120,38 @@ func GetProjectCanvases(userId, projectId int) (list []*Canvas, err error) {
 }
 
 // SaveCanvasDraft 页面保存常常带上原画布名。只有作者确实改名时才尝试联动项目名。
-func SaveCanvasDraft(actorId int, cv *Canvas, version int, fields map[string]any) (newVersion int, updatedAt int64, err error) {
+func SaveCanvasDraft(actorId int, cv *Canvas, version int, fields map[string]any, source, note string) (newVersion int, updatedAt int64, err error) {
 	name, _ := fields["name"].(string)
-	if cv.ProjectId <= 0 || actorId != cv.UserId || name == "" || name == cv.Name {
-		newVersion, updatedAt, err = saveCanvas(cv.UserId, cv.Id, version, fields, &cv.FrozenWorks)
-		if err == nil {
-			TouchProject(cv.ProjectId)
-		}
-		return
-	}
+	renameProject := cv.ProjectId > 0 && actorId == cv.UserId && name != "" && name != cv.Name
 	// 与项目移动保持相同锁序。只同步仍与原画布同名的单画布项目，避免覆盖
 	// 独立改过的项目名（含仅大小写不同）。画布乐观锁冲突时项目更新一并回滚。
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		projectName := gorm.Expr(`CASE WHEN CAST(name AS BINARY) = ?
+		if renameProject {
+			projectName := gorm.Expr(`CASE WHEN CAST(name AS BINARY) = ?
 			AND NOT EXISTS (SELECT 1 FROM canvas WHERE project_id = ? AND id <> ? AND deleted_at IS NULL)
 			THEN ? ELSE name END`, cv.Name, cv.ProjectId, cv.Id, name)
-		if err := tx.Model(&Project{}).Where("id = ? AND user_id = ?", cv.ProjectId, actorId).
-			Updates(map[string]any{"name": projectName, "updated_at": common.GetTimestamp()}).Error; err != nil {
-			return err
+			if err := tx.Model(&Project{}).Where("id = ? AND user_id = ?", cv.ProjectId, actorId).
+				Updates(map[string]any{"name": projectName, "updated_at": common.GetTimestamp()}).Error; err != nil {
+				return err
+			}
 		}
 		var saveErr error
 		newVersion, updatedAt, saveErr = saveCanvasTx(tx, cv.UserId, cv.Id, version, fields, &cv.FrozenWorks)
-		return saveErr
+		if saveErr != nil {
+			return saveErr
+		}
+		// 主画布、历史版本和两处文件引用同事务提交。版本登记失败时保留原画布。
+		if graph, ok := fields["graph"].(string); ok {
+			if name == "" {
+				name = cv.Name
+			}
+			return snapshotCanvasTx(tx, cv.UserId, cv.Id, newVersion, name, graph, source, note)
+		}
+		return nil
 	})
+	if err == nil && !renameProject {
+		TouchProject(cv.ProjectId)
+	}
 	return
 }
 
@@ -308,7 +317,7 @@ func RestoreCanvas(userId, id int) error {
 		}
 		if cv.ProjectId > 0 {
 			if err := tx.Unscoped().Model(&Project{}).Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", cv.ProjectId, userId).
-				Updates(map[string]any{"deleted_at": nil, "trash_batch": ""}).Error; err != nil {
+				Updates(map[string]any{"deleted_at": nil, "trash_batch": "", "trash_policy": 0, "trash_expires_at": 0}).Error; err != nil {
 				return err
 			}
 		}
@@ -393,7 +402,8 @@ func stripAssetRefs(v any) {
 	switch x := v.(type) {
 	case map[string]any:
 		for k, child := range x {
-			if k == "assetId" || strings.HasSuffix(k, "AssetId") || strings.HasSuffix(k, "AssetIds") {
+			key := strings.ToLower(strings.ReplaceAll(k, "_", ""))
+			if strings.HasSuffix(key, "assetid") || strings.HasSuffix(key, "assetids") || strings.HasSuffix(key, "subjectid") || strings.HasSuffix(key, "subjectids") {
 				delete(x, k)
 				continue
 			}
@@ -458,14 +468,22 @@ func CopyCanvasToUser(userId int, src *Canvas, name, projectDesc string, sourceW
 	if len([]rune(name)) > 96 {
 		name = string([]rune(name)[:96])
 	}
-	p := &Project{UserId: userId, Name: name, Description: projectDesc, SourceWorkId: sourceWorkId}
-	if err := p.Insert(); err != nil {
+	var cv Canvas
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		graph, err := copySharedMedia(tx, userId, src, sourceWorkId)
+		if err != nil {
+			return err
+		}
+		now := common.GetTimestamp()
+		p := &Project{UserId: userId, Name: name, Description: projectDesc, SourceWorkId: sourceWorkId, Status: ProjectStatusNormal, CreatedAt: now, UpdatedAt: now}
+		if err := tx.Create(p).Error; err != nil {
+			return err
+		}
+		cv = Canvas{UserId: userId, ProjectId: p.Id, Name: name, Graph: graph, Version: 1, CreatedAt: now, UpdatedAt: now}
+		return tx.Create(&cv).Error
+	})
+	if err != nil {
 		return nil, err
 	}
-	cv := &Canvas{UserId: userId, ProjectId: p.Id, Name: name, Graph: SanitizeSharedGraph(src.Graph)}
-	if err := cv.Insert(); err != nil {
-		return nil, err
-	}
-	TouchProject(p.Id)
-	return cv, nil
+	return &cv, nil
 }

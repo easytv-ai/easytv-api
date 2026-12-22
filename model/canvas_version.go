@@ -6,6 +6,7 @@ import (
 	"easytv-api/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ===== 画布版本历史（API.md 1.2.1）=====
@@ -41,19 +42,21 @@ func countGraphNodes(graph string) int {
 	return (&Canvas{Graph: graph}).NodeCount()
 }
 
-// SnapshotCanvas 记录一次快照。auto 来源在合并窗口内滚动覆盖最近一条自动快照；超过保留数时删最旧。
-func SnapshotCanvas(userId, canvasId, version int, name, graph, source, note string) error {
+// 调用前已锁定主画布。auto 来源在合并窗口内滚动覆盖最近一条自动快照。
+func snapshotCanvasTx(tx *gorm.DB, userId, canvasId, version int, name, graph, source, note string) error {
 	now := common.GetTimestamp()
 	if source == CanvasVersionSourceAuto {
 		latest := &CanvasVersion{}
-		err := DB.Where("canvas_id = ? AND source = ?", canvasId, CanvasVersionSourceAuto).
+		err := tx.Where("canvas_id = ? AND source = ?", canvasId, CanvasVersionSourceAuto).
 			Order("id desc").First(latest).Error
 		if err == nil && now-latest.CreatedAt < canvasVersionAutoWindow {
 			// 只有它仍是最新一条时才覆盖，避免把手动快照之前的状态改掉
 			var newer int64
-			DB.Model(&CanvasVersion{}).Where("canvas_id = ? AND id > ?", canvasId, latest.Id).Count(&newer)
+			if err := tx.Model(&CanvasVersion{}).Where("canvas_id = ? AND id > ?", canvasId, latest.Id).Count(&newer).Error; err != nil {
+				return err
+			}
 			if newer == 0 {
-				return DB.Model(latest).Updates(map[string]any{
+				return tx.Model(latest).Updates(map[string]any{
 					"version":    version,
 					"name":       name,
 					"graph":      graph,
@@ -76,20 +79,22 @@ func SnapshotCanvas(userId, canvasId, version int, name, graph, source, note str
 		Note:      note,
 		CreatedAt: now,
 	}
-	if err := DB.Create(v).Error; err != nil {
+	if err := tx.Create(v).Error; err != nil {
 		return err
 	}
-	pruneCanvasVersions(canvasId)
-	return nil
+	return pruneCanvasVersions(tx, canvasId)
 }
 
-func pruneCanvasVersions(canvasId int) {
+func pruneCanvasVersions(tx *gorm.DB, canvasId int) error {
 	var ids []int
-	DB.Model(&CanvasVersion{}).Where("canvas_id = ?", canvasId).
-		Order("id desc").Offset(canvasVersionKeep).Limit(200).Pluck("id", &ids)
-	if len(ids) > 0 {
-		DB.Where("id IN ?", ids).Delete(&CanvasVersion{})
+	if err := tx.Model(&CanvasVersion{}).Where("canvas_id = ?", canvasId).
+		Order("id desc").Offset(canvasVersionKeep).Limit(200).Pluck("id", &ids).Error; err != nil {
+		return err
 	}
+	if len(ids) > 0 {
+		return tx.Where("id IN ?", ids).Delete(&CanvasVersion{}).Error
+	}
+	return nil
 }
 
 // GetCanvasVersions 版本列表（不含 graph），最新在前。
@@ -111,18 +116,23 @@ func GetCanvasVersion(userId, canvasId, id int) (*CanvasVersion, error) {
 
 // RestoreCanvasVersion 把画布内容回滚到某个版本：先备份当前状态，再覆盖 graph 并把 version +1。
 func RestoreCanvasVersion(userId, canvasId, id int) (newVersion int, updatedAt int64, err error) {
-	target, err := GetCanvasVersion(userId, canvasId, id)
-	if err != nil {
-		return 0, 0, err
-	}
-	cv, err := GetUserCanvas(userId, canvasId)
-	if err != nil {
-		return 0, 0, err
-	}
-	if err := SnapshotCanvas(userId, canvasId, cv.Version, cv.Name, cv.Graph, CanvasVersionSourceRestore, "恢复前自动备份"); err != nil {
-		return 0, 0, err
-	}
-	newVersion, updatedAt, err = SaveCanvas(userId, canvasId, cv.Version, map[string]any{"graph": target.Graph})
+	var cv Canvas
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		lock := clause.Locking{Strength: "UPDATE"}
+		if err := tx.Clauses(lock).Where("id=? AND user_id=?", canvasId, userId).First(&cv).Error; err != nil {
+			return wrapNotFound(err)
+		}
+		var target CanvasVersion
+		if err := tx.Clauses(lock).Where("id=? AND user_id=? AND canvas_id=?", id, userId, canvasId).First(&target).Error; err != nil {
+			return wrapNotFound(err)
+		}
+		if err := snapshotCanvasTx(tx, userId, canvasId, cv.Version, cv.Name, cv.Graph, CanvasVersionSourceRestore, "恢复前自动备份"); err != nil {
+			return err
+		}
+		var saveErr error
+		newVersion, updatedAt, saveErr = saveCanvasTx(tx, userId, canvasId, cv.Version, map[string]any{"graph": target.Graph}, nil)
+		return saveErr
+	})
 	if err != nil {
 		return 0, 0, err
 	}

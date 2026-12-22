@@ -1,8 +1,6 @@
 package model
 
 import (
-	"time"
-
 	"easytv-api/common"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -22,7 +20,7 @@ func HoldRemovedSources(tx *gorm.DB, ids []int) error {
 		return nil
 	}
 	return tx.Model(&Asset{}).Where("id IN ? AND source_removed_at > 0", ids).
-		Update("recycle_after", gorm.Expr("GREATEST(COALESCE(recycle_after,0), ?)", common.GetTimestamp()+int64(trashRetention/time.Second))).Error
+		Update("recycle_after", gorm.Expr("GREATEST(COALESCE(recycle_after,0), ?)", common.GetTimestamp()+int64(CurrentRetentionPolicy().GraceDays)*daySeconds)).Error
 }
 
 func ValidAssetRemovalScope(scope string) bool {
@@ -33,11 +31,13 @@ func ValidAssetRemovalScope(scope string) bool {
 // 已登记的加工文件沿用自己的期限，旧文件不据此获得回收资格。
 func unlistLibraryFields(now int64) map[string]any {
 	return map[string]any{
-		"library_category": "",
+		"library_category":     "",
+		"last_unreferenced_at": now,
+		"source_expires_at":    gorm.Expr("CASE WHEN retention_policy>0 AND source_removed_at IS NULL THEN GREATEST(COALESCE(source_expires_at,0),?) ELSE source_expires_at END", now+int64(CurrentRetentionPolicy().GraceDays)*daySeconds),
 		"recycle_after": gorm.Expr(`CASE
  WHEN source_removed_at > 0 THEN GREATEST(COALESCE(recycle_after,0), ?)
  WHEN source = 'media' AND recycle_after > 0 THEN ?
- ELSE recycle_after END`, now+int64(trashRetention/time.Second), now+MediaRetentionSeconds),
+ ELSE recycle_after END`, now+int64(CurrentRetentionPolicy().GraceDays)*daySeconds, now+int64(CurrentRetentionPolicy().MediaDays)*daySeconds),
 	}
 }
 
@@ -81,8 +81,10 @@ func RemoveAssetRecords(userID, teamID int, scope string, ids []int) (*AssetRemo
 		fields := unlistLibraryFields(now)
 		if scope != AssetLibrary {
 			fields = map[string]any{
-				"source_removed_at": now,
-				"recycle_after":     gorm.Expr("GREATEST(COALESCE(recycle_after,0), ?)", now+int64(trashRetention/time.Second)),
+				"source_removed_at":    now,
+				"source_remove_reason": "manual",
+				"retention_policy":     gorm.Expr("CASE WHEN retention_policy=? THEN 0 ELSE retention_policy END", legacyAssetWaiting),
+				"recycle_after":        gorm.Expr("GREATEST(COALESCE(recycle_after,0), ?)", now+int64(CurrentRetentionPolicy().GraceDays)*daySeconds),
 			}
 		}
 		update := q.Where("id IN ?", found).Updates(fields)

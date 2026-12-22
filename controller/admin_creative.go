@@ -295,6 +295,11 @@ func AdminGetAssets(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
+	usage, err := model.AdminAssetRetention(c.Request.Context(), list)
+	if err != nil {
+		respondModelError(c, err, "查询素材引用失败")
+		return
+	}
 	ids := make([]int, 0, len(list))
 	for _, a := range list {
 		ids = append(ids, a.UserId)
@@ -303,22 +308,31 @@ func AdminGetAssets(c *gin.Context) {
 	items := make([]gin.H, 0, len(list))
 	for _, a := range list {
 		items = append(items, gin.H{
-			"id":                a.Id,
-			"user_id":           a.UserId,
-			"owner_name":        names[a.UserId],
-			"project_id":        a.ProjectId,
-			"type":              a.Type,
-			"name":              a.Name,
-			"url":               a.Url,
-			"cover_url":         a.CoverUrl,
-			"mime":              a.Mime,
-			"size":              a.Size,
-			"source":            a.Source,
-			"source_removed_at": a.SourceRemovedAt,
-			"library_category":  a.LibraryCategory,
-			"task_id":           a.TaskId,
-			"status":            trashedStatus(a.DeletedAt.Valid),
-			"created_at":        a.CreatedAt,
+			"id":                   a.Id,
+			"user_id":              a.UserId,
+			"owner_name":           names[a.UserId],
+			"team_id":              a.TeamId,
+			"origin_project_id":    a.OriginProjectId,
+			"source_expires_at":    usage[a.Id].ExpiresAt,
+			"trashed_project":      usage[a.Id].TrashedProject,
+			"source_remove_reason": a.SourceRemoveReason,
+			"recycle_after":        a.RecycleAfter,
+			"purpose":              a.Purpose,
+			"references":           usage[a.Id].RefCount,
+			"file_state":           usage[a.Id].FileState,
+			"project_id":           a.ProjectId,
+			"type":                 a.Type,
+			"name":                 a.Name,
+			"url":                  a.Url,
+			"cover_url":            a.CoverUrl,
+			"mime":                 a.Mime,
+			"size":                 a.Size,
+			"source":               a.Source,
+			"source_removed_at":    a.SourceRemovedAt,
+			"library_category":     a.LibraryCategory,
+			"task_id":              a.TaskId,
+			"status":               trashedStatus(a.DeletedAt.Valid),
+			"created_at":           a.CreatedAt,
 		})
 	}
 	pagedResponse(c, items, total)

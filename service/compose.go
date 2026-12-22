@@ -221,16 +221,13 @@ func isFetchableUrl(url string) bool {
 }
 
 // CreateComposeJob 校验并入队。teamId 为合成所在空间（画布项目的团队空间或请求空间，API.md 20）：
-// 决定水印（团队版会员免水印）、存储额度与成片资产的团队归属。
+// 决定水印（团队版会员免水印）与成片资产的团队归属。
 func CreateComposeJob(userId, teamId int, cv *model.Canvas, req ComposeRequest) (*model.ComposeJob, error) {
 	if !MediaProcessingAvailable() {
 		return nil, errors.New("媒体处理服务暂不可用，无法合成")
 	}
 	if DefaultStorage == nil {
 		return nil, errors.New("存储未配置，暂不能合成")
-	}
-	if err := CheckStorage(userId, teamId, 0); err != nil {
-		return nil, err
 	}
 	// 先卡单用户，再卡全局：否则一个用户连点就能占满全局队列，别人一个都排不进来
 	if n := model.CountQueuedComposeJobsByUser(userId); n >= model.ComposeMaxQueuePerUser {

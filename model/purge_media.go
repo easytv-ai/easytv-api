@@ -29,7 +29,7 @@ func markMediaTrash(tx *gorm.DB, userID, teamID int, ids []int) error {
 }
 
 func expiredMedia(tx *gorm.DB, now time.Time) *gorm.DB {
-	cutoff := now.Add(-trashRetention)
+	cutoff := now.Add(-time.Duration(CurrentRetentionPolicy().GraceDays) * 24 * time.Hour)
 	return tx.Where("deleted_at<=? AND media_purge_proof IS NOT NULL AND "+mediaCandidate+
 		" AND (media_reviewed_at IS NULL OR media_reviewed_at<=?) AND media_purge_proof="+mediaFingerprint, cutoff, cutoff.Unix())
 }

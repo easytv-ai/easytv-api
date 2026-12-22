@@ -63,7 +63,6 @@ func main() {
 		{"notification", &model.Notification{}, "user_id = ?"},
 		{"user_notification_pref", &model.UserNotificationPref{}, "user_id = ?"},
 		{"skill_favorite", &model.SkillFavorite{}, "user_id = ?"},
-		{"asset_favorite", &model.AssetFavorite{}, "user_id = ?"},
 		{"skill", &model.Skill{}, "user_id = ?"},
 		{"user_prompt", &model.UserPrompt{}, "user_id = ?"},
 		{"team_member", &model.TeamMember{}, "user_id = ?"},

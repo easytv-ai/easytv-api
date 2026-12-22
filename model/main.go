@@ -87,6 +87,9 @@ func connectDB(migrate, legacy bool) (err error) {
 		common.SysError("failed to migrate database: " + err.Error())
 		return err
 	}
+	if _, err := ReadRetentionPolicy(); err != nil {
+		return err
+	}
 	common.SysLog("database connected and migrated")
 	return RegisterStorageTracking(DB)
 }
@@ -133,8 +136,8 @@ func migrateDB(legacy bool) error {
 		&Canvas{},
 		&CanvasVersion{},
 		&Asset{},
-		&AssetFavorite{},
 		&StorageFile{},
+		&RetentionPolicy{},
 		&StorageFileRef{},
 		&AssetGrant{},
 		&StorageChange{},

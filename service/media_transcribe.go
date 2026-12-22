@@ -135,9 +135,6 @@ func createTranscribeJob(job *model.MediaJob, action *MediaAction, src *model.As
 	if err := CheckConcurrency(job.UserId, job.TeamId); err != nil {
 		return nil, err
 	}
-	if err := CheckStorage(job.UserId, job.TeamId, 0); err != nil {
-		return nil, err
-	}
 	maxQueue, maxPerUser := mediaQueueLimits()
 	if n := model.CountQueuedMediaJobsByUser(job.UserId); int(n) >= maxPerUser {
 		return nil, fmt.Errorf("你已有 %d 个处理任务在排队，等其中一个完成后再提交", n)

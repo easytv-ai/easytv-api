@@ -780,12 +780,10 @@ func SyncScreenplayCanvas(userId int, sp *model.Screenplay, cv *model.Canvas, m 
 		return nil, errors.New("画布数据超过 2MB，无法同步")
 	}
 	if graph != cv.Graph {
-		newVersion, _, err := model.SaveCanvas(cv.UserId, cv.Id, cv.Version, map[string]any{"graph": graph})
+		_, _, err := model.SaveCanvasDraft(userId, cv, cv.Version, map[string]any{"graph": graph}, model.CanvasVersionSourceManual, fmt.Sprintf("同步剧本第 %d 稿", sp.Revision))
 		if err != nil {
 			return nil, err
 		}
-		_ = model.SnapshotCanvas(cv.UserId, cv.Id, newVersion, cv.Name, graph, model.CanvasVersionSourceManual, fmt.Sprintf("同步剧本第 %d 稿", sp.Revision))
-		model.TouchProject(cv.ProjectId)
 	}
 	if err := model.UpdateScreenplayFields(sp.Id, map[string]any{"built_revision": sp.Revision}); err != nil {
 		return nil, err

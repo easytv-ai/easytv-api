@@ -18,6 +18,7 @@ func (s *projectMoveScan) canKeepSubject(row Subject) bool {
 // 直接读业务快照以兼容未建立文件索引的旧项目；可恢复画布、版本及时间线同样要检查。
 // 每批解析完即释放原文；摘要固定查询顺序，不依赖 map 迭代或秒级更新时间。
 func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
+	owners := projectOwners{"project": {s.project.Id: true}}
 	var canvasIDs []int
 	trashed := map[int]bool{}
 	positions := map[int]ProjectMoveBlocker{}
@@ -25,6 +26,7 @@ func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
 	err := read.Unscoped().Select("id, user_id, name, version, graph, thumbnail_url, deleted_at, share_enabled, share_token").Where("project_id = ?", s.project.Id).
 		FindInBatches(&canvases, 32, func(_ *gorm.DB, _ int) error {
 			for _, cv := range canvases {
+				owners.add("canvas", cv.Id)
 				canvasIDs = append(canvasIDs, cv.Id)
 				s.position = ProjectMoveBlocker{Kind: "canvas", CanvasId: cv.Id, Version: cv.Version, InTrash: cv.DeletedAt.Valid}
 				positions[cv.Id] = s.position
@@ -55,6 +57,7 @@ func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
 		err = read.Select("id, canvas_id, version, graph").Where("canvas_id IN ?", canvasIDs).
 			FindInBatches(&versions, 32, func(_ *gorm.DB, _ int) error {
 				for _, v := range versions {
+					owners.add("canvas_version", v.Id)
 					s.position = ProjectMoveBlocker{Kind: "version", CanvasId: v.CanvasId, Version: v.Version, InTrash: trashed[v.CanvasId]}
 					s.record("version", v.Id, v.CanvasId, v.Version, digest(v.Graph))
 					s.document(v.Graph)
@@ -69,6 +72,7 @@ func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
 			return err
 		}
 		for _, t := range timelines {
+			owners.add("canvas_timeline", t.Id)
 			s.position = ProjectMoveBlocker{Kind: "timeline", CanvasId: t.CanvasId, Version: t.Version, InTrash: trashed[t.CanvasId]}
 			s.record("timeline", t.Id, t.CanvasId, t.Version, digest(t.Data), t.Locked)
 			if t.Locked && !s.position.InTrash {
@@ -142,7 +146,7 @@ func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
 	for id := range s.results {
 		lookup[id] = true
 	}
-	q := read.Unscoped().Select("id, user_id, project_id, team_id, import_from, file_id, cover_file_id, url, cover_url, size, deleted_at").
+	q := read.Unscoped().Select("id, user_id, project_id, team_id, import_from, file_id, cover_file_id, url, cover_url, size, deleted_at,library_category,source,purpose,source_removed_at,source_remove_reason,media_purge_proof").
 		Where("(project_id = ? AND user_id = ?)", s.project.Id, s.project.UserId)
 	if len(lookup) > 0 {
 		if s.target > 0 {
@@ -169,6 +173,34 @@ func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
 	var assets []Asset
 	if err := q.Order("id").Find(&assets).Error; err != nil {
 		return err
+	}
+	// 作者入库的文件和其他项目仍在使用的文件必须留在原空间。只有授权通过的
+	// “复制当前版本”可在目标空间另建独立副本并重写引用。
+	var check []Asset
+	for _, a := range assets {
+		if a.UserId != s.project.UserId || a.TeamId != s.project.TeamId || (a.ProjectId != s.project.Id && !s.results[a.Id]) || a.ImportFrom > 0 || a.LibraryCategory != "" {
+			continue
+		}
+		if !StorageTrackingEnabled(read) {
+			if a.FileId > 0 || a.CoverFileId > 0 {
+				return ErrAssetCheckIncomplete
+			}
+			continue
+		}
+		check = append(check, a)
+	}
+	for len(check) > 0 {
+		group := check[:min(len(check), AssetRemovalLimit)]
+		check = check[len(group):]
+		used, err := RetentionProtectedBatch(read.Session(&gorm.Session{NewDB: true}), group, owners.contains)
+		if err != nil {
+			return err
+		}
+		for id, protected := range used {
+			if protected {
+				s.shared[id] = true
+			}
+		}
 	}
 	s.classify(assets)
 	return nil

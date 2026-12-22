@@ -7,7 +7,6 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
-	"easytv-api/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -37,8 +36,6 @@ func queryInt(c *gin.Context, name string, def int) int {
 // respondModelError 统一把 model 层错误转成响应：ErrNotFound → 资源不存在，其它 → fallback 文案。
 func respondModelError(c *gin.Context, err error, fallback string) {
 	switch {
-	case errors.Is(err, service.ErrStorageFull):
-		common.ApiErrorData(c, err.Error(), gin.H{"reason": "storage_full"})
 	case errors.Is(err, model.ErrPurgePaused):
 		common.ApiErrorData(c, model.ErrPurgePaused.Error(), gin.H{"reason": "purge_paused"})
 	case errors.Is(err, model.ErrAssetCheckIncomplete):

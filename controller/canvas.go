@@ -197,30 +197,20 @@ func SaveCanvas(c *gin.Context) {
 		return
 	}
 	// 按作者 user_id 落库；队友编辑时版本快照也记在作者名下，备注里写上是谁改的
-	newVersion, updatedAt, err := model.SaveCanvasDraft(userId, cv, req.Version, fields)
+	source := model.CanvasVersionSourceAuto
+	if req.Snapshot {
+		source = model.CanvasVersionSourceManual
+	}
+	note := trimLimit(req.Note, 100)
+	if len(req.Graph) > 0 && cv.UserId != userId && note == "" {
+		if names := model.GetUserNicknames([]int{userId}); names[userId] != "" {
+			note = "队友 " + names[userId] + " 编辑"
+		}
+	}
+	newVersion, updatedAt, err := model.SaveCanvasDraft(userId, cv, req.Version, fields, source, note)
 	if err != nil {
 		respondModelError(c, err, "保存失败")
 		return
-	}
-	// 版本历史：有 graph 时记快照（自动保存 10 分钟内合并，手动保存单独一条）
-	if graph, ok := fields["graph"].(string); ok {
-		name := cv.Name
-		if newName != "" {
-			name = newName
-		}
-		source := model.CanvasVersionSourceAuto
-		if req.Snapshot {
-			source = model.CanvasVersionSourceManual
-		}
-		note := trimLimit(req.Note, 100)
-		if cv.UserId != userId {
-			if names := model.GetUserNicknames([]int{userId}); names[userId] != "" && note == "" {
-				note = "队友 " + names[userId] + " 编辑"
-			}
-		}
-		if err := model.SnapshotCanvas(cv.UserId, id, newVersion, name, graph, source, note); err != nil {
-			common.SysError("canvas snapshot failed: " + err.Error())
-		}
 	}
 	service.CanvasLive().Saved(id, userId, newVersion)
 	if graph, ok := fields["graph"].(string); ok {

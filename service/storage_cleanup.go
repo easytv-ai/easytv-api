@@ -105,6 +105,7 @@ func RunAssetExpiry(ctx context.Context) {
 		return
 	}
 	go runStorageRetries(ctx)
+	go runRetention(ctx)
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 	cursor, sourceCursor, mediaCursor, reviewCursor, historyCursor := 0, 0, 0, 0, 0

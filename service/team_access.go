@@ -132,9 +132,16 @@ func assetInTeam(a *model.Asset, teamId int) bool {
 // UsableAsset 在 teamId 空间里可用的资产：自己的，或该团队空间的（API.md 20）。
 func UsableAsset(userId, teamId, assetId int) (*model.Asset, error) {
 	if a, err := model.GetUserAsset(userId, assetId); err == nil {
+		if a.SourceRemoveReason == "expired" {
+			return nil, model.ErrNotFound
+		}
 		return a, nil
 	}
-	return teamAsset(teamId, assetId)
+	a, err := teamAsset(teamId, assetId)
+	if err == nil && a.SourceRemoveReason == "expired" {
+		return nil, model.ErrNotFound
+	}
+	return a, err
 }
 
 // AssetUsableBy 创建任务时输入素材的归属校验：自己的，或任务所在团队空间的资产。

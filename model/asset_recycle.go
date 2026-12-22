@@ -44,9 +44,6 @@ func recycleProof(tx *gorm.DB, a *Asset, now int64) (bool, error) {
 		return false, nil
 	}
 	var n int64
-	if err := tx.Model(&AssetFavorite{}).Where("asset_id = ?", a.Id).Count(&n).Error; err != nil || n != 0 {
-		return false, err
-	}
 	if err := tx.Model(&AssetGrant{}).Where("from_asset_id = ? AND active = ?", a.Id, true).Count(&n).Error; err != nil || n != 0 {
 		return false, err
 	}

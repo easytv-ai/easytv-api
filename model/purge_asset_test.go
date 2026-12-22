@@ -166,7 +166,6 @@ func TestPurgeTrashRequiresBothCurrentBindingsAndLegacyClearance(t *testing.T) {
 				m.ExpectQuery("SELECT .* FROM ." + table + ". WHERE").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 			}
 			if !tc.unbound {
-				m.ExpectExec("DELETE FROM .asset_favorite. WHERE asset_id IN").WillReturnResult(sqlmock.NewResult(0, 0))
 				m.ExpectExec("UPDATE .asset_grant. SET").WillReturnResult(sqlmock.NewResult(0, 0))
 				m.ExpectQuery("SELECT .* FROM .asset. WHERE .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(a.Id))
 				m.ExpectExec("DELETE FROM .asset. WHERE .*deleted_at IS NOT NULL").WillReturnResult(sqlmock.NewResult(0, 1))

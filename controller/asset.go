@@ -20,19 +20,33 @@ import (
 
 // ===== 资产（用户侧）=====
 
-// GetMyAssets 资产列表（GET /user/asset?type=&project_id=&source=&keyword=&favorite=&sort=）。
+// GetMyAssets 资产列表（GET /user/asset?type=&project_id=&source=&keyword=&sort=）。
 // 按请求空间（API.md 20）：个人空间只列自己 team_id=0 的资产；团队空间列该团队的全部资产（不分上传者）。
+func GetExpiringAssets(c *gin.Context) {
+	q := c.Request.URL.Query()
+	if q.Get("source") == "" {
+		q.Set("source", "generated")
+	}
+	q.Set("retention", "expiring")
+	c.Request.URL.RawQuery = q.Encode()
+	GetMyAssets(c)
+}
+
 func GetMyAssets(c *gin.Context) {
 	filter := model.AssetFilter{
+		ProjectState: c.Query("project_state"), Retention: c.Query("retention"),
 		UserId:          c.GetInt("id"),
 		Space:           true,
 		TeamId:          teamIdOf(c),
-		Favorite:        c.Query("favorite") == "1",
 		Sort:            strings.TrimSpace(c.Query("sort")),
 		Type:            strings.TrimSpace(c.Query("type")),
 		Source:          strings.TrimSpace(c.Query("source")),
 		LibraryCategory: strings.TrimSpace(c.Query("category")),
 		Keyword:         strings.TrimSpace(c.Query("keyword")),
+	}
+	if !filter.ValidLifecycle() {
+		common.ApiErrorMsg(c, "无效的保留状态或项目筛选")
+		return
 	}
 	if filter.LibraryCategory != "" && (!filter.IsLibrary() || !model.ValidLibraryCategory(filter.LibraryCategory)) {
 		common.ApiErrorMsg(c, "无效的资产分类")
@@ -155,6 +169,26 @@ func UploadAsset(c *gin.Context) {
 			teamId = p.TeamId
 		}
 	}
+	if raw := strings.TrimSpace(c.PostForm("canvas_id")); raw != "" && raw != "0" {
+		id := queryIntFromString(raw)
+		cv, perm, err := service.CanvasAccess(userId, id)
+		if id <= 0 || err != nil || !service.CanvasWritable(perm) || (projectId != 0 && projectId != cv.ProjectId) {
+			common.ApiErrorMsg(c, "画布不存在或无权编辑")
+			return
+		}
+		projectId = cv.ProjectId
+		if projectId > 0 {
+			p, ok := service.CanUploadToProject(userId, projectId)
+			if !ok || p.TeamId != teamIdOf(c) {
+				common.ApiErrorMsg(c, "画布所属空间已变化")
+				return
+			}
+			teamId = p.TeamId
+		} else if teamId != 0 {
+			common.ApiErrorMsg(c, "画布所属空间已变化")
+			return
+		}
+	}
 	filename := trimLimit(path.Base(header.Filename), 200)
 	mimeType := header.Header.Get("Content-Type")
 	if mimeType == "" || mimeType == "application/octet-stream" {
@@ -216,17 +250,23 @@ func UploadAsset(c *gin.Context) {
 			return
 		}
 	}
+	category := strings.TrimSpace(c.PostForm("library_category"))
+	if category != "" && (source != model.AssetSourceUpload || !model.ValidLibraryCategory(category)) {
+		common.ApiErrorMsg(c, "无效的资产收录分类")
+		return
+	}
 	asset := &model.Asset{
-		UserId:     userId,
-		TeamId:     teamId,
-		ProjectId:  projectId,
-		Type:       model.AssetTypeFromMime(mimeType),
-		Name:       filename,
-		StorageKey: key,
-		Mime:       mimeType,
-		Size:       header.Size,
-		Source:     source,
-		Purpose:    purpose,
+		LibraryCategory: category,
+		UserId:          userId,
+		TeamId:          teamId,
+		ProjectId:       projectId,
+		Type:            model.AssetTypeFromMime(mimeType),
+		Name:            filename,
+		StorageKey:      key,
+		Mime:            mimeType,
+		Size:            header.Size,
+		Source:          source,
+		Purpose:         purpose,
 	}
 	reservation, existing, err := service.ReserveUpload(asset, c.GetHeader("Idempotency-Key"), src)
 	if err != nil {
@@ -317,21 +357,6 @@ func RenameMyAsset(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{"name": name})
 }
 
-// ToggleAssetFavorite 收藏归个人，允许收藏当前团队空间里队友的素材。
-func ToggleAssetFavorite(c *gin.Context) {
-	id := paramInt(c, "id")
-	if id == 0 {
-		common.ApiErrorMsg(c, "无效的资产 ID")
-		return
-	}
-	favorited, err := model.ToggleAssetFavorite(c.GetInt("id"), teamIdOf(c), id)
-	if err != nil {
-		respondModelError(c, err, "更新收藏失败")
-		return
-	}
-	common.ApiSuccess(c, gin.H{"favorited": favorited})
-}
-
 // normalizeAssetIds 去掉非法和重复的 id，保持原顺序。
 func normalizeAssetIds(ids []int) []int {
 	seen := make(map[int]struct{}, len(ids))
@@ -392,14 +417,10 @@ func GetMyAsset(c *gin.Context) {
 		return
 	}
 	asset, err := service.UsableAsset(c.GetInt("id"), teamIdOf(c), id)
-	if err == nil && asset.IsAuxiliary() {
+	if err == nil && (asset.IsAuxiliary() || asset.SourceRemoveReason == "expired") {
 		err = model.ErrNotFound
 	}
 	if err != nil {
-		respondModelError(c, err, "查询失败")
-		return
-	}
-	if err := model.AttachAssetFavorites(c.GetInt("id"), []*model.Asset{asset}); err != nil {
 		respondModelError(c, err, "查询失败")
 		return
 	}
@@ -418,6 +439,14 @@ func GetMyAssetRefs(c *gin.Context) {
 	if err != nil {
 		respondModelError(c, err, "查询引用失败")
 		return
+	}
+	extra, err := model.AdditionalProtection(userId, teamIdOf(c), id)
+	if err != nil {
+		respondModelError(c, err, "查询引用失败")
+		return
+	}
+	for _, kind := range extra {
+		refs = append(refs, service.AssetRef{Type: kind})
 	}
 	common.ApiSuccess(c, gin.H{"refs": refs})
 }

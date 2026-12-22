@@ -20,7 +20,7 @@ import (
 
 // 媒体工具作业（API.md 23）：素材后处理的统一入口。
 //
-// 本地动作由本文件的 worker 用 ffmpeg 直接跑，免费（同成片合成，只受队列与存储额度约束）；
+// 本地动作由本文件的 worker 用 ffmpeg 直接跑，免费（同成片合成，受队列上限约束）；
 // 模型动作转成生成任务提交网关，计费 / 退款 / 团队额度全走生成任务那一套。
 
 const (
@@ -154,9 +154,6 @@ func checkMediaQueue(userId, teamId int) error {
 	}
 	if DefaultStorage == nil {
 		return errors.New("存储未配置，暂不能处理")
-	}
-	if err := CheckStorage(userId, teamId, 0); err != nil {
-		return err
 	}
 	maxQueue, maxPerUser := mediaQueueLimits()
 	if n := model.CountQueuedMediaJobsByUser(userId); int(n) >= maxPerUser {

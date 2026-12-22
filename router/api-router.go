@@ -146,6 +146,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.PUT("/project/:id", controller.UpdateProject)
 				selfRoute.DELETE("/project/:id", controller.TrashProject)
 				selfRoute.POST("/project/:id/restore", controller.RestoreProject)
+				selfRoute.GET("/project/:id/purge-preview", controller.PreviewProjectPurge)
 				selfRoute.DELETE("/project/:id/purge", controller.PurgeProject)
 				selfRoute.POST("/project/:id/move", controller.MoveProject) // 项目换空间（API.md 20）
 				selfRoute.POST("/project/:id/move-preview", controller.PreviewProjectMove)
@@ -179,14 +180,14 @@ func SetApiRouter(router *gin.Engine) {
 
 				// 资产
 				selfRoute.GET("/asset", controller.GetMyAssets)
-				selfRoute.GET("/asset/storage-summary", controller.AssetStorageSummary)
-				selfRoute.POST("/asset/upload", controller.UploadAsset)
+				selfRoute.GET("/asset/expiring", controller.GetExpiringAssets)
+				selfRoute.GET("/asset/storage-summary", controller.AssetStorageSummary) // 兼容旧客户，仅统计，不限制创作
+				selfRoute.POST("/asset/upload", middleware.UserCriticalRateLimit("asset-upload"), controller.UploadAsset)
 				selfRoute.POST("/asset/import", controller.ImportMyAssets) // 跨空间引入（API.md 36.1）
 				selfRoute.POST("/asset/remove", controller.RemoveMyAssets)
 				selfRoute.GET("/asset/:id", controller.GetMyAsset)
 				selfRoute.PUT("/asset/:id", controller.RenameMyAsset)
 				selfRoute.PUT("/asset/:id/library", controller.SetMyAssetLibrary)
-				selfRoute.POST("/asset/:id/favorite", controller.ToggleAssetFavorite)
 				selfRoute.GET("/asset/:id/refs", controller.GetMyAssetRefs)
 				selfRoute.POST("/asset/:id/extend", middleware.UserCriticalRateLimit("task"), controller.ExtendMyAsset)
 				selfRoute.POST("/asset/:id/upscale", middleware.UserCriticalRateLimit("task"), controller.UpscaleMyTask)

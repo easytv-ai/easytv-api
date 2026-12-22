@@ -298,7 +298,9 @@ func TestAssetLabHTTP(t *testing.T) {
 		projectPath := "/user/project/" + fmt.Sprint(p["id"])
 		call(u, "POST", "/user/canvas", obj{"project_id": p["id"], "name": "purge-test", "graph": obj{"nodes": []any{}, "edges": []any{}}}, true)
 		call(u, "DELETE", projectPath, nil, true)
-		call(u, "DELETE", projectPath+"/purge", nil, true)
+		preview := call(u, "GET", projectPath+"/purge-preview", nil, true)
+		call(u, "DELETE", projectPath+"/purge", nil, false)
+		call(u, "DELETE", projectPath+"/purge?revision="+fmt.Sprint(preview["revision"]), nil, true)
 		call(u, "POST", projectPath+"/restore", nil, false)
 		t.Log("passed project purge")
 	}
@@ -425,7 +427,10 @@ func TestAssetLabHTTP(t *testing.T) {
 	projectPath := "/user/project/" + fmt.Sprint(project["id"])
 	call(u, "DELETE", projectPath, nil, true)
 	if os.Getenv("EASYTV_LAB_PURGE") == "fresh-fixtures-only" {
-		call(u, "DELETE", projectPath+"/purge", nil, false)
+		preview := call(u, "GET", projectPath+"/purge-preview", nil, true)
+		if preview["blocked"] != true {
+			t.Fatal("project with linked publication not blocked", preview)
+		}
 	}
 	frozen, _ := json.Marshal(call(nil, "GET", path+"/process", nil, true))
 	if !bytes.Equal(a, frozen) {

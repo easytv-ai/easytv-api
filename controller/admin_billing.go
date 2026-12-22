@@ -29,7 +29,6 @@ type planPayload struct {
 	AddOnPoints   *int     `json:"add_on_points"`
 	AddOnPrice    *float64 `json:"add_on_price"`
 	Concurrent    *int     `json:"concurrent"`
-	StorageGb     *int     `json:"storage_gb"`
 	SortOrder     *int     `json:"sort_order"`
 	Status        *int     `json:"status"`
 }
@@ -70,9 +69,6 @@ func (p *planPayload) fields() (map[string]any, string) {
 	}
 	if p.Concurrent != nil {
 		f["concurrent"] = *p.Concurrent
-	}
-	if p.StorageGb != nil {
-		f["storage_gb"] = *p.StorageGb
 	}
 	if p.SortOrder != nil {
 		f["sort_order"] = *p.SortOrder
@@ -146,9 +142,6 @@ func applyPlanFields(p *model.MembershipPlan, f map[string]any) {
 	}
 	if v, ok := f["concurrent"].(int); ok {
 		p.Concurrent = v
-	}
-	if v, ok := f["storage_gb"].(int); ok {
-		p.StorageGb = v
 	}
 	if v, ok := f["sort_order"].(int); ok {
 		p.SortOrder = v

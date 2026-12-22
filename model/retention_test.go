@@ -1,0 +1,271 @@
+package model
+
+import (
+	"context"
+	"easytv-api/common"
+	"fmt"
+	"testing"
+	"time"
+)
+
+func TestRetentionDeadlines(t *testing.T) {
+	p := DefaultRetentionPolicy()
+	if !p.valid() || p.Enabled {
+		t.Fatal(p)
+	}
+	for source, days := range map[string]int{AssetSourceUpload: 90, AssetSourceGenerated: 30, AssetSourceImport: 90, AssetSourceCompose: 90} {
+		a := Asset{ProjectId: 12, CreatedAt: 1, Source: source}
+		p.initialize(&a)
+		if a.OriginProjectId != 12 || a.SourceExpiresAt != 1+int64(days)*daySeconds {
+			t.Fatal(a)
+		}
+		release := 180 * daySeconds
+		if retentionDeadline(a, release, p) != release+30*daySeconds {
+			t.Fatal("last saved reference must restart protection")
+		}
+	}
+	if retentionDeadline(Asset{SourceExpiresAt: 1}, 100, p) != 0 {
+		t.Fatal("legacy data should not expire")
+	}
+	p.GraceDays = 29
+	if p.valid() {
+		t.Fatal("minimum protection lost")
+	}
+}
+
+func TestRetireSingleOutput(t *testing.T) {
+	a := Asset{Id: 5, Url: "/5"}
+	for _, c := range []struct {
+		src, want string
+		pack      bool
+	}{
+		{`{"srt_asset_id":5,"srt_url":"/5","voice_asset_id":6,"voice_url":"/6"}`, `{"srt_asset_id":0,"srt_url":"","voice_asset_id":6,"voice_url":"/6"}`, true},
+		{`[{"asset_id":5,"url":"/5"},{"asset_id":6,"url":"/6"}]`, `[{"asset_id":0,"url":""},{"asset_id":6,"url":"/6"}]`, false},
+	} {
+		got, changed, err := clearOutputFields(c.src, a, c.pack)
+		if got != c.want || !changed || err != nil {
+			t.Fatalf("%s %v", got, err)
+		}
+	}
+	if _, _, err := clearOutputFields(`[{"asset_id":5,"url":"/other"}]`, a, false); err == nil {
+		t.Fatal("mismatch should be protected")
+	}
+}
+
+// Isolated test database only. Never invoke an actual storage provider.
+func TestAssetLabLifecycle(t *testing.T) {
+	tx := labDB(t).Begin()
+	if tx.Error != nil {
+		t.Fatal(tx.Error)
+	}
+	defer tx.Rollback()
+	DB = tx
+	old := currentRetention.Load()
+	defer currentRetention.Store(old)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := DefaultRetentionPolicy()
+	p.Enabled = true
+	p.Revision = time.Now().Unix()
+	must(tx.Create(&p).Error)
+	currentRetention.Store(&p)
+	user := User{Username: NewTaskNo()}
+	must(tx.Create(&user).Error)
+	now := time.Now().Unix()
+	add := func(src string) Asset {
+		k := "fixture-" + NewTaskNo()
+		a := Asset{Type: "image", Source: src, UserId: user.Id, Size: 22, StorageKey: k, Url: "/upload/" + k}
+		f, err := BeginStorageFile(tx, "local", "lab", "", ""+k)
+		must(err)
+		must(FinishStorageFile(tx, f.Id, a.Url, digest(k), a.Size, true))
+		must(a.InsertTx(tx))
+		must(tx.Model(&a).Updates(map[string]any{"created_at": now - 100*daySeconds, "source_expires_at": now - 1}).Error)
+		must(tx.First(&a, a.Id).Error)
+		return a
+	}
+	orphan := add(AssetSourceGenerated)
+	pinned := add(AssetSourceGenerated)
+	saved := add(AssetSourceUpload)
+	must(SetLibraryCategoryTx(tx, user.Id, 0, saved.Id, "", "scene", nil))
+	graph := fmt.Sprintf(`{"nodes":[{"data":{"assetId":%d}}],"edges":[]}`, pinned.Id)
+	cv := Canvas{Graph: graph, UserId: user.Id}
+	must(tx.Create(&cv).Error)
+	task := GenerationTask{TaskNo: NewTaskNo(), UserId: user.Id, Status: TaskStatusSucceeded, ResultAssetId: orphan.Id, ResultUrl: orphan.Url, CostPoints: 123, Type: "image"}
+	must(tx.Create(&task).Error)
+	page := &common.PageInfo{Page: 1, PageSize: 100}
+	filter := AssetFilter{UserId: user.Id, Space: true, Source: "generated", Retention: "unused"}
+	rows, n, err := GetAssets(filter, page)
+	must(err)
+	if len(rows) != 1 || n != 1 || rows[0].Id != orphan.Id {
+		t.Fatalf("unused %d %#v", n, rows)
+	}
+	var all []Asset
+	must(tx.Where("user_id=?", user.Id).Find(&all).Error)
+	preview := RetentionPreview{}
+	must(checkLifecyclePage(tx, p, now, all, &preview, map[int]bool{}))
+	if preview.Eligible != 1 || preview.Protected != 2 || preview.Bytes != 22 {
+		t.Fatalf("dry run %+v", preview)
+	}
+	must(checkLifecyclePage(tx, p, now, all, nil, nil))
+	filter.Retention = "expired"
+	rows, n, err = GetAssets(filter, page)
+	must(err)
+	if n != 1 || rows[0].Url != "" || rows[0].Id != orphan.Id {
+		t.Fatalf("expired %d %+v", n, rows)
+	}
+	output := task
+	must(MaskRemovedTaskOutputs([]*GenerationTask{&output}))
+	if output.ResultUrl != "" || !output.ResultExpired {
+		t.Fatal("download link remains")
+	}
+	must(tx.Model(&cv).Update("graph", `{"nodes":[]}`).Error)
+	must(checkLifecyclePage(tx, p, now, []Asset{pinned}, nil, nil))
+	must(tx.First(&pinned, pinned.Id).Error)
+	if pinned.SourceExpiresAt < now+30*daySeconds || pinned.SourceRemovedAt != 0 {
+		t.Fatal("lost protection on reference release")
+	}
+	must(tx.Model(&orphan).Updates(map[string]any{"source_removed_at": now - 32*daySeconds, "recycle_after": now - 1}).Error)
+	result, err := purgeAssets(context.Background(), user.Id, 0, []int{orphan.Id}, purgeRemovedSource, func(StorageFile) bool { return true })
+	must(err)
+	if len(result.Queued) != 1 {
+		t.Fatalf("not queued %+v", result)
+	}
+	var after GenerationTask
+	must(tx.First(&after, task.Id).Error)
+	if !after.ResultExpired || after.ResultUrl != "" || after.CostPoints != 123 || after.Status != TaskStatusSucceeded {
+		t.Fatal("billing or retention state")
+	}
+	// Disabling scheduled expiry still honors explicit user removal.
+	p.Enabled = false
+	p, err = SaveRetentionPolicy(p, user.Id)
+	must(err)
+	manual := add(AssetSourceGenerated)
+	task = GenerationTask{TaskNo: NewTaskNo(), UserId: user.Id, Status: TaskStatusSucceeded, ResultAssetId: manual.Id, ResultUrl: manual.Url, Type: "image"}
+	must(tx.Create(&task).Error)
+	must(tx.Model(&manual).Updates(map[string]any{"source_removed_at": now - 32*daySeconds, "source_remove_reason": "manual", "recycle_after": now - 1}).Error)
+	result, err = purgeAssets(context.Background(), user.Id, 0, []int{manual.Id}, purgeRemovedSource, func(StorageFile) bool { return true })
+	must(err)
+	if len(result.Queued) != 1 {
+		t.Fatalf("manual removal left a task pointer: %+v", result)
+	}
+}
+
+func TestAssetLabProjectRemovalOptions(t *testing.T) {
+	tx := labDB(t).Begin()
+	if tx.Error != nil {
+		t.Fatal(tx.Error)
+	}
+	defer tx.Rollback()
+	DB = tx
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	user := User{Username: NewTaskNo()}
+	must(tx.Create(&user).Error)
+	a := Project{UserId: user.Id, Name: "origin"}
+	b := Project{UserId: user.Id, Name: "reuse"}
+	must(tx.Create(&a).Error)
+	must(tx.Create(&b).Error)
+	add := func() Asset {
+		key := "origin-" + NewTaskNo()
+		item := Asset{ProjectId: a.Id, UserId: user.Id, Type: "image", Source: "upload", Url: "/upload/" + key, StorageKey: key, Size: 22}
+		file, err := BeginStorageFile(tx, "local", "lab", "", key)
+		must(err)
+		must(FinishStorageFile(tx, file.Id, item.Url, digest(key), 22, true))
+		must(item.InsertTx(tx))
+		return item
+	}
+	saved, used, unused := add(), add(), add()
+	must(SetLibraryCategoryTx(tx, user.Id, 0, saved.Id, "", "scene", nil))
+	addGraph := func(id, asset int) {
+		graph := fmt.Sprintf(`{"nodes":[{"id":"one","data":{"assetId":%d}}],"edges":[]}`, asset)
+		must(tx.Create(&Canvas{ProjectId: id, UserId: user.Id, Graph: graph}).Error)
+	}
+	addGraph(a.Id, unused.Id)
+	addGraph(b.Id, used.Id)
+	must(TrashProject(user.Id, a.Id))
+	ctx := context.Background()
+	plan, err := PreviewProjectPurge(ctx, user.Id, 0, a.Id)
+	must(err)
+	if plan.Unused != 1 || plan.InUse != 1 || plan.Library != 1 || plan.Total != 3 || plan.Revision == "" {
+		t.Fatalf("plan %+v", plan)
+	}
+	must(SetLibraryCategoryTx(tx, user.Id, 0, unused.Id, "", "prop", nil))
+	if err := ConfirmProjectPurge(ctx, user.Id, 0, a.Id, plan.Revision, true); err != ErrProjectPurgeChanged {
+		t.Fatalf("stale preview: %v", err)
+	}
+	must(SetLibraryCategoryTx(tx, user.Id, 0, unused.Id, "prop", "", nil))
+	plan, err = PreviewProjectPurge(ctx, user.Id, 0, a.Id)
+	must(err)
+	must(ConfirmProjectPurge(ctx, user.Id, 0, a.Id, plan.Revision, true))
+	list, n, err := GetAssets(AssetFilter{UserId: user.Id, Space: true, Source: "upload", ProjectState: "deleted"}, &common.PageInfo{Page: 1, PageSize: 100})
+	must(err)
+	if n != 2 || len(list) != 2 {
+		t.Fatalf("deleted-origin filter returned %d", n)
+	}
+	for _, v := range list {
+		if v.OriginProjectName != a.Name || v.ProjectId != 0 || v.OriginProjectId != a.Id || v.Id == unused.Id || !v.Protected {
+			t.Fatalf("lost protections %+v", v)
+		}
+	}
+	var removed Asset
+	must(tx.First(&removed, unused.Id).Error)
+	if removed.SourceRemoveReason != "project" || removed.RecycleAfter <= time.Now().Unix() {
+		t.Fatal("optional removal must start protection")
+	}
+	_, err = AdditionalProtection(user.Id, 0, used.Id)
+	must(err)
+	ref := fmt.Sprintf(`[{"asset_id":%d,"role":"image"}]`, saved.Id)
+	task := GenerationTask{TaskNo: NewTaskNo(), UserId: user.Id, Status: TaskStatusFailed, Type: TaskTypeImage, Inputs: ref, Params: `{"seed":456}`, FinishedAt: time.Now().Unix() - 31*daySeconds}
+	must(task.Insert())
+	p := DefaultRetentionPolicy()
+	p.Enabled = true
+	p.Revision = time.Now().Unix()
+	must(tx.Create(&p).Error)
+	_, err = SweepRetryMedia(ctx, p, 0)
+	must(err)
+	var after GenerationTask
+	must(tx.First(&after, task.Id).Error)
+	if !after.ResultExpired || after.Inputs != `[{"role":"image"}]` || after.Params != `{"seed":456}` {
+		t.Fatalf("retry snapshot %+v", after)
+	}
+
+}
+
+func TestAssetLabPolicyAndReadOnlyPreview(t *testing.T) {
+	tx := labDB(t).Begin()
+	if tx.Error != nil {
+		t.Fatal(tx.Error)
+	}
+	defer tx.Rollback()
+	DB = tx
+	old := currentRetention.Load()
+	defer currentRetention.Store(old)
+	before, err := ReadRetentionPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := SaveRetentionPolicy(before, 1)
+	if err != nil || next.Revision != before.Revision+1 || next.ActorID != 1 {
+		t.Fatalf("save %+v %v", next, err)
+	}
+	if _, err = SaveRetentionPolicy(before, 2); err != ErrRetentionConflict {
+		t.Fatalf("stale revision %v", err)
+	}
+	next.Enabled = true
+	active, err := SaveRetentionPolicy(next, 1)
+	if err != nil || active.AutoAfter != active.CreatedAt+int64(active.NoticeDays)*daySeconds ||
+		active.AutomaticDue(active.CreatedAt) || !active.AutomaticDue(active.AutoAfter) {
+		t.Fatalf("activation notice %+v %v", active, err)
+	}
+	if _, err = PreviewRetention(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

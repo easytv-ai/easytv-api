@@ -55,7 +55,7 @@ func TestRecycleRequiresExplicitDeadlineAndOrigin(t *testing.T) {
 }
 
 func TestRecycleProofRequiresExclusiveVerifiedFile(t *testing.T) {
-	for _, name := range []string{"orphan", "shared", "url", "favorite", "grant", "avatar", "bad setting", "unverified", "wrong identity", "missing owner", "read failed"} {
+	for _, name := range []string{"orphan", "shared", "url", "grant", "avatar", "bad setting", "unverified", "wrong identity", "missing owner", "read failed"} {
 		t.Run(name, func(t *testing.T) {
 			db, m := trackingDB(t)
 			a := recycleFixture()
@@ -87,17 +87,11 @@ func TestRecycleProofRequiresExclusiveVerifiedFile(t *testing.T) {
 					query.WillReturnRows(refs)
 				}
 				if name != "wrong identity" && name != "missing owner" && name != "shared" && name != "url" && name != "read failed" {
-					count := func(match bool) *sqlmock.Rows {
-						n := 0
-						if match {
-							n = 1
-						}
-						return sqlmock.NewRows([]string{"count"}).AddRow(n)
+					grants := 0
+					if name == "grant" {
+						grants = 1
 					}
-					m.ExpectQuery("SELECT count.* FROM .asset_favorite.").WillReturnRows(count(name == "favorite"))
-					if name != "favorite" {
-						m.ExpectQuery("SELECT count.* FROM .asset_grant.").WillReturnRows(count(name == "grant"))
-					}
+					m.ExpectQuery("SELECT count.* FROM .asset_grant.").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(grants))
 					if name == "avatar" || name == "bad setting" {
 						a.Purpose = AssetPurposeAuxiliary
 						raw := `{"avatar":"/upload/img"}`

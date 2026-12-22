@@ -16,6 +16,9 @@ import (
 
 // 独立进程不监听 HTTP，不执行账号初始化、账单、批次推进等 API 全局任务。
 func runStandaloneMedia(concurrency int) error {
+	if _, err := model.ReadRetentionPolicy(); err != nil {
+		return err
+	}
 	if err := service.InitStorage(); err != nil {
 		return err
 	}
@@ -44,6 +47,9 @@ func runStandaloneMedia(concurrency int) error {
 			return nil
 		case <-tick.C:
 			if i%6 == 0 {
+				if _, err := model.ReadRetentionPolicy(); err != nil {
+					common.SysError("读取素材保留策略失败，继续使用上一版本")
+				}
 				if err := model.SyncSettings(); err != nil {
 					common.SysError(err.Error())
 				} else {

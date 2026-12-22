@@ -107,48 +107,40 @@ func TestUploadReservationFresh(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(4))
 	m.ExpectQuery("SELECT .* FROM .storage_reservation. WHERE request_hash = .*").WithArgs("new").
 		WillReturnRows(sqlmock.NewRows([]string{"request_hash"}))
-	m.ExpectQuery("SELECT COALESCE.* FROM .asset. WHERE ").WithArgs(4).
-		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(65))
-	m.ExpectQuery("SELECT COALESCE.* FROM .user_prompt. WHERE ").WithArgs(4).
-		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(10))
-	m.ExpectQuery("SELECT COALESCE.* FROM .storage_reservation. WHERE .*expires_at > ").WithArgs(4, "held", sqlmock.AnyArg()).
+	m.ExpectQuery("SELECT COALESCE.* FROM .storage_reservation. WHERE user_id = .*updated_at > ").WithArgs(4, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(5))
 	m.ExpectExec("INSERT INTO .storage_reservation. ").WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectCommit()
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
-		_, err := reserveUploadTx(tx, Quota{StorageBytes: 100, userIds: []int{4}}, r)
+		_, err := reserveUploadTx(tx, r)
 		return err
 	})
 	if err != nil || r.ExpiresAt <= time.Now().Unix() {
-		t.Fatalf("有效期错误或满额边界失败: %+v %v", r, err)
+		t.Fatalf("有效期错误: %+v %v", r, err)
 	}
 }
 
-func TestUploadReservationTeamLimitIncludesOtherMembers(t *testing.T) {
+func TestUploadReservationTeamOnlyChecksUploaderBurst(t *testing.T) {
 	m := reservationDB(t, true)
-	q := Quota{userIds: []int{4, 7}, StorageBytes: 100}
 	r := &model.StorageReservation{RequestHash: "request", UserId: 4, TeamId: 9, Bytes: 20}
 	m.ExpectBegin()
 	m.ExpectQuery("SELECT .* FROM .team_member. WHERE .*FOR UPDATE").WithArgs(9, 4).
 		WillReturnRows(sqlmock.NewRows([]string{"user_id", "team_id"}).AddRow(4, 9))
-	m.ExpectQuery("SELECT .* FROM .user. WHERE .*id IN .*ORDER BY id FOR UPDATE").WithArgs(4, 7).
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(4).AddRow(7))
+	m.ExpectQuery("SELECT .* FROM .user. WHERE .*id IN .*ORDER BY id FOR UPDATE").WithArgs(4).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(4))
 	m.ExpectQuery("SELECT .* FROM .storage_reservation. WHERE request_hash = .*").WithArgs("request").
 		WillReturnRows(sqlmock.NewRows([]string{"request_hash"}))
-	m.ExpectQuery("SELECT COALESCE.* FROM .asset. WHERE .*user_id IN ").WithArgs(4, 7).
-		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(70))
-	m.ExpectQuery("SELECT COALESCE.* FROM .storage_reservation. WHERE .*user_id IN .*state = .*expires_at > ").WithArgs(4, 7, "held", sqlmock.AnyArg()).
-		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(11))
+	m.ExpectQuery("SELECT COALESCE.* FROM .storage_reservation. WHERE user_id = .*updated_at > ").WithArgs(4, sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(1 << 40))
 	m.ExpectRollback()
-	err := model.DB.Transaction(func(tx *gorm.DB) error { _, err := reserveUploadTx(tx, q, r); return err })
-	if err == nil || !strings.Contains(err.Error(), "空间不足") {
-		t.Fatalf("其他成员的预占也应计入: %v", err)
+	err := model.DB.Transaction(func(tx *gorm.DB) error { _, err := reserveUploadTx(tx, r); return err })
+	if err == nil || !strings.Contains(err.Error(), "上传量过大") {
+		t.Fatalf("上传者短时流量应受限: %v", err)
 	}
 }
 
 func TestUploadReservationRetryAndStaleRelease(t *testing.T) {
 	m := reservationDB(t, true)
-	q := Quota{userIds: []int{4}, StorageBytes: 100}
 	r := &model.StorageReservation{RequestHash: "request", UserId: 4, Attempt: "new", State: "held", Bytes: 20}
 	lock := func(state string, expires int64, id int) {
 		m.ExpectBegin()
@@ -159,20 +151,16 @@ func TestUploadReservationRetryAndStaleRelease(t *testing.T) {
 	}
 	lock("held", time.Now().Unix()+120, 0)
 	m.ExpectRollback()
-	err := model.DB.Transaction(func(tx *gorm.DB) error { _, err := reserveUploadTx(tx, q, r); return err })
+	err := model.DB.Transaction(func(tx *gorm.DB) error { _, err := reserveUploadTx(tx, r); return err })
 	if err == nil || !strings.Contains(err.Error(), "正在上传") {
 		t.Fatalf("不能重复占用: %v", err)
 	}
 	lock("held", 1, 0)
-	m.ExpectQuery("SELECT COALESCE.* FROM .asset. WHERE ").WithArgs(4).
-		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(70))
-	m.ExpectQuery("SELECT COALESCE.* FROM .user_prompt. WHERE ").WithArgs(4).
-		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(10))
-	m.ExpectQuery("SELECT COALESCE.* FROM .storage_reservation. WHERE .*expires_at > ").WithArgs(4, "held", sqlmock.AnyArg()).
+	m.ExpectQuery("SELECT COALESCE.* FROM .storage_reservation. WHERE user_id = .*updated_at > ").WithArgs(4, sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"sum"}).AddRow(0))
 	m.ExpectExec("UPDATE .storage_reservation. SET .*attempt.*expires_at.*state.*WHERE .*request_hash").WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectCommit()
-	if err := model.DB.Transaction(func(tx *gorm.DB) error { _, err := reserveUploadTx(tx, q, r); return err }); err != nil {
+	if err := model.DB.Transaction(func(tx *gorm.DB) error { _, err := reserveUploadTx(tx, r); return err }); err != nil {
 		t.Fatal(err)
 	}
 	stale := UploadReservation{row: &model.StorageReservation{RequestHash: "request", Attempt: "old", State: "held"}}
@@ -186,7 +174,7 @@ func TestUploadReservationRetryAndStaleRelease(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(33))
 	m.ExpectCommit()
 	var existing *model.Asset
-	err = model.DB.Transaction(func(tx *gorm.DB) error { var err error; existing, err = reserveUploadTx(tx, q, r); return err })
+	err = model.DB.Transaction(func(tx *gorm.DB) error { var err error; existing, err = reserveUploadTx(tx, r); return err })
 	if err != nil || existing == nil || existing.Id != 33 {
 		t.Fatalf("已成功的重试应复用资产: %+v %v", existing, err)
 	}

@@ -210,7 +210,13 @@ func purgeAssets(ctx context.Context, userID, teamID int, ids []int, mode purgeM
 		if err := legacyAssetProtection(tx, candidates, protected); err != nil {
 			return err
 		}
+		if mode == purgeRemovedSource {
+			if err := recheckSourceRetention(tx, assets, now.Unix(), protected); err != nil {
+				return err
+			}
+		}
 		groups := map[int][]int{}
+		versioned := map[int]bool{}
 		for _, a := range assets {
 			if protected[a.Id] {
 				result.Protected = append(result.Protected, a.Id)
@@ -232,6 +238,12 @@ func purgeAssets(ctx context.Context, userID, teamID int, ids []int, mode purgeM
 				if count != 1 {
 					result.Unresolved = append(result.Unresolved, a.Id)
 					continue
+				}
+			}
+			if mode == purgeRemovedSource && a.RetentionPolicy > 0 {
+				versioned[a.Id] = true
+				if err := retireAssetOutputs(tx, a); err != nil {
+					return err
 				}
 			}
 			result.Purged = append(result.Purged, a.Id)
@@ -256,9 +268,6 @@ func purgeAssets(ctx context.Context, userID, teamID int, ids []int, mode purgeM
 				return registerHistoricalMedia(tx, assets[0], files, time.Now())
 			}
 		} else {
-			if err := tx.Where("asset_id IN ?", result.Purged).Delete(&AssetFavorite{}).Error; err != nil {
-				return err
-			}
 			if err := tx.Model(&AssetGrant{}).Where("asset_id IN ?", result.Purged).Update("active", false).Error; err != nil {
 				return err
 			}
@@ -297,6 +306,19 @@ func purgeAssets(ctx context.Context, userID, teamID int, ids []int, mode purgeM
 					return errMediaReferenced
 				}
 				f.PurgeMediaId = related[0]
+			}
+			if keep && mode == purgeRemovedSource && len(related) == 1 && versioned[related[0]] {
+				// Preserve proof of the exact retired binding for a later check.
+				id := related[0]
+				slot := "original"
+				if bindings[id]["cover"].FileId == f.Id {
+					slot = "cover"
+				}
+				if err := tx.Model(&StorageFile{}).Where("id=? AND state=?", f.Id, FileReady).Updates(map[string]any{
+					"purge_asset_id": id, "purge_user_id": userID, "purge_team_id": teamID, "purge_slot": slot, "purge_reason": "referenced",
+				}).Error; err != nil {
+					return err
+				}
 			}
 			if !keep {
 				f.PurgeUserId, f.PurgeTeamId = userID, teamID

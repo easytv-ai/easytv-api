@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"easytv-api/model"
-	"easytv-api/service"
 )
 
 const promptImagePrefix = "data:image/jpeg;base64,"
@@ -78,7 +77,6 @@ func setPersonalPromptImages(p *model.UserPrompt, from int, cover, result *strin
 	if cover == nil && result == nil {
 		return nil
 	}
-	previous := p.ImageBytes
 	var thumb image.Image
 	for _, slot := range []struct {
 		value  *string
@@ -133,8 +131,5 @@ func setPersonalPromptImages(p *model.UserPrompt, from int, cover, result *strin
 		}
 	}
 	p.ImageBytes = int64(len(p.CoverImage) + len(p.ResultImage) + len(p.Thumbnail))
-	if delta := p.ImageBytes - previous; delta > 0 {
-		return service.CheckStorage(p.UserId, 0, delta)
-	}
 	return nil
 }

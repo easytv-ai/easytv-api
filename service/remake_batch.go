@@ -274,9 +274,6 @@ func remakeFrame(b *model.GenerationBatch, it *model.GenerationBatchItem, video 
 		if !MediaProcessingAvailable() {
 			return nil, errFramePending
 		}
-		if err := CheckStorage(b.UserId, b.TeamId, 0); err != nil {
-			return nil, err
-		}
 		maxQueue, perUser := mediaQueueLimits()
 		if int(model.CountQueuedMediaJobsByUser(b.UserId)) >= perUser || int(model.CountQueuedMediaJobs()) >= maxQueue {
 			return nil, errFramePending
@@ -343,10 +340,6 @@ func enqueueRemakeCompose(b *model.GenerationBatch, items []*model.GenerationBat
 	}
 	if setting.IsMediaActionDisabled("compose") {
 		failRemakeStage(b, "合成已关闭")
-		return
-	}
-	if err := CheckStorage(b.UserId, b.TeamId, 0); err != nil {
-		failRemakeStage(b, err.Error())
 		return
 	}
 	clips, err := remakeClips(items, func(id int) (*model.Asset, error) { return model.GetUserAsset(b.UserId, id) })

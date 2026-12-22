@@ -52,6 +52,14 @@ func SetAdminRouter(router *gin.Engine) {
 
 		// 创作域：资产
 		adminRouter.GET("/asset", controller.AdminGetAssets)
+		adminRouter.GET("/asset/storage-overview", controller.AdminStorageOverview)
+		adminRouter.GET("/asset/:id/refs", controller.AdminStorageAssetRefs)
+		adminRouter.GET("/asset/retention-policy", controller.AdminRetentionPolicy)
+		adminRouter.PUT("/asset/retention-policy", middleware.RootAuth(), controller.AdminUpdateRetentionPolicy)
+		adminRouter.POST("/asset/cleanup-preview", controller.AdminCleanupPreview)
+		adminRouter.GET("/asset/legacy-migration", controller.AdminLegacyMigration)
+		adminRouter.POST("/asset/legacy-migration/preview", controller.AdminPreviewLegacyMigration)
+		adminRouter.POST("/asset/legacy-migration/confirm", middleware.RootAuth(), controller.AdminConfirmLegacyMigration)
 		adminRouter.GET("/asset/reconciliation", controller.AdminStorageReconciliation)
 		adminRouter.GET("/asset/storage-activity", controller.AdminStorageActivity)
 		adminRouter.POST("/asset/storage-activity/retry", controller.AdminRetryStorageActivity)

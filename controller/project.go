@@ -201,6 +201,15 @@ func TrashProject(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
+func PreviewProjectPurge(c *gin.Context) {
+	plan, err := model.PreviewProjectPurge(c.Request.Context(), c.GetInt("id"), teamIdOf(c), paramInt(c, "id"))
+	if err != nil {
+		respondModelError(c, err, "获取项目清理预览失败")
+		return
+	}
+	common.ApiSuccess(c, plan)
+}
+
 // PurgeProject 在删除事务中复核当前空间、操作人及项目回收批次。
 func PurgeProject(c *gin.Context) {
 	userId := c.GetInt("id")
@@ -209,7 +218,16 @@ func PurgeProject(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的项目 ID")
 		return
 	}
-	err := model.PurgeDeletedProject(userId, teamIdOf(c), id)
+	remove := c.DefaultQuery("remove_unused", "false")
+	if remove != "false" && remove != "true" {
+		common.ApiErrorMsg(c, "无效的素材移除选项")
+		return
+	}
+	err := model.ConfirmProjectPurge(c.Request.Context(), userId, teamIdOf(c), id, c.Query("revision"), remove == "true")
+	if err == model.ErrProjectPurgeChanged {
+		common.ApiErrorData(c, err.Error(), gin.H{"reason": "project_purge_changed"})
+		return
+	}
 	if err == model.ErrProjectPurgeBlocked {
 		common.ApiErrorData(c, err.Error(), gin.H{"reason": "project_purge_blocked"})
 		return

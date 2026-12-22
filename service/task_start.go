@@ -42,12 +42,6 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 	if IsFreeChatTask(task) {
 		return startFreeChatTask(task, provider)
 	}
-	// 生成产物都进资产库，空间已满就别再花积分生成了
-	if task.Type != model.TaskTypeText {
-		if err := CheckStorage(task.UserId, task.TeamId, 0); err != nil {
-			return nil, err
-		}
-	}
 	// 重试沿用旧任务参数，老数据里可能带 count>1：只会产出一份，就只按一份计费
 	if TaskResultCount(task.Params) > 1 {
 		task.Params = WithSingleCount(task.Params)

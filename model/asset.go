@@ -11,6 +11,16 @@ import (
 
 // Asset 资产：用户上传的素材与生成任务的产物。见 API.md 1.3。
 type Asset struct {
+	OriginProjectId    int    `json:"origin_project_id" gorm:"index;default:0"`
+	OriginProjectName  string `json:"origin_project_name,omitempty" gorm:"size:200"`
+	SourceExpiresAt    int64  `json:"source_expires_at,omitempty" gorm:"index;default:0"`
+	SourceRemoveReason string `json:"source_remove_reason,omitempty" gorm:"size:24"`
+	LastUnreferencedAt int64  `json:"-" gorm:"default:0"`
+	RetentionPolicy    int    `json:"-" gorm:"default:0;index"`
+	ProjectState       string `json:"project_state,omitempty" gorm:"-"`
+	RetentionStatus    string `json:"retention_status,omitempty" gorm:"-"`
+	Protected          bool   `json:"protected" gorm:"-"`
+
 	OutputKey   *string `json:"-" gorm:"type:char(64);uniqueIndex;default:null"`
 	FileId      int     `json:"-" gorm:"index;default:null"`
 	CoverFileId int     `json:"-" gorm:"index;default:null"`
@@ -45,7 +55,6 @@ type Asset struct {
 	ImportFrom int            `json:"import_from,omitempty" gorm:"default:0;index;comment:跨空间引入的源资产ID"`
 	CreatedAt  int64          `json:"created_at" gorm:"bigint;comment:创建时间（Unix 秒）"`
 	DeletedAt  gorm.DeletedAt `json:"deleted_at" gorm:"index;comment:删除时间"`
-	Favorited  bool           `json:"favorited" gorm:"-"`
 }
 
 func (Asset) TableName() string { return "asset" }
@@ -116,10 +125,7 @@ func (a *Asset) InsertTx(tx *gorm.DB) error {
 	if a.Source == "" {
 		a.Source = AssetSourceUpload
 	}
-	// 只为新版原生加工文件和附件建立回收期限。旧行、跨空间副本不做推断。
-	if a.Source == AssetSourceMedia && a.ImportFrom == 0 && a.LibraryCategory == "" {
-		a.RecycleAfter = a.CreatedAt + MediaRetentionSeconds
-	}
+	CurrentRetentionPolicy().initialize(a)
 	return tx.Create(a).Error
 }
 
@@ -212,10 +218,11 @@ func RenameAsset(userId, teamId, id int, name string) error {
 
 // AssetFilter 资产列表过滤条件。
 type AssetFilter struct {
+	ProjectState    string
+	Retention       string
 	UserId          int
 	ProjectId       int
 	Unassigned      bool
-	Favorite        bool
 	Sort            string
 	Type            string
 	Source          string
@@ -234,7 +241,7 @@ func inAssetLibrarySpace(db *gorm.DB, userId, teamId int) *gorm.DB {
 	return db.Where("user_id = ? AND team_id = 0", userId)
 }
 
-// GetAssets 资产列表。列表和收藏都必须先限定当前可见空间。
+// GetAssets 资产列表。先限定当前可见空间。
 func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
 	query := DB.Model(&Asset{})
 	if filter.Space {
@@ -242,12 +249,8 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	} else if filter.UserId > 0 {
 		query = query.Where("user_id = ?", filter.UserId)
 	}
-	if filter.ProjectId > 0 || filter.Unassigned {
+	if filter.ProjectId > 0 {
 		query = query.Where("project_id = ?", filter.ProjectId)
-	}
-	if filter.Favorite {
-		favs := DB.Model(&AssetFavorite{}).Select("asset_id").Where("user_id = ?", filter.UserId)
-		query = query.Where("id IN (?)", favs)
 	}
 	if filter.Type != "" {
 		query = query.Where("type = ?", filter.Type)
@@ -257,11 +260,12 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 		if filter.LibraryCategory != "" {
 			query = query.Where("library_category = ?", filter.LibraryCategory)
 		}
-	} else if filter.Source != "" {
-		query = assetSourceRows(query, filter.Source)
+	} else if filter.Retention == "expired" {
+		query = query.Where("source_remove_reason='expired' AND source_removed_at>0 AND source IN ?", LibrarySources(filter.Source))
 	} else {
-		query = favoriteAssets(query)
+		query = assetSourceRows(query, filter.Source)
 	}
+	query = filterLifecycle(query, filter)
 	if filter.Keyword != "" {
 		like := "%" + filter.Keyword + "%"
 		projects := inAssetLibrarySpace(DB.Model(&Project{}), filter.UserId, filter.TeamId).
@@ -286,14 +290,10 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	if err = query.Order(order).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error; err != nil {
 		return nil, 0, err
 	}
-	if filter.Favorite {
-		for _, item := range list {
-			item.Favorited = true
-		}
-	} else if filter.Space {
-		err = AttachAssetFavorites(filter.UserId, list)
+	if err := decorateLifecycle(list, filter); err != nil {
+		return nil, 0, err
 	}
-	return list, total, err
+	return list, total, nil
 }
 
 // DeleteUserAsset 兼容旧软删除的引用保护。前台移除记录由 RemoveAssetRecords 处理。
@@ -394,7 +394,7 @@ func assetUrlStillReferenced(url string, exceptId int) bool {
 	return n > 0
 }
 
-// SumAssetSize 一组用户未删除资产的总字节数，云存储额度校验用。
+// SumAssetSize 一组用户未删除资产的总字节数，历史统计兼容。
 func SumAssetSize(userIds []int) int64 {
 	if len(userIds) == 0 {
 		return 0
@@ -407,7 +407,7 @@ func SumAssetSize(userIds []int) int64 {
 // FindImportedAsset 当前空间里从 from 引入过的那一行（API.md 36.1）；没有返回 ErrNotFound。
 func FindImportedAsset(userId, teamId, from int) (*Asset, error) {
 	a := &Asset{}
-	query := DB.Where("import_from = ? AND source = ?", from, AssetSourceImport)
+	query := DB.Where("import_from = ? AND source = ? AND COALESCE(source_remove_reason, '') <> 'expired'", from, AssetSourceImport)
 	if teamId > 0 {
 		query = query.Where("team_id = ?", teamId)
 	} else {

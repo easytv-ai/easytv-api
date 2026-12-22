@@ -15,7 +15,6 @@ func TestTemporaryMediaRestoreChecksLockedCategory(t *testing.T) {
 	for _, manual := range []bool{false, true} {
 		m.ExpectQuery("SELECT .* FROM .asset. WHERE .*deleted_at IS NOT NULL").WithArgs(7, 8, 0).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id"}).AddRow(7, 8, 0))
-		m.ExpectQuery("SELECT .* FROM .membership. WHERE ").WithArgs(8).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 		m.ExpectBegin()
 		m.ExpectQuery("SELECT .* FROM .user. WHERE .*FOR UPDATE").WithArgs(8).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(8))
 		m.ExpectQuery("SELECT .* FROM .asset. WHERE .*deleted_at IS NOT NULL.*FOR UPDATE").WithArgs(7, 8, 0).

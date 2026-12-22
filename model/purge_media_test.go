@@ -111,7 +111,7 @@ func expectMediaFileUsage(m sqlmock.Sqlmock, name string) {
 	if name == "recent" {
 		return
 	}
-	history := m.ExpectQuery("SELECT EXISTS.*asset_favorite.*canvas_version.*REGEXP.*generation_batch.*output_asset_id.*shot_review.*skill_version.*cover_asset_id.*JSON_EXTRACT.*avatar.*work_version")
+	history := m.ExpectQuery("SELECT EXISTS.*asset_grant.*canvas_version.*REGEXP.*generation_batch.*output_asset_id.*shot_review.*skill_version.*cover_asset_id.*JSON_EXTRACT.*avatar.*work_version")
 	if name == "error" {
 		history.WillReturnError(errors.New("unavailable"))
 		return
@@ -120,7 +120,7 @@ func expectMediaFileUsage(m sqlmock.Sqlmock, name string) {
 }
 
 func TestMediaPurgeRollsBackSharedFiles(t *testing.T) {
-	for _, name := range []string{"exclusive", "shared", "recent", "legacy", "error", "favorite", "unverified cover", "shared cover", "review", "review shared", "avatar", "unused attachment", "reviewed attachment"} {
+	for _, name := range []string{"exclusive", "shared", "recent", "legacy", "error", "unverified cover", "shared cover", "review", "review shared", "avatar", "unused attachment", "reviewed attachment"} {
 		t.Run(name, func(t *testing.T) {
 			db, m := trackingDB(t)
 			old := DB
@@ -175,13 +175,6 @@ func TestMediaPurgeRollsBackSharedFiles(t *testing.T) {
 			if name != "unverified cover" {
 				m.ExpectQuery("SELECT .* FROM .storage_file. WHERE id = .*state = ").WillReturnRows(mediaFileRows(f, FileReady, 0))
 				m.ExpectQuery("SELECT .* FROM .storage_file_ref. WHERE .*asset_id = .*OR file_id = .*OR url_hash = ").WillReturnRows(refs())
-				n := 0
-				if name == "favorite" {
-					n = 1
-				}
-				m.ExpectQuery("SELECT count.* FROM .asset_favorite.").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(n))
-			}
-			if name != "favorite" && name != "unverified cover" {
 				m.ExpectQuery("SELECT count.* FROM .asset_grant.").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
 				if a.IsAuxiliary() {
 					raw := "{}"
@@ -198,7 +191,7 @@ func TestMediaPurgeRollsBackSharedFiles(t *testing.T) {
 					m.ExpectExec("UPDATE asset SET media_reviewed_at=.*WHERE id=.*media_purge_proof IS NULL.*trash_30d").WithArgs(sqlmock.AnyArg(), a.Id).WillReturnResult(sqlmock.NewResult(0, 1))
 					m.ExpectExec("UPDATE asset SET media_purge_proof=SHA2.*media_reviewed_at.*WHERE id=.*media_reviewed_at=.*media_purge_proof IS NULL").WithArgs(a.Id, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
 				}
-			} else if name != "favorite" && name != "unverified cover" && name != "avatar" {
+			} else if name != "unverified cover" && name != "avatar" {
 				m.ExpectQuery("SELECT .* FROM .asset. WHERE .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(a.Id))
 				m.ExpectExec("DELETE FROM .asset. WHERE .*deleted_at IS NOT NULL").WillReturnResult(sqlmock.NewResult(0, 1))
 				m.ExpectQuery("SELECT .* FROM .asset. WHERE id IN").WillReturnRows(sqlmock.NewRows([]string{"id"}))

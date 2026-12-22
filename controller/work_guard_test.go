@@ -96,12 +96,14 @@ func TestFreezeBeforeCanvasEdit(t *testing.T) {
 		}
 		if success {
 			m.ExpectExec("UPDATE .canvas. SET .*graph.*version.*").WillReturnResult(sqlmock.NewResult(0, 1))
+			m.ExpectExec("INSERT INTO .canvas_version.").WillReturnResult(sqlmock.NewResult(1, 1))
+			m.ExpectQuery("SELECT .* FROM .canvas_version. WHERE ").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 			m.ExpectCommit()
 		} else {
 			m.ExpectRollback()
 		}
 		cv := &model.Canvas{Id: 7, UserId: 2}
-		_, _, err := model.SaveCanvasDraft(8, cv, version, map[string]any{"graph": sent})
+		_, _, err := model.SaveCanvasDraft(8, cv, version, map[string]any{"graph": sent}, model.CanvasVersionSourceManual, "")
 		if success != (err == nil) || (scenario == "saved" && cv.FrozenWorks != 1) {
 			t.Fatalf("%s: frozen=%d error=%v", scenario, cv.FrozenWorks, err)
 		}

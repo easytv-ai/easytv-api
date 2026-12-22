@@ -437,10 +437,10 @@ func seedAssets(userId int) {
 // 模型定价由管理后台维护，避免重跑演示脚本时恢复已下架的模型。
 func seedBilling(userId int) {
 	plans := []model.MembershipPlan{
-		{Code: "starter", Name: "入门", MonthlyOrigin: 199, MonthlyPrice: 129, MonthlyPoints: 800, AddOnPoints: 400, AddOnPrice: 36, Concurrent: 6, StorageGb: 50, SortOrder: 0},
-		{Code: "creator", Name: "创作", Featured: true, MonthlyOrigin: 399, MonthlyPrice: 259, MonthlyPoints: 1800, AddOnPoints: 800, AddOnPrice: 69, Concurrent: 10, StorageGb: 130, SortOrder: 1},
-		{Code: "pro", Name: "专业", MonthlyOrigin: 999, MonthlyPrice: 599, MonthlyPoints: 5800, AddOnPoints: 2400, AddOnPrice: 199, Concurrent: 16, StorageGb: 200, SortOrder: 2},
-		{Code: "flagship", Name: "旗舰", MonthlyOrigin: 1999, MonthlyPrice: 999, MonthlyPoints: 15800, AddOnPoints: 6000, AddOnPrice: 459, Concurrent: 20, StorageGb: 500, SortOrder: 3},
+		{Code: "starter", Name: "入门", MonthlyOrigin: 199, MonthlyPrice: 129, MonthlyPoints: 800, AddOnPoints: 400, AddOnPrice: 36, Concurrent: 6, SortOrder: 0},
+		{Code: "creator", Name: "创作", Featured: true, MonthlyOrigin: 399, MonthlyPrice: 259, MonthlyPoints: 1800, AddOnPoints: 800, AddOnPrice: 69, Concurrent: 10, SortOrder: 1},
+		{Code: "pro", Name: "专业", MonthlyOrigin: 999, MonthlyPrice: 599, MonthlyPoints: 5800, AddOnPoints: 2400, AddOnPrice: 199, Concurrent: 16, SortOrder: 2},
+		{Code: "flagship", Name: "旗舰", MonthlyOrigin: 1999, MonthlyPrice: 999, MonthlyPoints: 15800, AddOnPoints: 6000, AddOnPrice: 459, Concurrent: 20, SortOrder: 3},
 	}
 	created := 0
 	for i := range plans {

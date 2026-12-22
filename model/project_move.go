@@ -47,6 +47,8 @@ type projectMoveScan struct {
 	activeCanvases   int
 	liveBlocked      bool
 	results          map[int]bool
+	shared           map[int]bool
+	mediaProofs      []int
 	copySources      map[int]bool
 	copyTimelines    map[int]CanvasTimeline
 	copyCanvasHashes map[int]string
@@ -58,7 +60,7 @@ func newProjectMoveScan(p Project, target int) *projectMoveScan {
 	s := &projectMoveScan{
 		project: p, target: target, hash: sha256.New(),
 		ids: map[int]moveLocations{}, subjects: map[int]moveLocations{}, urls: map[string]moveLocations{},
-		results: map[int]bool{}, copySources: map[int]bool{}, position: ProjectMoveBlocker{Kind: "cover"},
+		results: map[int]bool{}, shared: map[int]bool{}, copySources: map[int]bool{}, position: ProjectMoveBlocker{Kind: "cover"},
 	}
 	s.record("project", p.Id, p.UserId, p.TeamId, p.Name, p.UpdatedAt, p.CoverUrl, target)
 	s.url(p.CoverUrl)
@@ -162,7 +164,7 @@ func (s *projectMoveScan) classify(assets []Asset) {
 	usable := map[string]bool{}
 	copyURL := map[string]int{}
 	for _, a := range assets {
-		s.record("asset", a.Id, a.UserId, a.TeamId, a.ProjectId, a.FileId, a.CoverFileId, a.ImportFrom, a.Url, a.CoverUrl, a.Size, a.DeletedAt.Valid)
+		s.record("asset", a.Id, a.UserId, a.TeamId, a.ProjectId, a.FileId, a.CoverFileId, a.ImportFrom, a.Url, a.CoverUrl, a.Size, a.DeletedAt.Valid, a.LibraryCategory, s.shared[a.Id])
 		owned := a.UserId == s.project.UserId
 		belongs := owned && (a.ProjectId == s.project.Id || s.results[a.Id])
 		referenced := s.ids[a.Id] != nil || s.urls[a.Url] != nil || s.urls[a.CoverUrl] != nil
@@ -179,12 +181,21 @@ func (s *projectMoveScan) classify(assets []Asset) {
 			moving = false
 		}
 		if moving {
-			s.move = append(s.move, a.Id)
-			if !a.DeletedAt.Valid && a.Size > 0 {
-				s.AdditionalBytes += a.Size
+			if a.LibraryCategory != "" || s.shared[a.Id] {
+				// 阻止直接移动，允许继续预览经授权的“仅复制当前版本”。
+				s.ReplacementCount++
+				s.Blockers = s.Blockers.add(ProjectMoveBlocker{Kind: "project", Reason: "shared"})
+			} else {
+				s.move = append(s.move, a.Id)
+				if a.MediaPurgeProof != "" && a.DeletedAt.Valid {
+					s.mediaProofs = append(s.mediaProofs, a.Id)
+				}
+				if !a.DeletedAt.Valid && a.Size > 0 {
+					s.AdditionalBytes += a.Size
+				}
 			}
 		}
-		valid := !a.DeletedAt.Valid && (moving || target)
+		valid := !a.DeletedAt.Valid && a.SourceRemoveReason != "expired" && (moving || target)
 		if valid && !moving && referenced {
 			s.RetainedCount++
 		}
@@ -360,6 +371,10 @@ func projectMove(ctx context.Context, authorId, projectId, target int, revision 
 		if len(scan.move) == 0 {
 			return nil
 		}
+		verified, err := lockProjectMediaProofs(tx, scan.mediaProofs)
+		if err != nil {
+			return err
+		}
 		result = tx.Unscoped().Model(&Asset{}).Where("user_id = ? AND team_id = ? AND id IN ?", authorId, p.TeamId, scan.move).Update("team_id", target)
 		if result.Error != nil {
 			return result.Error
@@ -367,7 +382,7 @@ func projectMove(ctx context.Context, authorId, projectId, target int, revision 
 		if result.RowsAffected != int64(len(scan.move)) {
 			return ErrProjectMoveChanged
 		}
-		return nil
+		return refreshProjectMediaProofs(tx, verified, authorId, target)
 	}, &sql.TxOptions{ReadOnly: preview})
 	if err != nil {
 		return nil, err

@@ -47,7 +47,7 @@ func (s *projectMoveScan) importCurrent(tx *gorm.DB) (map[int]int, error) {
 	}
 	for _, id := range ids {
 		a := assets[id]
-		if a == nil || a.UserId != p.UserId || a.TeamId != p.TeamId || a.ImportFrom != 0 ||
+		if a == nil || a.UserId != p.UserId || a.TeamId != p.TeamId || a.ImportFrom != 0 || a.SourceRemoveReason == "expired" ||
 			(a.ProjectId != p.Id && !s.results[id]) || a.Url == "" {
 			return nil, ErrProjectMoveChanged
 		}

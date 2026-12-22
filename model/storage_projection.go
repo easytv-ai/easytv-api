@@ -387,7 +387,7 @@ func (p *storageProjection) resolveFileRefs(tx *gorm.DB, table string, refs bind
 	if len(ids) > 0 {
 		sort.Ints(ids)
 		var rows []Asset
-		if err := tx.Unscoped().Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "user_id", "team_id", "file_id", "source", "purpose", "library_category", "deleted_at").Where("id IN ?", ids).Order("id").Find(&rows).Error; err != nil {
+		if err := tx.Unscoped().Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "user_id", "team_id", "file_id", "source", "purpose", "library_category", "source_remove_reason", "deleted_at").Where("id IN ?", ids).Order("id").Find(&rows).Error; err != nil {
 			return err
 		}
 		for _, a := range rows {
@@ -426,6 +426,9 @@ func (p *storageProjection) resolveFileRefs(tx *gorm.DB, table string, refs bind
 			continue
 		}
 		a := assets[r.AssetId]
+		if a.SourceRemoveReason == "expired" && r.RequiresAsset {
+			return ErrAssetInTrash
+		}
 		// Old graphs may already contain unavailable assets. Preserve their
 		// bindings on save, without reviving them or granting new access.
 		if r.RequiresAsset && a.DeletedAt.Valid && !a.IsTemporaryMedia() {

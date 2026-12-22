@@ -45,9 +45,9 @@ func ValidLibraryCategory(category string) bool {
 	return false
 }
 
-// IsLibrary 默认只列主动收录的素材。收藏未指定来源时可跨来源查看。
+// IsLibrary 默认只列主动收录的素材。
 func (filter AssetFilter) IsLibrary() bool {
-	return filter.Source == AssetLibrary || (filter.Source == "" && !filter.Favorite)
+	return filter.Source == AssetLibrary || filter.Source == ""
 }
 
 // 旧数据的内部清理仍按原有用途判断，不依赖前台列表是否显示。
@@ -62,10 +62,6 @@ func assetSourceRows(db *gorm.DB, source string) *gorm.DB {
 		return db.Where("source IN ?", sources)
 	}
 	return db.Where("source = ?", source)
-}
-
-func favoriteAssets(db *gorm.DB) *gorm.DB {
-	return visibleAssets(db).Where("(source_removed_at IS NULL OR library_category <> '')")
 }
 
 func lockAssetEditor(tx *gorm.DB, userID, teamID int) error {
@@ -99,7 +95,7 @@ func SetLibraryCategoryTx(tx *gorm.DB, userID, teamID, id int, previous, categor
 	if err != nil {
 		return wrapNotFound(err)
 	}
-	if a.IsAuxiliary() || a.Url == "" || !IsValidAssetType(a.Type) {
+	if a.SourceRemoveReason == "expired" || a.IsAuxiliary() || a.Url == "" || !IsValidAssetType(a.Type) {
 		return ErrNotFound
 	}
 	if a.LibraryCategory == category {
