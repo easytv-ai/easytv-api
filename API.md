@@ -188,8 +188,10 @@
 | category | string(50) | 分类（专业影视 / 商业广告 / 短剧漫剧 / 动漫游戏 / 音乐MV / 自媒体创作 / 通用技能 / 发现） |
 | cover_url / video_url | string | 封面、示例视频 |
 | scene / howto / output | string | 适用场景、输入说明、产出说明（技能弹窗三段文案） |
+| example | mediumtext | 试一试预填的用户口吻例句，上限 4000 字符，可含 `[[槽名:默认值]]`。列表也会返回。旧数据为空，不会把 guide 当例句 |
+| example_assets | json | 试一试示例图 `[{id, url, name}]`（写入也认 `asset_id`），最多 5 张。列表也会返回；空为 `[]` |
 | prompt | text | 提示词模板，`{{prompt}}` 占位 |
-| guide | text | 执行规则：这个技能要求 AI 按什么步骤做、必须问清什么、有哪些约束。上限 4000 字符 |
+| guide | text | 执行规则：写给导演，使用者看不到。这个技能要求 AI 按什么步骤做、必须问清什么、有哪些约束。上限 30000 字符 |
 | output_format | text | 输出格式说明：产出应该长什么样。上限 4000 字符 |
 | uses / stars | int | 使用次数、收藏数（收藏表 `skill_favorite`，用户 × 技能唯一） |
 | graph / graph_nodes | | 画布模板：从画布「存为 Skill」写入（去掉任务状态与资产 ID），列表只返回 `graph_nodes`，详情返回 `graph`；进入画布时有模板则整块载入并把节点里的 `{{prompt}}` 替换为灵感 |
@@ -202,7 +204,7 @@
 `【执行规则】…【输出格式】…【用户需求】…` 的顺序拼在提示词最前面（主体描述等用户内容拼完之后再包，保证规则稳定排在最前）。
 图片 / 视频任务不注入——那些提示词直接进模型，混入执行规则只会污染画面。两个字段都留空时提示词原样透传。
 
-公开：`GET /skill?category=&keyword=`（仅已上架）、`GET /skill/:id`（使用次数 +1）。
+公开：`GET /skill?category=&keyword=`（仅已上架）、`GET /skill/:id`（使用次数 +1）。列表与详情都返回 `example` / `example_assets`，供技能页「试一试」预填用户例句和示例图；`guide` 只注入导演，不预填进输入框。
 
 后台管理：`GET /admin/skill` 可选 `source`（缺省全部，`official` 官方 / `user` 用户私有）；私有 Skill（user_id > 0）后台只允许下架（status 2），不允许编辑内容、不允许重新上架、不允许删除（`DELETE /admin/skill/:id` 返回错误）。
 
@@ -368,9 +370,11 @@
 | DELETE | `/user/comment/:id` | 删除评论 | 本人或作品作者 |
 | POST | `/user/comment/:id/report` | 举报评论 | `{ reason, content? }` |
 | GET | `/user/skill` | 我的私有 Skill | `keyword?` |
-| POST / PUT / DELETE | `/user/skill`、`/user/skill/:id` | 新建 / 修改 / 删除私有 Skill | `{ title, guide?, prompt?, description?, category?, cover_asset_id?, cover_url?, video_asset_id?, video_url?, scene?, howto?, output?, canvas_id? }`。创建需填写 guide 或 prompt，`canvas_id` 把该画布（去敏后的 graph）存为模板，传 0 清除。待审或有线上版本时，编辑须明确传 `save_as_draft:true`，只保存为草稿。删除前须下架并撤销待审 |
-| POST | `/user/skill/distill` | 从 1–5 个参考视频蒸馏技能草稿（不落库） | `{ asset_ids, frame_ids? }`。`frame_ids` 为浏览器 ffmpeg 抽出的关键帧图片资产；有则服务端不再跑 ffmpeg。走看图模型，返回 `{ title, description, category, guide, cover_url?, video_url? }`，成功按文本模型扣积分 |
-| POST | `/user/skill/import` | 从 SKILL.md / ZIP 导入技能草稿（不落库） | multipart `file`，≤50MB；ZIP 须含 `SKILL.md`，返回同上（无封面 / 示例视频） |
+| POST / PUT / DELETE | `/user/skill`、`/user/skill/:id` | 新建 / 修改 / 删除私有 Skill | `{ title, guide?, prompt?, description?, category?, cover_asset_id?, cover_url?, video_asset_id?, video_url?, scene?, howto?, output?, example?, example_assets?, canvas_id? }`。`example` 为试一试预填例句（可含 `[[槽名:默认值]]`），`example_assets` 为最多 5 张示例图。创建需填写 guide 或 prompt。简介 / 准备 / 产出 / 例句留空时，保存会按文本模型从 `guide` 抽出（已有内容不覆盖；抽不出仍保存）。`canvas_id` 把该画布（去敏后的 graph）存为模板，传 0 清除。待审或有线上版本时，编辑须明确传 `save_as_draft:true`，只保存为草稿。删除前须下架并撤销待审 |
+| POST | `/user/skill/distill` | 从 1–5 个参考视频蒸馏技能草稿（不落库） | `{ asset_ids, frame_ids? }`。`frame_ids` 为浏览器 ffmpeg 抽出的关键帧图片资产；有则服务端不再跑 ffmpeg。走看图模型，返回 `{ title, description, category, guide, howto?, output?, example?, cover_url?, video_url? }`，成功按文本模型扣积分 |
+| POST | `/user/skill/import` | 从 SKILL.md / ZIP 导入技能草稿（不落库） | multipart `file`，≤50MB；ZIP 须含 `SKILL.md`，返回 `{ title, description, category, guide, howto?, output?, example? }`（无封面 / 示例视频）；YAML 头可带 `example` / `howto` / `output`。缺省时按文本模型从 `guide` 抽出，成功扣积分；抽不出仍返回解析结果 |
+| POST | `/user/skill/infer` | 从技能指令抽出简介 / 准备 / 产出 / 试一试例句（不落库） | `{ title?, description?, category?, guide, howto?, output?, example?, overwrite? }`。`guide` 必填。默认 `overwrite=true`（覆盖已有例句）。走文本模型，返回与导入相同的草稿字段，成功扣积分 |
+| POST | `/user/skill/author` | 技能教练对话：写或改 SKILL.md（不落库） | `{ message, markdown?, history? }`。`message` 必填。`history` 为最近若干轮 `{ role, content }`（user / assistant）。走文本模型，返回 `{ reply, markdown? }`：`markdown` 有值时前端整份替换 SKILL.md，只提问时为空。成功扣积分 |
 | GET | `/user/skill/:id` | 我的 Skill 详情（含 `graph`），官方已上架技能也可读 | |
 | GET | `/user/skill/favorites` | 我的收藏 | `keyword? / category?` |
 | POST | `/user/skill/:id/favorite` | 收藏 / 取消收藏（切换） | 返回 `{ favorited, stars }` |

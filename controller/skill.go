@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -165,6 +166,9 @@ type userSkillPayload struct {
 	Scene        *string `json:"scene"`
 	Howto        *string `json:"howto"`
 	Output       *string `json:"output"`
+	Example      *string `json:"example"`
+	// ExampleAssets 试一试示例图。省略表示不改；传 [] 清空。
+	ExampleAssets json.RawMessage `json:"example_assets"`
 	// Shared 共享给团队（API.md 10.10）；用户不在团队时置 true 会报错
 	Shared *bool `json:"shared"`
 }
@@ -254,6 +258,24 @@ func (p *userSkillPayload) fields() (map[string]any, string) {
 	return f, ""
 }
 
+func (p *userSkillPayload) attachExample(f map[string]any, userId, teamId int) string {
+	if p.Example != nil {
+		example, msg := service.NormalizeSkillExample(*p.Example)
+		if msg != "" {
+			return msg
+		}
+		f["example"] = example
+	}
+	if p.ExampleAssets != nil {
+		raw, err := service.NormalizeSkillExampleAssets(p.ExampleAssets, userId, teamId)
+		if err != nil {
+			return err.Error()
+		}
+		f["example_assets"] = raw
+	}
+	return ""
+}
+
 func strField(f map[string]any, k string) string {
 	v, _ := f[k].(string)
 	return v
@@ -319,6 +341,10 @@ func CreateMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, msg)
 		return
 	}
+	if msg := req.attachExample(f, userId, teamIdOf(c)); msg != "" {
+		common.ApiErrorMsg(c, msg)
+		return
+	}
 	if strings.TrimSpace(strField(f, "guide")) == "" && strings.TrimSpace(strField(f, "prompt")) == "" {
 		common.ApiErrorMsg(c, "请填写技能指令")
 		return
@@ -331,6 +357,7 @@ func CreateMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, msg)
 		return
 	}
+	applyInferredUserFacing(c, f, nil)
 	str := func(k string) string { return strField(f, k) }
 	nickname := ""
 	if u, err := model.GetUserById(userId); err == nil && u != nil {
@@ -352,10 +379,12 @@ func CreateMySkill(c *gin.Context) {
 		Prompt:       str("prompt"),
 		Guide:        str("guide"),
 		OutputFormat: str("output_format"),
-		Scene:        str("scene"),
-		Howto:        str("howto"),
-		Output:       str("output"),
-		Status:       model.SkillStatusOn,
+		Scene:         str("scene"),
+		Howto:         str("howto"),
+		Output:        str("output"),
+		Example:       str("example"),
+		ExampleAssets: str("example_assets"),
+		Status:        model.SkillStatusOn,
 		Graph:        str("graph"),
 	}
 	if v, ok := f["graph_nodes"].(int); ok {
@@ -424,7 +453,116 @@ func ImportMySkill(c *gin.Context) {
 		return
 	}
 	service.NormalizeSkillDraftCategory(draft)
+	if err := service.FillSkillUserFacing(c.Request.Context(), c.GetInt("id"), teamIdOf(c), draft, false); err != nil {
+		common.SysError("skill import infer: " + err.Error())
+	}
 	common.ApiSuccess(c, draft)
+}
+
+func skillDraftFromFields(f map[string]any, cur *model.Skill) *service.SkillDraft {
+	d := &service.SkillDraft{}
+	if cur != nil {
+		d.Title, d.Description, d.Category = cur.Title, cur.Description, cur.Category
+		d.Guide, d.Howto, d.Output, d.Example = cur.Guide, cur.Howto, cur.Output, cur.Example
+	}
+	overlay := func(k string, dst *string) {
+		if v, ok := f[k].(string); ok {
+			*dst = v
+		}
+	}
+	overlay("title", &d.Title)
+	overlay("description", &d.Description)
+	overlay("category", &d.Category)
+	overlay("guide", &d.Guide)
+	overlay("howto", &d.Howto)
+	overlay("output", &d.Output)
+	overlay("example", &d.Example)
+	return d
+}
+
+func writeInferredUserFacing(f map[string]any, cur *model.Skill, d *service.SkillDraft) {
+	if d == nil {
+		return
+	}
+	curDesc, curHowto, curOut, curEx := "", "", "", ""
+	if cur != nil {
+		curDesc, curHowto, curOut, curEx = cur.Description, cur.Howto, cur.Output, cur.Example
+	}
+	setIfEmpty := func(key, got, current string) {
+		if strings.TrimSpace(got) == "" {
+			return
+		}
+		if v, ok := f[key].(string); ok && strings.TrimSpace(v) != "" {
+			return
+		}
+		if _, ok := f[key]; !ok && strings.TrimSpace(current) != "" {
+			return
+		}
+		f[key] = got
+	}
+	setIfEmpty("description", d.Description, curDesc)
+	setIfEmpty("howto", d.Howto, curHowto)
+	setIfEmpty("output", d.Output, curOut)
+	setIfEmpty("example", d.Example, curEx)
+}
+
+func applyInferredUserFacing(c *gin.Context, f map[string]any, current *model.Skill) {
+	draft := skillDraftFromFields(f, current)
+	if err := service.FillSkillUserFacing(c.Request.Context(), c.GetInt("id"), teamIdOf(c), draft, false); err != nil {
+		common.SysError("skill save infer: " + err.Error())
+		return
+	}
+	writeInferredUserFacing(f, current, draft)
+}
+
+// InferMySkill 从技能指令抽出简介 / 准备 / 产出 / 试一试例句（POST /user/skill/infer）。
+func InferMySkill(c *gin.Context) {
+	var req struct {
+		Title       string `json:"title"`
+		Description string `json:"description"`
+		Category    string `json:"category"`
+		Guide       string `json:"guide"`
+		Howto       string `json:"howto"`
+		Output      string `json:"output"`
+		Example     string `json:"example"`
+		Overwrite   *bool  `json:"overwrite"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorMsg(c, "无效的参数")
+		return
+	}
+	overwrite := true
+	if req.Overwrite != nil {
+		overwrite = *req.Overwrite
+	}
+	userId, teamId := c.GetInt("id"), teamIdOf(c)
+	draft := &service.SkillDraft{
+		Title: req.Title, Description: req.Description, Category: req.Category,
+		Guide: req.Guide, Howto: req.Howto, Output: req.Output, Example: req.Example,
+	}
+	runAI(c, req, func(ctx context.Context) (any, error) {
+		if err := service.FillSkillUserFacing(ctx, userId, teamId, draft, overwrite); err != nil {
+			return nil, err
+		}
+		return draft, nil
+	})
+}
+
+// AuthorMySkill 技能教练对话：写或改 SKILL.md（POST /user/skill/author）。
+func AuthorMySkill(c *gin.Context) {
+	var req struct {
+		Message  string                    `json:"message"`
+		Markdown string                    `json:"markdown"`
+		History  []service.SkillAuthorTurn `json:"history"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorMsg(c, "无效的参数")
+		return
+	}
+	userId, teamId := c.GetInt("id"), teamIdOf(c)
+	runAI(c, req, func(ctx context.Context) (any, error) {
+		return service.AuthorSkillMarkdown(ctx, userId, teamId, req.Message, req.Markdown, req.History)
+	})
 }
 
 func editableSkill(c *gin.Context, id int, saveAsDraft bool) *model.Skill {
@@ -469,6 +607,10 @@ func UpdateMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, msg)
 		return
 	}
+	if msg := req.attachExample(f, c.GetInt("id"), teamIdOf(c)); msg != "" {
+		common.ApiErrorMsg(c, msg)
+		return
+	}
 	if msg := applyCanvasTemplate(c.GetInt("id"), req.CanvasId, f); msg != "" {
 		common.ApiErrorMsg(c, msg)
 		return
@@ -477,6 +619,7 @@ func UpdateMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, msg)
 		return
 	}
+	applyInferredUserFacing(c, f, s)
 	if len(f) == 0 {
 		common.ApiErrorMsg(c, "没有需要更新的字段")
 		return

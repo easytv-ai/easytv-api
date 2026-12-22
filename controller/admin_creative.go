@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -671,7 +672,10 @@ type skillPayload struct {
 	Scene       *string `json:"scene"`
 	Howto       *string `json:"howto"`
 	Output      *string `json:"output"`
-	Prompt      *string `json:"prompt"`
+	Example     *string `json:"example"`
+	// ExampleAssets 试一试示例图。省略表示不改；传 [] 清空。
+	ExampleAssets json.RawMessage `json:"example_assets"`
+	Prompt        *string         `json:"prompt"`
 	// 执行契约（只影响文本任务）
 	Guide        *string `json:"guide"`
 	OutputFormat *string `json:"output_format"`
@@ -729,6 +733,20 @@ func (p *skillPayload) fields() (map[string]any, string) {
 	if p.Output != nil {
 		fields["output"] = trimLimit(*p.Output, 500)
 	}
+	if p.Example != nil {
+		example, msg := service.NormalizeSkillExample(*p.Example)
+		if msg != "" {
+			return nil, msg
+		}
+		fields["example"] = example
+	}
+	if p.ExampleAssets != nil {
+		raw, err := service.NormalizeSkillExampleAssets(p.ExampleAssets, 0, 0)
+		if err != nil {
+			return nil, err.Error()
+		}
+		fields["example_assets"] = raw
+	}
 	if p.Prompt != nil {
 		prompt := strings.TrimSpace(*p.Prompt)
 		if len([]rune(prompt)) > service.SkillPromptMaxChars {
@@ -785,6 +803,8 @@ func AdminCreateSkill(c *gin.Context) {
 	s.Scene = str("scene")
 	s.Howto = str("howto")
 	s.Output = str("output")
+	s.Example = str("example")
+	s.ExampleAssets = str("example_assets")
 	s.Prompt = str("prompt")
 	s.Guide = str("guide")
 	s.OutputFormat = str("output_format")

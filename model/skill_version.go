@@ -21,11 +21,13 @@ type SkillVersion struct {
 	VideoAssetId int
 	CoverUrl     string `gorm:"type:varchar(1000)"`
 	VideoUrl     string `gorm:"type:varchar(1000)"`
-	Scene        string `gorm:"type:varchar(200)"`
-	Howto        string `gorm:"type:varchar(500)"`
-	Output       string `gorm:"type:varchar(500)"`
-	Prompt       string `gorm:"type:text"`
-	Guide        string `gorm:"type:mediumtext"`
+	Scene         string `gorm:"type:varchar(200)"`
+	Howto         string `gorm:"type:varchar(500)"`
+	Output        string `gorm:"type:varchar(500)"`
+	Example       string `gorm:"type:mediumtext"`
+	ExampleAssets string `gorm:"type:text"`
+	Prompt        string `gorm:"type:text"`
+	Guide         string `gorm:"type:mediumtext"`
 	OutputFormat string `gorm:"type:mediumtext"`
 	Graph        string `gorm:"type:longtext"`
 	GraphNodes   int
@@ -53,6 +55,7 @@ func skillVersion(s *Skill, kind string, changes map[string]any) *SkillVersion {
 		CoverAssetId: number("cover_asset_id", s.CoverAssetId), VideoAssetId: number("video_asset_id", s.VideoAssetId),
 		CoverUrl: text("cover_url", s.CoverUrl), VideoUrl: text("video_url", s.VideoUrl),
 		Scene: text("scene", s.Scene), Howto: text("howto", s.Howto), Output: text("output", s.Output),
+		Example: text("example", s.Example), ExampleAssets: text("example_assets", s.ExampleAssets),
 		Prompt: text("prompt", s.Prompt), Guide: text("guide", s.Guide), OutputFormat: text("output_format", s.OutputFormat),
 		Graph: text("graph", s.Graph), GraphNodes: number("graph_nodes", s.GraphNodes),
 	}
@@ -62,8 +65,10 @@ func (v *SkillVersion) apply(s *Skill) {
 	s.Title, s.Category, s.Description = v.Title, v.Category, v.Description
 	s.CoverAssetId, s.VideoAssetId, s.CoverUrl, s.VideoUrl = v.CoverAssetId, v.VideoAssetId, v.CoverUrl, v.VideoUrl
 	s.Scene, s.Howto, s.Output = v.Scene, v.Howto, v.Output
+	s.Example, s.ExampleAssets = v.Example, v.ExampleAssets
 	s.Prompt, s.Guide, s.OutputFormat = v.Prompt, v.Guide, v.OutputFormat
 	s.Graph, s.GraphNodes, s.GraphView = v.Graph, v.GraphNodes, nil
+	s.attachExampleAssets()
 }
 
 func (v *SkillVersion) publishInto(fields map[string]any) {
@@ -71,6 +76,7 @@ func (v *SkillVersion) publishInto(fields map[string]any) {
 	fields["cover_asset_id"], fields["video_asset_id"] = v.CoverAssetId, v.VideoAssetId
 	fields["cover_url"], fields["video_url"] = v.CoverUrl, v.VideoUrl
 	fields["scene"], fields["howto"], fields["output"] = v.Scene, v.Howto, v.Output
+	fields["example"], fields["example_assets"] = v.Example, v.ExampleAssets
 	fields["prompt"], fields["guide"], fields["output_format"] = v.Prompt, v.Guide, v.OutputFormat
 	fields["graph"], fields["graph_nodes"] = v.Graph, v.GraphNodes
 }

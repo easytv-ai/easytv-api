@@ -262,6 +262,8 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/skill", controller.CreateMySkill)
 				selfRoute.POST("/skill/distill", middleware.UserCriticalRateLimit("task"), controller.DistillMySkill)
 				selfRoute.POST("/skill/import", middleware.UserCriticalRateLimit("task"), controller.ImportMySkill)
+				selfRoute.POST("/skill/infer", middleware.UserCriticalRateLimit("task"), controller.InferMySkill)
+				selfRoute.POST("/skill/author", middleware.UserCriticalRateLimit("task"), controller.AuthorMySkill)
 				selfRoute.POST("/skill/:id/submit", controller.SubmitMySkill)
 				selfRoute.POST("/skill/:id/withdraw", controller.WithdrawMySkill)
 				selfRoute.GET("/creator/summary", controller.GetCreatorSummary)

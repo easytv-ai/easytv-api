@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"easytv-api/common"
 
@@ -32,7 +33,12 @@ type Skill struct {
 	Scene              string `json:"scene" gorm:"type:varchar(200);default:'';comment:适用场景"`
 	Howto              string `json:"howto" gorm:"type:varchar(500);default:'';comment:输入说明"`
 	Output             string `json:"output" gorm:"type:varchar(500);default:'';comment:产出说明"`
-	Prompt             string `json:"prompt" gorm:"type:text;comment:旧提示词模板，可空；{{prompt}} 为用户需求占位"`
+	// Example 试一试预填的用户口吻例句，可含 [[槽名:默认值]]。旧数据留空，不把 guide 当例句。
+	Example string `json:"example" gorm:"type:mediumtext;comment:试一试预填的用户例句，可含 [[槽:默认]]"`
+	// ExampleAssets 示例图 JSON；列表也返回。View 给前端数组，空为 []。
+	ExampleAssets     string          `json:"-" gorm:"type:text;comment:示例图 JSON [{id,url,name}]，最多5张"`
+	ExampleAssetsView json.RawMessage `json:"example_assets" gorm:"-"`
+	Prompt            string          `json:"prompt" gorm:"type:text;comment:旧提示词模板，可空；{{prompt}} 为用户需求占位"`
 	// Guide 技能正文。只有文本任务会注入，图片 / 视频的提示词直接进模型。
 	Guide        string `json:"guide" gorm:"type:mediumtext;comment:技能指令 Markdown，文本任务作为前置指令注入"`
 	OutputFormat string `json:"output_format" gorm:"type:mediumtext;comment:旧的输出格式，随技能指令一起注入"`
@@ -146,6 +152,61 @@ func (s *Skill) WithGraph() *Skill {
 }
 
 func (Skill) TableName() string { return "skill" }
+
+// SkillExampleAsset 试一试示例图。官方技能可以只有 url。
+// JSON 输出 id；写入同时认 id 与 asset_id。
+type SkillExampleAsset struct {
+	Id   int    `json:"id"`
+	URL  string `json:"url"`
+	Name string `json:"name"`
+}
+
+func (a *SkillExampleAsset) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		Id      int    `json:"id"`
+		AssetId int    `json:"asset_id"`
+		URL     string `json:"url"`
+		Name    string `json:"name"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	id := raw.Id
+	if id == 0 {
+		id = raw.AssetId
+	}
+	a.Id, a.URL, a.Name = id, raw.URL, raw.Name
+	return nil
+}
+
+func (s *Skill) AfterFind(*gorm.DB) error {
+	s.attachExampleAssets()
+	return nil
+}
+
+func (s *Skill) AfterCreate(*gorm.DB) error {
+	s.attachExampleAssets()
+	return nil
+}
+
+func (s *Skill) attachExampleAssets() {
+	raw := strings.TrimSpace(s.ExampleAssets)
+	if raw == "" || raw == "null" || !json.Valid([]byte(raw)) {
+		s.ExampleAssetsView = json.RawMessage("[]")
+		return
+	}
+	var items []SkillExampleAsset
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		s.ExampleAssetsView = json.RawMessage("[]")
+		return
+	}
+	b, err := json.Marshal(items)
+	if err != nil {
+		s.ExampleAssetsView = json.RawMessage("[]")
+		return
+	}
+	s.ExampleAssetsView = b
+}
 
 const (
 	SkillStatusOn  = 1
