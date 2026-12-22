@@ -23,7 +23,8 @@ type RetentionPreview struct {
 // project-only/auxiliary files stay in their respective recovery programs.
 func lifecycleCandidates(tx *gorm.DB, until int64) *gorm.DB {
 	return tx.Model(&Asset{}).Where("retention_policy>0 AND source_expires_at>0 AND source_expires_at<=? AND source_removed_at IS NULL", until).
-		Where("COALESCE(purpose,'')='' AND source IN ?", []string{AssetSourceGenerated, AssetSourceCompose, AssetSourceUpload, AssetSourceImport})
+		Where("COALESCE(purpose,'')='' AND source IN ?", []string{AssetSourceGenerated, AssetSourceCompose, AssetSourceUpload, AssetSourceImport}).
+		Where("COALESCE(project_id,0)=0 AND NOT " + projectRetainsSource)
 }
 
 func PreviewRetention(ctx context.Context) (RetentionPreview, error) {
@@ -79,13 +80,6 @@ func checkLifecyclePage(tx *gorm.DB, p RetentionPolicy, now int64, rows []Asset,
 	for _, id := range ids {
 		protected[id] = false
 	}
-	var trashed []int
-	if err := tx.Model(&Asset{}).Where("id IN ? AND "+inTrashProject, ids).Pluck("id", &trashed).Error; err != nil {
-		return err
-	}
-	for _, id := range trashed {
-		protected[id] = true
-	}
 	if err := legacyAssetProtection(tx, ids, protected); err != nil {
 		return err
 	}
@@ -105,6 +99,30 @@ func checkLifecyclePage(tx *gorm.DB, p RetentionPolicy, now int64, rows []Asset,
 	for _, r := range refs {
 		originals[r.OwnerId] = r
 	}
+	// 旧项目封面、画布与时间线可能只存了 URL，没有素材 ID 或文件投影。
+	// 仅对可能到期的这一小批文件核验，避免未能核实的记录先从历史消失。
+	var verify []int
+	for _, a := range rows {
+		flag, known := flags[a.Id]
+		if known && a.ProjectId == 0 && a.LibraryCategory == "" && !protected[a.Id] && !flag.Used && !flag.ProjectRetained &&
+			matchesPurgeBinding(a, byID[a.FileId], originals[a.Id], false) {
+			verify = append(verify, a.Id)
+		}
+	}
+	verified := map[int]bool{}
+	if len(verify) > 0 {
+		urlSQL, args := legacyCanvasURL(nil)
+		var checks []struct {
+			Id     int
+			Pinned bool
+		}
+		if err := tx.Model(&Asset{}).Select("id, ("+urlSQL+") AS pinned", args...).Where("id IN ?", verify).Where(legacyScopeSQL).Scan(&checks).Error; err != nil {
+			return err
+		}
+		for _, c := range checks {
+			protected[c.Id], verified[c.Id] = c.Pinned, true
+		}
+	}
 	for _, a := range rows {
 		flag, known := flags[a.Id]
 		f := byID[a.FileId]
@@ -113,11 +131,11 @@ func checkLifecyclePage(tx *gorm.DB, p RetentionPolicy, now int64, rows []Asset,
 			preview.Scanned++
 		}
 		switch {
-		case protected[a.Id] || a.LibraryCategory != "" || flag.Used:
+		case protected[a.Id] || a.LibraryCategory != "" || flag.Used || flag.ProjectRetained:
 			if preview != nil {
 				preview.Protected++
 			}
-		case !known || deadline == 0 || !matchesPurgeBinding(a, f, originals[a.Id], false):
+		case !known || !verified[a.Id] || deadline == 0:
 			if preview != nil {
 				preview.Unresolved++
 			}
@@ -127,7 +145,7 @@ func checkLifecyclePage(tx *gorm.DB, p RetentionPolicy, now int64, rows []Asset,
 					preview.Expiring++
 				}
 			} else if deadline > a.SourceExpiresAt {
-				if err := tx.Model(&a).Updates(map[string]any{"last_unreferenced_at": flag.Released, "source_expires_at": deadline}).Error; err != nil {
+				if err := tx.Model(&a).Updates(map[string]any{"last_unreferenced_at": max(a.LastUnreferencedAt, flag.Released), "source_expires_at": deadline}).Error; err != nil {
 					return err
 				}
 			}
@@ -148,7 +166,7 @@ func checkLifecyclePage(tx *gorm.DB, p RetentionPolicy, now int64, rows []Asset,
 			if !p.Enabled {
 				return ErrPurgePaused
 			}
-			res := lifecycleCandidates(tx, now).Where("id=? AND COALESCE(library_category,'')='' AND NOT "+lifecycleUsed+" AND NOT "+inTrashProject, a.Id).
+			res := lifecycleCandidates(tx, now).Where("id=? AND COALESCE(library_category,'')='' AND NOT "+lifecycleUsed, a.Id).
 				Updates(map[string]any{"source_removed_at": now, "source_remove_reason": "expired", "recycle_after": gorm.Expr("GREATEST(COALESCE(recycle_after,0),?)", now+int64(p.GraceDays)*daySeconds)})
 			if res.Error != nil {
 				return res.Error
@@ -178,12 +196,8 @@ func SweepAssetSources(ctx context.Context, p RetentionPolicy, after int) (int, 
 		next = ids[len(ids)-1]
 	}
 	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		current, err := readPolicy(tx)
-		if err != nil {
+		if err := checkSweepPolicy(tx, p); err != nil {
 			return err
-		}
-		if !current.Enabled || current.Revision != p.Revision {
-			return ErrRetentionConflict
 		}
 		var rows []Asset
 		if err := lifecycleCandidates(tx, now).Clauses(clause.Locking{Strength: "UPDATE"}).Where("id IN ?", ids).Order("id").Find(&rows).Error; err != nil {

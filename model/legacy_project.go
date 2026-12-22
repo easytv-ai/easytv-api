@@ -7,11 +7,26 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// 等待状态的项目没有到期时间，自动彻删只接受 projectTrashPolicy。
+// 等待状态没有到期时间，不能参与到期巡检。
 // 按项目或画布恢复时，已有恢复流程会一起清除批次、策略和期限。
 const legacyProjectWaiting = 2
 
-// 旧版项目级联移除时写入 GetRandomString(32)，缺失批次不能按删除时间推断。
+// 没有原始批次的早期项目使用独立标识，不伪造批次，继续允许用户逐张选择恢复。
+const unbatchedTrashPolicy = 3
+
+// 有批次就必须完全匹配。无批次时要求整个项目均已删除，且无独立提前删除的画布。
+// 不允许把带批次的项目降级成无批次处理。
+func projectCanvasMatches(p Project, c Canvas) bool {
+	if !c.DeletedAt.Valid || c.UserId != p.UserId || c.TrashBatch != p.TrashBatch {
+		return false
+	}
+	if p.TrashBatch != "" {
+		return true
+	}
+	return (p.TrashPolicy == 0 || p.TrashPolicy == legacyProjectWaiting || p.TrashPolicy == unbatchedTrashPolicy) && p.DeletedAt.Valid &&
+		!c.DeletedAt.Time.Before(p.DeletedAt.Time)
+}
+
 var legacyTrashBatch = regexp.MustCompile("^[a-zA-Z0-9]{32}$")
 
 func legacyProjectRows(tx *gorm.DB) *gorm.DB {
@@ -23,13 +38,15 @@ func legacyProjectRows(tx *gorm.DB) *gorm.DB {
 func classifyLegacyProjects(tx *gorm.DB, rows []Project, lock bool) (eligible []int, protected int, unresolved int, err error) {
 	projects := make(map[int]Project)
 	var ids, users, teams []int
+	var valid []Project
 	for _, p := range rows {
 		if p.Id <= 0 || p.UserId <= 0 || p.TeamId < 0 || p.TrashPolicy != 0 || p.TrashExpiresAt != 0 ||
-			!p.DeletedAt.Valid || p.DeletedAt.Time.Unix() <= 0 || !legacyTrashBatch.MatchString(p.TrashBatch) {
+			!p.DeletedAt.Valid || p.DeletedAt.Time.Unix() <= 0 || (p.TrashBatch != "" && !legacyTrashBatch.MatchString(p.TrashBatch)) {
 			unresolved++
 			continue
 		}
 		projects[p.Id] = p
+		valid = append(valid, p)
 		ids = append(ids, p.Id)
 		users = append(users, p.UserId)
 		if p.TeamId > 0 {
@@ -73,26 +90,34 @@ func classifyLegacyProjects(tx *gorm.DB, rows []Project, lock bool) (eligible []
 	}
 	var canvasIDs []int
 	canvasProjects := map[int]int{}
+	byProject := map[int][]int{}
 	for _, cv := range canvases {
 		p := projects[cv.ProjectId]
 		switch {
-		case cv.UserId != p.UserId || !cv.DeletedAt.Valid || cv.TrashBatch != p.TrashBatch:
+		case !projectCanvasMatches(p, cv):
 			invalid[p.Id] = true
 		case cv.ShareEnabled || cv.ShareToken != "":
 			blocked[p.Id] = true
 		}
 		canvasProjects[cv.Id] = p.Id
+		byProject[p.Id] = append(byProject[p.Id], cv.Id)
 		canvasIDs = append(canvasIDs, cv.Id)
 	}
+	links, err := inspectProjectLinks(tx, valid, byProject, lock)
+	if err != nil {
+		return
+	}
+	for id := range links.blocked {
+		blocked[id] = true
+	}
 	for _, dep := range projectDependencies(ids, canvasIDs) {
-		var links []struct{ ProjectId, CanvasId, SourceCanvasId int }
-		if err = query(dep.row).Select(dep.columns).Where(dep.where, dep.args...).Find(&links).Error; err != nil {
+		var hits []struct{ ProjectId, CanvasId int }
+		if err = query(dep.row).Select(dep.columns).Where(dep.where, dep.args...).Find(&hits).Error; err != nil {
 			return
 		}
-		for _, r := range links {
+		for _, r := range hits {
 			blocked[r.ProjectId] = true
 			blocked[canvasProjects[r.CanvasId]] = true
-			blocked[canvasProjects[r.SourceCanvasId]] = true
 		}
 	}
 	var assets []struct{ ProjectId, UserId, TeamId int }
@@ -100,7 +125,7 @@ func classifyLegacyProjects(tx *gorm.DB, rows []Project, lock bool) (eligible []
 		return
 	}
 	for _, a := range assets {
-		if p := projects[a.ProjectId]; p.UserId != a.UserId || p.TeamId != a.TeamId {
+		if !projectSourceInSpace(projects[a.ProjectId], a.UserId, a.TeamId) {
 			invalid[a.ProjectId] = true
 		}
 	}
@@ -108,8 +133,11 @@ func classifyLegacyProjects(tx *gorm.DB, rows []Project, lock bool) (eligible []
 		if len(child.ids) == 0 || child.key == "id" { // 画布归属已随批次检查。
 			continue
 		}
-		var owned []struct{ Target, UserId int }
-		if err = query(child.row).Unscoped().Select(child.key+" AS target,user_id").Where(child.key+" IN ?", child.ids).Find(&owned).Error; err != nil {
+		var owned []struct {
+			Target, UserId int
+			Retired        bool
+		}
+		if err = query(child.row).Unscoped().Select(child.key+" AS target,user_id"+child.retiredCommentColumn()).Where(child.key+" IN ?", child.ids).Find(&owned).Error; err != nil {
 			return
 		}
 		for _, row := range owned {
@@ -117,7 +145,7 @@ func classifyLegacyProjects(tx *gorm.DB, rows []Project, lock bool) (eligible []
 			if child.key == "canvas_id" {
 				id = canvasProjects[id]
 			}
-			if row.UserId != projects[id].UserId {
+			if row.UserId != projects[id].UserId && !row.Retired {
 				invalid[id] = true
 			}
 		}
@@ -141,7 +169,7 @@ func stageLegacyProjects(tx *gorm.DB, ids []int) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	r := legacyProjectRows(tx).Where("id IN ? AND CHAR_LENGTH(trash_batch)=32 AND COALESCE(trash_expires_at,0)=0", ids).
+	r := legacyProjectRows(tx).Where("id IN ? AND COALESCE(CHAR_LENGTH(trash_batch),0) IN (0,32) AND COALESCE(trash_expires_at,0)=0", ids).
 		UpdateColumn("trash_policy", legacyProjectWaiting)
 	if r.Error != nil {
 		return r.Error
@@ -152,6 +180,13 @@ func stageLegacyProjects(tx *gorm.DB, ids []int) error {
 	return nil
 }
 
+func projectEnrollmentFields(p RetentionPolicy, now int64) map[string]any {
+	return map[string]any{
+		"trash_policy":     gorm.Expr("CASE WHEN COALESCE(trash_batch,'')='' THEN ? ELSE ? END", unbatchedTrashPolicy, projectTrashPolicy),
+		"trash_expires_at": now + int64(p.ProjectDays)*daySeconds,
+	}
+}
+
 // 首次开启时只给仍在等待的项目设置完整恢复期。实际彻删仍执行同批次、
 // 所有者、项目依赖和子记录的锁内复核，重新开启不会改写既有期限。
 func activateLegacyProjects(tx *gorm.DB, p RetentionPolicy) error {
@@ -159,6 +194,6 @@ func activateLegacyProjects(tx *gorm.DB, p RetentionPolicy) error {
 		return ErrRetentionInvalid
 	}
 	return tx.Unscoped().Model(&Project{}).
-		Where("trash_policy=? AND deleted_at IS NOT NULL AND CHAR_LENGTH(trash_batch)=32 AND COALESCE(trash_expires_at,0)=0", legacyProjectWaiting).
-		UpdateColumns(map[string]any{"trash_policy": projectTrashPolicy, "trash_expires_at": p.CreatedAt + int64(p.ProjectDays)*daySeconds}).Error
+		Where("trash_policy=? AND deleted_at IS NOT NULL AND COALESCE(CHAR_LENGTH(trash_batch),0) IN (0,32) AND COALESCE(trash_expires_at,0)=0", legacyProjectWaiting).
+		UpdateColumns(projectEnrollmentFields(p, p.CreatedAt)).Error
 }

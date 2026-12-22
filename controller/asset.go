@@ -33,6 +33,14 @@ func GetExpiringAssets(c *gin.Context) {
 }
 
 func GetMyAssets(c *gin.Context) {
+	listAssets(c, false)
+}
+
+func GetMyAssetGroups(c *gin.Context) {
+	listAssets(c, true)
+}
+
+func listAssets(c *gin.Context, grouped bool) {
 	filter := model.AssetFilter{
 		ProjectState: c.Query("project_state"), Retention: c.Query("retention"),
 		UserId:          c.GetInt("id"),
@@ -64,6 +72,15 @@ func GetMyAssets(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的资产类型")
 		return
 	}
+	if grouped {
+		groups, total, err := model.GetAssetGroups(filter, parsePageInfo(c))
+		if err != nil {
+			respondModelError(c, err, "查询项目分组失败")
+			return
+		}
+		pagedResponse(c, groups, total)
+		return
+	}
 	list, total, err := model.GetAssets(filter, parsePageInfo(c))
 	if err != nil {
 		respondModelError(c, err, "查询失败")
@@ -75,16 +92,32 @@ func GetMyAssets(c *gin.Context) {
 // SetMyAssetLibrary 必须显式传两个字段，避免旧表单误取消收录。
 func SetMyAssetLibrary(c *gin.Context) {
 	var req struct {
-		Category *string `json:"category"`
-		Previous *string `json:"previous_category"`
+		Category   *string `json:"category"`
+		Previous   *string `json:"previous_category"`
+		PurgeFiles bool    `json:"purge_files"`
 	}
 	if common.DecodeJson(c.Request.Body, &req) != nil || req.Category == nil || req.Previous == nil ||
 		(*req.Category != "" && !model.ValidLibraryCategory(*req.Category)) ||
-		(*req.Previous != "" && !model.ValidLibraryCategory(*req.Previous)) {
+		(*req.Previous != "" && !model.ValidLibraryCategory(*req.Previous)) ||
+		(req.PurgeFiles && (*req.Category != "" || *req.Previous == "")) {
 		common.ApiErrorMsg(c, "无效的资产分类")
 		return
 	}
-	err := service.SetLibraryCategory(c.GetInt("id"), teamIdOf(c), paramInt(c, "id"), *req.Previous, *req.Category)
+	var err error
+	data := gin.H{"library_category": *req.Category}
+	if req.PurgeFiles {
+		ids := []int{paramInt(c, "id")}
+		var result *model.AssetRemoval
+		result, err = service.RemoveAssets(c.Request.Context(), c.GetInt("id"), teamIdOf(c), model.AssetRemovalRequest{
+			Scope: model.AssetLibrary, IDs: ids, PreviousCategory: *req.Previous, PurgeFiles: true, PurgeIDs: ids,
+		})
+		if err == nil {
+			data["files_paused"] = result.FilesPaused
+			data["queued_ids"], data["kept_ids"] = result.QueuedIDs, result.KeptIDs
+		}
+	} else {
+		err = service.SetLibraryCategory(c.GetInt("id"), teamIdOf(c), paramInt(c, "id"), *req.Previous, *req.Category)
+	}
 	if errors.Is(err, model.ErrLibraryChanged) {
 		common.ApiErrorData(c, err.Error(), gin.H{"reason": "library_changed"})
 		return
@@ -93,7 +126,7 @@ func SetMyAssetLibrary(c *gin.Context) {
 		respondModelError(c, err, "保存资产分类失败")
 		return
 	}
-	common.ApiSuccess(c, gin.H{"library_category": *req.Category})
+	common.ApiSuccess(c, data)
 }
 
 // uploadFormOverhead multipart 表单在文件之外的开销余量（分隔符、各 part 的头、project_id 等文本字段）。
@@ -274,7 +307,7 @@ func UploadAsset(c *gin.Context) {
 		return
 	}
 	if existing != nil {
-		common.ApiSuccess(c, existing)
+		assetResponse(c, *existing)
 		return
 	}
 	defer reservation.Release()
@@ -294,10 +327,10 @@ func UploadAsset(c *gin.Context) {
 		respondModelError(c, err, "写入资产记录失败")
 		return
 	}
+	assetResponse(c, *asset)
 	if asset.Type == model.AssetTypeVideo {
 		go service.EnsureAssetCover(asset)
 	}
-	common.ApiSuccess(c, asset)
 }
 
 // 特殊用途不能只信任表单声明。仅检查允许的媒体容器，不把文件名当作内容凭据。
@@ -376,16 +409,12 @@ func normalizeAssetIds(ids []int) []int {
 
 // RemoveMyAssets 必须明确指定列表，旧客户端不能凭 ID 同时删掉多个入口。
 func RemoveMyAssets(c *gin.Context) {
-	var req struct {
-		IDs   []int  `json:"ids"`
-		Scope string `json:"scope"`
-	}
-	if c.ShouldBindJSON(&req) != nil || !model.ValidAssetRemovalScope(req.Scope) ||
-		len(req.IDs) == 0 || len(req.IDs) > model.AssetRemovalLimit || len(normalizeAssetIds(req.IDs)) != len(req.IDs) {
+	var req model.AssetRemovalRequest
+	if c.ShouldBindJSON(&req) != nil || !req.Valid() {
 		common.ApiErrorMsg(c, "请指定资产列表并选择 1 至 100 条不同的记录")
 		return
 	}
-	result, err := model.RemoveAssetRecords(c.GetInt("id"), teamIdOf(c), req.Scope, req.IDs)
+	result, err := service.RemoveAssets(c.Request.Context(), c.GetInt("id"), teamIdOf(c), req)
 	if err != nil {
 		respondModelError(c, err, "移除资产记录失败")
 		return
@@ -424,6 +453,17 @@ func GetMyAsset(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
+	if err := model.DecorateAssetDetail(asset, c.GetInt("id")); err != nil {
+		respondModelError(c, err, "查询素材状态失败")
+		return
+	}
+	common.ApiSuccess(c, *asset)
+}
+
+// 单条读取和上传未计算当前有效期限，避免把内部登记时间当成项目素材的到期日。
+// 用户可见的倒计时由资产列表综合来源、收录、引用和策略计算。
+func assetResponse(c *gin.Context, asset model.Asset) {
+	asset.SourceExpiresAt = 0
 	common.ApiSuccess(c, asset)
 }
 
@@ -445,22 +485,44 @@ func GetMyAssetRefs(c *gin.Context) {
 		respondModelError(c, err, "查询引用失败")
 		return
 	}
-	for _, kind := range extra {
-		refs = append(refs, service.AssetRef{Type: kind})
+	if extra.Other || (extra.Known && len(refs) == 0) {
+		refs = append(refs, service.AssetRef{Type: "protected"})
+	}
+	if extra.Versions > 0 {
+		refs = append(refs, service.AssetRef{Type: "version", Count: extra.Versions})
 	}
 	common.ApiSuccess(c, gin.H{"refs": refs})
+}
+
+func HoldMyAssets(c *gin.Context) {
+	var req struct {
+		IDs      []int `json:"ids"`
+		CanvasID int   `json:"canvas_id"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.CanvasID <= 0 || len(req.IDs) == 0 || len(req.IDs) > 200 {
+		common.ApiErrorMsg(c, "请指定画布和 1 到 200 条素材")
+		return
+	}
+	missing, err := model.HoldDraftAssets(c.Request.Context(), c.GetInt("id"), teamIdOf(c), req.CanvasID, req.IDs)
+	if err != nil {
+		respondModelError(c, err, "暂时无法确认素材状态，请重试")
+		return
+	}
+	common.ApiSuccess(c, gin.H{"missing": missing})
 }
 
 // ImportMyAssets POST /user/asset/import：把别的空间的资产引入当前空间（API.md 36.1，跨画布粘贴用）。
 func ImportMyAssets(c *gin.Context) {
 	var req struct {
 		AssetIds []int `json:"asset_ids"`
+		Atomic   bool  `json:"atomic"`
+		CanvasID int   `json:"canvas_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || len(req.AssetIds) == 0 {
 		common.ApiErrorMsg(c, "请指定要引入的素材")
 		return
 	}
-	res, err := service.ImportAssets(c.GetInt("id"), teamIdOf(c), req.AssetIds)
+	res, err := service.ImportCanvasAssets(c.Request.Context(), c.GetInt("id"), teamIdOf(c), req.AssetIds, req.Atomic, req.CanvasID)
 	if err != nil {
 		common.ApiError(c, err)
 		return

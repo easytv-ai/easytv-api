@@ -1,7 +1,9 @@
 package service
 
 import (
+	"context"
 	"errors"
+	"time"
 
 	"easytv-api/model"
 	"gorm.io/gorm"
@@ -58,6 +60,13 @@ func assetImportDecision(a *model.Asset, userId, teamId, memberTeamId int) strin
 
 // ImportAssets 把一批资产引入当前空间；同一资产在同一空间只复制一次（按 import_from 回查）。
 func ImportAssets(userId, teamId int, ids []int) (*AssetImportResult, error) {
+	return ImportCanvasAssets(context.Background(), userId, teamId, ids, false, 0)
+}
+
+func ImportCanvasAssets(ctx context.Context, userId, teamId int, ids []int, atomic bool, canvas int) (*AssetImportResult, error) {
+	if canvas < 0 {
+		return nil, model.ErrNotFound
+	}
 	if len(ids) > assetImportMax {
 		return nil, errors.New("一次最多引入 200 个素材")
 	}
@@ -65,6 +74,9 @@ func ImportAssets(userId, teamId int, ids []int) (*AssetImportResult, error) {
 	unique := make([]int, 0, len(ids))
 	seen := map[int]bool{}
 	for _, id := range ids {
+		if atomic && id <= 0 {
+			return nil, model.ErrNotFound
+		}
 		if id > 0 && !seen[id] {
 			seen[id] = true
 			unique = append(unique, id)
@@ -73,10 +85,17 @@ func ImportAssets(userId, teamId int, ids []int) (*AssetImportResult, error) {
 	if len(unique) == 0 {
 		return res, nil
 	}
-	err := model.DB.Transaction(func(tx *gorm.DB) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err := model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		memberTeamId, err := model.LockAssetImportScope(tx, userId, teamId)
 		if err != nil {
 			return err
+		}
+		if canvas > 0 {
+			if err := model.LockDraftCanvas(tx, userId, teamId, canvas); err != nil {
+				return err
+			}
 		}
 		sources, err := model.LockImportSources(tx, userId, memberTeamId, unique)
 		if err != nil {
@@ -85,9 +104,16 @@ func ImportAssets(userId, teamId int, ids []int) (*AssetImportResult, error) {
 		origins := make([]int, 0, len(unique))
 		for _, id := range unique {
 			a := sources[id]
-			if assetImportDecision(a, userId, teamId, memberTeamId) == "copy" {
+			decision := assetImportDecision(a, userId, teamId, memberTeamId)
+			if atomic && (decision == AssetImportMissing || a.IsAuxiliary() || a.Url == "") {
+				res.Items = append(res.Items, AssetImportItem{From: id, Status: AssetImportMissing})
+				res.Missing++
+			} else if decision == "copy" {
 				origins = append(origins, importOrigin(a))
 			}
+		}
+		if res.Missing > 0 {
+			return nil
 		}
 		existing, err := model.ImportedAssetIds(tx, userId, teamId, origins)
 		if err != nil {
@@ -122,7 +148,16 @@ func ImportAssets(userId, teamId int, ids []int) (*AssetImportResult, error) {
 			}
 			res.Items = append(res.Items, item)
 		}
-		return model.HoldRemovedSources(tx, reused)
+		if err := model.HoldRemovedSources(tx, reused); err != nil || canvas == 0 {
+			return err
+		}
+		targets := make([]int, 0, len(res.Items))
+		for _, item := range res.Items {
+			if item.To > 0 {
+				targets = append(targets, item.To)
+			}
+		}
+		return model.HoldLockedDraftAssets(tx, canvas, targets)
 	})
 	if errors.Is(err, model.ErrNotTeamMember) {
 		return nil, model.ErrNotTeamMember

@@ -159,18 +159,19 @@ func TestMoveProjectToTeamSQL(t *testing.T) {
 	mock.ExpectQuery("SELECT .* FROM .team_member. .*FOR UPDATE").WithArgs(1, 3).WillReturnRows(sqlmock.NewRows([]string{"id", "team_id", "user_id", "permission"}).AddRow(1, 3, 1, "editor"))
 	mock.ExpectQuery("SELECT .* FROM .project. .*FOR UPDATE").WithArgs(5, 1).WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id"}).AddRow(5, 1, 0))
 	mock.ExpectQuery("SELECT .* FROM .canvas. .*FOR UPDATE").WithArgs(5).WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "graph"}).AddRow(10, 1, `{"nodes":[{"data":{"assetId":33}}]}`))
-	for _, table := range []string{"canvas_version", "canvas_timeline", "generation_task", "generation_batch", "compose_job", "media_job"} {
+	for _, table := range []string{"canvas_version", "canvas_timeline", "generation_task", "storage_reservation", "generation_batch", "media_job", "compose_job"} {
 		rows := sqlmock.NewRows([]string{"id"})
 		if table == "generation_task" {
-			rows = sqlmock.NewRows([]string{"id", "status", "result_asset_id"}).AddRow(9, "succeeded", 33)
+			rows = sqlmock.NewRows([]string{"id", "user_id", "canvas_id", "status", "result_asset_id", "result_url"}).AddRow(9, 1, 10, "succeeded", 33, "/files/result")
 		}
 		mock.ExpectQuery("SELECT .* FROM ." + table + ". .*FOR UPDATE").WillReturnRows(rows)
 	}
-	mock.ExpectQuery("SELECT .* FROM .asset. .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "project_id", "team_id", "size"}).AddRow(32, 1, 5, 0, 30).AddRow(33, 1, 0, 0, 50))
+	mock.ExpectQuery("SELECT .* FROM .asset. .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "project_id", "team_id", "size", "resolved_origin", "source", "url"}).AddRow(32, 1, 5, 0, 30, 5, "upload", "/files/upload").AddRow(33, 1, 0, 0, 50, 5, "generated", "/files/result"))
 	mock.ExpectExec(regexp.QuoteMeta("UPDATE `project` SET `team_id`=?,`updated_at`=? WHERE (id = ? AND user_id = ? AND team_id = ?)")).
 		WithArgs(3, sqlmock.AnyArg(), 5, 1, 0).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("UPDATE .asset. SET .*WHERE user_id = .*team_id = .*id IN ").
-		WithArgs(3, 1, 0, 32, 33).WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec("UPDATE .asset. SET .task_id.=.*WHERE id=.*user_id=.*team_id=").WithArgs(9, 33, 1, 0).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE .asset. SET .origin_project_id.=.,.project_id.=.,.team_id.=. WHERE user_id = .*team_id = .*id IN ").
+		WithArgs(5, 5, 3, 1, 0, 32, 33).WillReturnResult(sqlmock.NewResult(0, 2))
 	mock.ExpectCommit()
 	if err := model.MoveProjectToTeam(1, 5, 3); err != nil {
 		t.Fatalf("move: %v", err)

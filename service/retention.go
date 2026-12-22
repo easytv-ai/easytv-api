@@ -12,8 +12,10 @@ import (
 func runRetention(ctx context.Context) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
-	var next time.Time
+	var next, enrollment time.Time
+	var projectCursor, sourceCursor int
 	var cursor, retained, retry int
+	var revision int64
 	for {
 		select {
 		case <-ctx.Done():
@@ -23,10 +25,31 @@ func runRetention(ctx context.Context) {
 		p, err := model.ReadRetentionPolicy()
 		if err != nil {
 			common.SysError("读取素材保留策略失败，已暂停本轮过期检查")
-		} else if !p.AutomaticDue(time.Now().Unix()) || !AutomaticRecycleEnabled() {
-			next = time.Time{}
-			cursor = 0
-		} else if !time.Now().Before(next) {
+		} else if !p.Enabled || !AutomaticRecycleEnabled() {
+			next, enrollment = time.Time{}, time.Time{}
+			cursor, projectCursor, sourceCursor = 0, 0, 0
+			retained, retry = 0, 0
+		} else {
+			if p.Revision != revision {
+				// 保存后及时采用新的巡检间隔。启用提醒期仍由 AutomaticDue 限制。
+				next, enrollment = time.Time{}, time.Time{}
+				revision = p.Revision
+			}
+			if !time.Now().Before(enrollment) {
+				scan, cancel := context.WithTimeout(ctx, time.Minute)
+				projectCursor, err = model.EnrollLegacyTrash(scan, projectCursor)
+				if err != nil {
+					common.SysError("旧回收站项目补登记未完成，将重新核验")
+				}
+				cancel()
+				if projectCursor == 0 {
+					enrollment = time.Now().Add(time.Duration(p.ScanMinutes) * time.Minute)
+				}
+			}
+			if !p.AutomaticDue(time.Now().Unix()) || time.Now().Before(next) {
+				timer.Reset(time.Minute)
+				continue
+			}
 			scan, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			retry, err = model.SweepRetryMedia(scan, p, retry)
 			if err != nil {
@@ -36,10 +59,19 @@ func runRetention(ctx context.Context) {
 			if err != nil {
 				common.SysError("延迟文件复核未完成")
 			}
+			cancel()
 			if cursor == 0 {
-				if err := model.SweepExpiredProjects(scan, time.Now().Unix()-int64(p.ProjectDays)*86400); err != nil {
+				projects, stop := context.WithTimeout(ctx, 2*time.Minute)
+				if err := model.SweepExpiredProjects(projects, time.Now().Unix()-int64(p.ProjectDays)*86400); err != nil {
 					common.SysError("部分回收站项目尚未通过彻删复核")
 				}
+				stop()
+			}
+			// 即使部分项目复核耗尽预算，普通来源也能独立推进下一页。
+			scan, cancel = context.WithTimeout(ctx, 2*time.Minute)
+			sourceCursor, err = model.EnrollRetiredProjectSources(scan, sourceCursor)
+			if err != nil {
+				common.SysError("已清理项目的历史来源补登记未完成，将重新核验")
 			}
 			for pages := 0; pages < 20 && scan.Err() == nil && AutomaticRecycleEnabled(); pages++ {
 				cursor, err = model.SweepAssetSources(scan, p, cursor)

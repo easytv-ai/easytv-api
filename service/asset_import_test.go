@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -37,6 +38,27 @@ func TestAssetImportDecision(t *testing.T) {
 		if got := assetImportDecision(c.asset, c.userId, c.teamId, c.member); got != c.want {
 			t.Errorf("%s: got %s want %s", c.name, got, c.want)
 		}
+	}
+}
+
+func TestAtomicImportDoesNotWritePartialCopies(t *testing.T) {
+	old := model.DB
+	m := mockDB(t)
+	t.Cleanup(func() { model.SwapDBForTest(old) })
+	m.ExpectBegin()
+	m.ExpectQuery("SELECT .* FROM .team. WHERE id = .*FOR UPDATE").WithArgs(3).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(3))
+	m.ExpectQuery("SELECT .* FROM .team_member. WHERE team_id = .*user_id = .*FOR UPDATE").WithArgs(3, 8).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "team_id", "user_id"}).AddRow(22, 3, 8))
+	m.ExpectQuery("SELECT .* FROM .asset. WHERE .*FOR UPDATE").WithArgs(6, 7, 8, 3).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "url"}).AddRow(6, 8, 0, "/upload/a"))
+	m.ExpectCommit()
+	got, err := ImportCanvasAssets(context.Background(), 8, 3, []int{6, 7}, true, 0)
+	if err != nil || got.Copied != 0 || got.Missing != 1 || len(got.Items) != 1 || got.Items[0].From != 7 || got.Items[0].Status != AssetImportMissing {
+		t.Fatalf("partial import: %+v, %v", got, err)
+	}
+	if err := m.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"easytv-api/model"
 )
@@ -22,6 +24,7 @@ func testPurgeDigest(s string) string {
 }
 
 func TestPurgeOSSNeedsVerifiedObjectAndScope(t *testing.T) {
+	t.Setenv("ASSET_PURGE_DISABLED", "false")
 	const key = "2026/12/18/sample.bin"
 	const data = "immutable"
 	store := &OSSStorage{Bucket: "bucket", Endpoint: "storage.invalid", Prefix: "app", BaseUrl: "https://cdn.invalid", KeyId: "test", KeySecret: "test"}
@@ -72,5 +75,25 @@ func TestPurgeOSSNeedsVerifiedObjectAndScope(t *testing.T) {
 				t.Fatalf("delete=%v err=%v", called, err)
 			}
 		})
+	}
+}
+
+func TestPurgeReadsDistinguishNetworkFromChangedContent(t *testing.T) {
+	f := model.StorageFile{Size: 4, Checksum: testPurgeDigest("test")}
+	ctx := context.Background()
+	if err := verifyPurgeContent(ctx, iotest.ErrReader(io.ErrUnexpectedEOF), f); !errors.Is(err, model.CheckRead) {
+		t.Fatalf("read failed but file was reported as changed: %v", err)
+	}
+	if err := verifyPurgeContent(ctx, strings.NewReader("abcd"), f); !errors.Is(err, model.CheckChanged) {
+		t.Fatalf("mismatched checksum became retryable: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := verifyPurgeContent(canceled, strings.NewReader("test"), f); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation lost: %v", err)
+	}
+	t.Setenv("ASSET_PURGE_DISABLED", "true")
+	if err := removeVerifiedFile(ctx, f); !errors.Is(err, model.ErrPurgePaused) {
+		t.Fatalf("disabled deletion must not consume an object: %v", err)
 	}
 }

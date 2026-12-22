@@ -17,6 +17,11 @@ func TestProjectMovePreviewThenConcurrentChange(t *testing.T) {
 		m.ExpectBegin()
 		m.ExpectQuery("SELECT .* FROM .project.").WithArgs(9, 2).WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "cover_url"}).AddRow(9, 2, 7, cover))
 		m.ExpectQuery("SELECT .* FROM .canvas.").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		m.ExpectQuery("SELECT .* FROM .generation_task.").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		m.ExpectQuery("SELECT .project_id. FROM .storage_reservation. WHERE .*ORDER BY project_id").WillReturnRows(sqlmock.NewRows([]string{"project_id"}))
+		for _, table := range []string{"generation_batch", "media_job", "compose_job"} {
+			m.ExpectQuery("SELECT .* FROM ." + table + ".").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		}
 		m.ExpectQuery("SELECT .* FROM .asset.").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "project_id", "size"}).AddRow(20, 2, 7, 9, size))
 	}
 	expect(42, "")
@@ -36,6 +41,7 @@ func TestProjectMovePreviewThenConcurrentChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(42, "")
+	m.ExpectQuery("SELECT .* FROM .asset. WHERE .*team_id=.*user_id<>.*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	m.ExpectExec("UPDATE .project.").WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectExec("UPDATE .asset.").WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectRollback()
@@ -71,7 +77,7 @@ func TestCopyCurrentProjectRechecksPolicyAndRollsBack(t *testing.T) {
 		m.ExpectQuery("SELECT .* FROM .canvas. ").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "graph", "version", "share_enabled", "share_token"}).AddRow(11, 2, graph, 3, true, "old"))
 		m.ExpectQuery("SELECT .* FROM .canvas_version.").WillReturnRows(sqlmock.NewRows([]string{"id", "canvas_id", "version", "graph"}).AddRow(12, 11, 2, `{"nodes":[{"data":{"assetId":999}}]}`))
 		m.ExpectQuery("SELECT .* FROM .canvas_timeline.").WillReturnRows(sqlmock.NewRows([]string{"id", "canvas_id", "version", "data"}).AddRow(13, 11, 2, timeline))
-		for _, table := range []string{"generation_task", "generation_batch", "compose_job", "media_job"} {
+		for _, table := range []string{"generation_task", "storage_reservation", "generation_batch", "media_job", "compose_job"} {
 			m.ExpectQuery("SELECT .* FROM ." + table + ".").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 		}
 		m.ExpectQuery("SELECT .* FROM .asset.").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "project_id", "url"}).AddRow(14, 2, 7, 9, "/upload/own"))
@@ -98,10 +104,10 @@ func TestCopyCurrentProjectRechecksPolicyAndRollsBack(t *testing.T) {
 		m.ExpectBegin()
 		access("allow", true)
 		docs()
+		m.ExpectExec("INSERT INTO .project.").WillReturnResult(sqlmock.NewResult(25, 1))
 		m.ExpectQuery("SELECT .* FROM .asset. .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id", "project_id", "url"}).AddRow(14, 2, 7, 9, "/upload/own"))
 		m.ExpectQuery("SELECT .* FROM .asset. .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 		m.ExpectExec("INSERT INTO .asset.").WillReturnResult(sqlmock.NewResult(24, 1))
-		m.ExpectExec("INSERT INTO .project.").WillReturnResult(sqlmock.NewResult(25, 1))
 		m.ExpectQuery("SELECT .* FROM .canvas. .*deleted_at.*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "graph", "share_enabled", "share_token"}).AddRow(11, 2, graph, true, "old"))
 		m.ExpectExec("INSERT INTO .canvas. ").WithArgs(2, 25, "", `{"nodes":[{"data":{"assetId":24}}]}`, 1, "", false, "", sqlmock.AnyArg(), sqlmock.AnyArg(), nil, "").WillReturnResult(sqlmock.NewResult(26, 1))
 		last := m.ExpectExec("INSERT INTO .canvas_timeline.").WithArgs(26, 2, `{"bgm_asset_id":24}`, 1, sqlmock.AnyArg(), false, 0, 0)

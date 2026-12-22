@@ -36,6 +36,22 @@ type ProjectMovePlan struct {
 	CopiedProjectId   int           `json:"-"`
 }
 
+// 迁移不重写任务计费空间。只有同作者且文件和来源都一致的终态主输出可重新核验，
+// 不把团队素材、打包附件或仅 URL 相同的副本当成已移动的结果。
+const movedResultSource = `asset.origin_project_id>0 AND COALESCE(asset.project_id,0) IN (0,asset.origin_project_id)
+ AND COALESCE(asset.import_from,0)=0 AND COALESCE(asset.purpose,'')='' AND asset.url<>''`
+
+const movedGenerationResult = `(` + movedResultSource + `
+ AND asset.source='generated' AND t.user_id=asset.user_id AND t.team_id<>asset.team_id
+ AND t.status='succeeded' AND t.id=asset.task_id AND t.result_asset_id=asset.id AND BINARY t.result_url=asset.url
+ AND (t.project_id=asset.origin_project_id OR (COALESCE(t.project_id,0)=0 AND EXISTS(
+ SELECT 1 FROM canvas cv WHERE cv.id=t.canvas_id AND cv.project_id=asset.origin_project_id AND cv.user_id=asset.user_id))))`
+
+const movedComposeResult = `(` + movedResultSource + `
+ AND asset.source='compose' AND j.user_id=asset.user_id AND j.team_id<>asset.team_id
+ AND j.status=2 AND j.output_asset_id=asset.id AND BINARY j.output_url=asset.url
+ AND EXISTS(SELECT 1 FROM canvas cv WHERE cv.id=j.canvas_id AND cv.project_id=asset.origin_project_id AND cv.user_id=asset.user_id))`
+
 type projectMoveScan struct {
 	ProjectMovePlan
 	project          Project
@@ -47,6 +63,8 @@ type projectMoveScan struct {
 	activeCanvases   int
 	liveBlocked      bool
 	results          map[int]bool
+	outputTasks      map[int]GenerationTask
+	taskBackfill     map[int]int
 	shared           map[int]bool
 	mediaProofs      []int
 	copySources      map[int]bool
@@ -60,7 +78,7 @@ func newProjectMoveScan(p Project, target int) *projectMoveScan {
 	s := &projectMoveScan{
 		project: p, target: target, hash: sha256.New(),
 		ids: map[int]moveLocations{}, subjects: map[int]moveLocations{}, urls: map[string]moveLocations{},
-		results: map[int]bool{}, shared: map[int]bool{}, copySources: map[int]bool{}, position: ProjectMoveBlocker{Kind: "cover"},
+		results: map[int]bool{}, outputTasks: map[int]GenerationTask{}, taskBackfill: map[int]int{}, shared: map[int]bool{}, copySources: map[int]bool{}, position: ProjectMoveBlocker{Kind: "cover"},
 	}
 	s.record("project", p.Id, p.UserId, p.TeamId, p.Name, p.UpdatedAt, p.CoverUrl, target)
 	s.url(p.CoverUrl)
@@ -156,6 +174,16 @@ func moveIDs[V any](ids map[int]V) []int {
 	return out
 }
 
+func (s *projectMoveScan) matchesTask(a Asset) bool {
+	t := s.outputTasks[a.Id]
+	return t.Id > 0 && (a.TaskId == 0 || a.TaskId == t.Id) && t.ResultUrl == a.Url
+}
+
+func (s *projectMoveScan) ownsSource(a Asset) bool {
+	return a.UserId == s.project.UserId && (a.OriginProjectId == 0 || a.OriginProjectId == s.project.Id) &&
+		(a.ProjectId == s.project.Id || a.ProjectId == 0 && s.results[a.Id])
+}
+
 // 同一资产可能同时出现在画布、时间线、历史版本和封面中，只计一次。
 // 目标团队不能通过移动项目取得作者的其他私人资产，也不继承原团队成员的资产权限。
 func (s *projectMoveScan) classify(assets []Asset) {
@@ -164,9 +192,13 @@ func (s *projectMoveScan) classify(assets []Asset) {
 	usable := map[string]bool{}
 	copyURL := map[string]int{}
 	for _, a := range assets {
-		s.record("asset", a.Id, a.UserId, a.TeamId, a.ProjectId, a.FileId, a.CoverFileId, a.ImportFrom, a.Url, a.CoverUrl, a.Size, a.DeletedAt.Valid, a.LibraryCategory, s.shared[a.Id])
+		s.record("asset", a.Id, a.UserId, a.TeamId, a.ProjectId, a.OriginProjectId, a.TaskId, a.FileId, a.CoverFileId, a.ImportFrom, a.Url, a.CoverUrl, a.Size, a.DeletedAt.Valid, a.LibraryCategory, s.shared[a.Id], a.SourceRemoveReason)
 		owned := a.UserId == s.project.UserId
-		belongs := owned && (a.ProjectId == s.project.Id || s.results[a.Id])
+		belongs := s.ownsSource(a)
+		if owned && a.ProjectId == s.project.Id && !belongs {
+			s.block("owner")
+			continue
+		}
 		referenced := s.ids[a.Id] != nil || s.urls[a.Url] != nil || s.urls[a.CoverUrl] != nil
 		if s.ids[a.Id] != nil {
 			handled[a.Id] = true
@@ -187,6 +219,9 @@ func (s *projectMoveScan) classify(assets []Asset) {
 				s.Blockers = s.Blockers.add(ProjectMoveBlocker{Kind: "project", Reason: "shared"})
 			} else {
 				s.move = append(s.move, a.Id)
+				if a.Source == AssetSourceGenerated && a.TaskId == 0 && s.matchesTask(a) {
+					s.taskBackfill[a.Id] = s.outputTasks[a.Id].Id
+				}
 				if a.MediaPurgeProof != "" && a.DeletedAt.Valid {
 					s.mediaProofs = append(s.mediaProofs, a.Id)
 				}
@@ -316,6 +351,9 @@ func projectMove(ctx context.Context, authorId, projectId, target int, revision 
 		if p.TeamId == target {
 			return ErrProjectMoveChanged
 		}
+		if p.TeamId > 0 && target > 0 {
+			return ErrProjectMoveBlocked
+		}
 		scan := newProjectMoveScan(p, target)
 		if copyCurrent {
 			scan.copyTimelines = map[int]CanvasTimeline{}
@@ -353,6 +391,11 @@ func projectMove(ctx context.Context, authorId, projectId, target int, revision 
 		if !scan.CanMove {
 			return ErrProjectMoveBlocked
 		}
+		if p.TeamId > 0 {
+			if err := archiveProjectPeers(tx, p); err != nil {
+				return err
+			}
+		}
 		result := tx.Model(&Project{}).Where("id = ? AND user_id = ? AND team_id = ?", projectId, authorId, p.TeamId).
 			Updates(map[string]any{"team_id": target, "updated_at": common.GetTimestamp()})
 		if result.Error != nil {
@@ -375,7 +418,19 @@ func projectMove(ctx context.Context, authorId, projectId, target int, revision 
 		if err != nil {
 			return err
 		}
-		result = tx.Unscoped().Model(&Asset{}).Where("user_id = ? AND team_id = ? AND id IN ?", authorId, p.TeamId, scan.move).Update("team_id", target)
+		for _, assetID := range moveIDs(scan.taskBackfill) {
+			r := tx.Unscoped().Model(&Asset{}).Where("id=? AND user_id=? AND team_id=? AND COALESCE(task_id,0)=0", assetID, authorId, p.TeamId).Update("task_id", scan.taskBackfill[assetID])
+			if r.Error != nil {
+				return r.Error
+			}
+			if r.RowsAffected != 1 {
+				return ErrProjectMoveChanged
+			}
+		}
+		// 补齐核实过的旧任务来源。任务保留原计费空间，不会再因 team_id 改变而失去项目关联。
+		result = tx.Unscoped().Model(&Asset{}).Where("user_id = ? AND team_id = ? AND id IN ?", authorId, p.TeamId, scan.move).Updates(map[string]any{
+			"team_id": target, "project_id": p.Id, "origin_project_id": p.Id,
+		})
 		if result.Error != nil {
 			return result.Error
 		}

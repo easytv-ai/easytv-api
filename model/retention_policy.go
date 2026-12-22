@@ -44,6 +44,22 @@ func (p RetentionPolicy) AutomaticDue(now int64) bool {
 	return p.Enabled && p.AutoAfter <= now
 }
 
+// 自动任务持有当前策略的共享锁直到提交。保存新版本时必须先锁定同一行。
+// 不能使用巡检开始时的缓存继续执行已经停用或已经延长保护期的规则。
+func checkSweepPolicy(tx *gorm.DB, expected RetentionPolicy) error {
+	current, err := readPolicy(tx.Clauses(clause.Locking{Strength: "SHARE"}))
+	if err != nil {
+		return err
+	}
+	if current.Revision != expected.Revision {
+		return ErrRetentionConflict
+	}
+	if !current.AutomaticDue(time.Now().Unix()) {
+		return ErrPurgePaused
+	}
+	return nil
+}
+
 func (p RetentionPolicy) valid() bool {
 	for _, n := range []int{p.GeneratedDays, p.UploadDays, p.ComposeDays, p.ProjectDays, p.MediaDays, p.GraceDays} {
 		if n < 1 || n > 3650 {

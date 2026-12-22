@@ -165,7 +165,8 @@ func TestAssetLabLegacyPaging(t *testing.T) {
 	}
 	projects := make([]Project, legacyProjectPage+1)
 	for i := range projects {
-		projects[i] = Project{UserId: u.Id}
+		// 空批次且无依赖的旧项目已可正常纳入。用不合法的批次核验阻塞项目不影响分页。
+		projects[i] = Project{UserId: u.Id, TrashBatch: "invalid-batch"}
 	}
 	if err := tx.Create(&projects).Error; err != nil {
 		t.Fatal(err)

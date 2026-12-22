@@ -3,7 +3,6 @@ package model
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"time"
 
@@ -13,86 +12,64 @@ import (
 	"gorm.io/gorm/schema"
 )
 
-var ErrProjectPurgeBlocked = errors.New("项目仍有关联内容、进行中的任务或无法确认的回收批次，请先恢复项目核对")
-var ErrProjectPurgeChanged = errors.New("项目、素材引用或权限已变化，请重新预览后确认")
+var ErrProjectPurgeBlocked = errors.New("项目仍有受保护的依赖或无法核实回收批次")
+var ErrProjectPurgeChanged = errors.New("项目、素材引用或保留规则已变化，请重新预览")
 
 const projectTrashPolicy = 1
 
-type ProjectPurgePlan struct {
-	Total    int    `json:"total"`
-	Library  int    `json:"library"`
-	InUse    int    `json:"in_use"`
-	Unused   int    `json:"unused"`
-	Canvases int    `json:"canvases"`
-	Revision string `json:"revision"`
-	Blocked  bool   `json:"blocked"`
-	Reason   string `json:"reason,omitempty"`
-}
-
+// 自动清理必须验证到期时间。手动操作必须先预览，再带回同一份确认凭据。
 type projectPurgeRequest struct {
-	preview      bool
-	revision     string
-	removeUnused bool
-	graceDays    int
-	batch        string
-	cutoff       int64
-	plan         ProjectPurgePlan
-}
-
-func PreviewProjectPurge(ctx context.Context, actor, teamID, projectID int) (ProjectPurgePlan, error) {
-	request := projectPurgeRequest{preview: true}
-	err := request.run(ctx, actor, teamID, projectID)
-	if errors.Is(err, ErrProjectPurgeBlocked) || errors.Is(err, ErrPurgePaused) {
-		return ProjectPurgePlan{Blocked: true, Reason: err.Error()}, nil
-	}
-	return request.plan, err
-}
-
-func ConfirmProjectPurge(ctx context.Context, actor, teamID, projectID int, revision string, removeUnused bool) error {
-	if len(revision) != 64 {
-		return ErrProjectPurgeChanged
-	}
-	request := projectPurgeRequest{revision: revision, removeUnused: removeUnused}
-	if removeUnused {
-		policy, err := ReadRetentionPolicy()
-		if err != nil {
-			return err
-		}
-		request.graceDays = policy.GraceDays
-	}
-	return request.run(ctx, actor, teamID, projectID)
-}
-
-// PurgeDeletedProject 只接受当前空间中的单个回收站项目，不能靠传作者 ID
-// 代替实际操作人。删除原始画布时不请求存储服务，不删除作品、素材或任务。
-func PurgeDeletedProject(actor, teamID, projectID int) error {
-	return (&projectPurgeRequest{}).run(context.Background(), actor, teamID, projectID)
+	batch   string
+	cutoff  int64
+	policy  int
+	expires int64
+	manual  *manualProjectPurge
 }
 
 func (request *projectPurgeRequest) run(ctx context.Context, actor, teamID, projectID int) error {
 	if actor <= 0 || projectID <= 0 || teamID < 0 {
 		return ErrNotFound
 	}
-	if common.GetEnvOrDefaultBool("ASSET_PURGE_DISABLED", false) {
+	if request.paused() {
 		return ErrPurgePaused
 	}
 	if !StorageTrackingEnabled(DB) || DB.Statement.SkipHooks || DB.SkipDefaultTransaction || DB.DryRun {
 		return ErrAssetCheckIncomplete
 	}
+	preview := request.manual != nil && request.manual.preview
 	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		q := tx
+		if !preview {
+			q = tx.Clauses(clause.Locking{Strength: "SHARE"})
+		}
+		policy, err := readPolicy(q)
+		if err != nil {
+			return err
+		}
+		if request.manual != nil {
+			request.manual.policy = policy
+		} else if !policy.AutomaticDue(common.GetTimestamp()) || request.paused() {
+			return ErrPurgePaused
+		}
+		request.cutoff = min(request.cutoff, common.GetTimestamp()-int64(policy.ProjectDays)*daySeconds)
 		return request.execute(tx, actor, teamID, projectID)
-	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	}, &sql.TxOptions{ReadOnly: preview, Isolation: sql.LevelRepeatableRead})
 }
 
-func purgeDeletedProject(tx *gorm.DB, actor, teamID, projectID int) error {
-	return (&projectPurgeRequest{}).execute(tx, actor, teamID, projectID)
+func projectRows(tx *gorm.DB, lock bool) *gorm.DB {
+	if lock {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	return tx
 }
 
 func (request *projectPurgeRequest) execute(tx *gorm.DB, actor, teamID, projectID int) error {
+	lock := request.manual == nil || !request.manual.preview
 	admin := false
 	if teamID > 0 {
-		m, err := LockTeamMembership(tx, teamID, actor)
-		if errors.Is(err, ErrNotTeamMember) {
+		var m TeamMember
+		err := projectRows(tx, lock).Where("team_id = ? AND user_id = ?", teamID, actor).Take(&m).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrNotFound
 		}
 		if err != nil {
@@ -101,79 +78,118 @@ func (request *projectPurgeRequest) execute(tx *gorm.DB, actor, teamID, projectI
 		if m.EffectivePermission() == TeamPermViewer {
 			return ErrNotFound
 		}
-		admin = m.EffectivePermission() == TeamPermAdmin
+		admin = request.manual != nil && m.EffectivePermission() == TeamPermAdmin
 	}
-	lock := clause.Locking{Strength: "UPDATE"}
 	var p Project
-	if err := tx.Unscoped().Clauses(lock).Where("id=? AND team_id=? AND deleted_at IS NOT NULL", projectID, teamID).
+	if err := projectRows(tx.Unscoped(), lock).Where("id=? AND team_id=? AND deleted_at IS NOT NULL", projectID, teamID).
 		First(&p).Error; err != nil {
 		return wrapNotFound(err)
 	}
 	if p.UserId <= 0 || (p.UserId != actor && !admin) {
 		return ErrNotFound
 	}
-	if request.cutoff != 0 && !request.due(p) {
-		return ErrProjectPurgeChanged
-	}
-	// 不能按时间推测旧项目的画布归属，也不能牵连作者曾单独放入回收站的画布。
-	if p.TrashBatch == "" {
-		return ErrProjectPurgeBlocked
+	if request.manual == nil {
+		if !request.due(p) {
+			return ErrProjectPurgeChanged
+		}
+	} else if !validRecoveryGroup(p) {
+		return projectBlock("recovery_conflict")
 	}
 	var rows []Canvas
-	if err := tx.Unscoped().Clauses(lock).Select("id,user_id,deleted_at,trash_batch,share_enabled,share_token").
+	if err := projectRows(tx.Unscoped(), lock).Select("id,user_id,deleted_at,trash_batch,share_enabled,share_token").
 		Where("project_id=?", p.Id).Order("id").Find(&rows).Error; err != nil {
 		return err
 	}
 	ids := make([]int, 0, len(rows))
 	for _, cv := range rows {
-		if !cv.DeletedAt.Valid || cv.UserId != p.UserId || cv.TrashBatch != p.TrashBatch || cv.ShareEnabled || cv.ShareToken != "" {
-			return ErrProjectPurgeBlocked
+		if cv.UserId != p.UserId {
+			return projectBlock("ownership")
+		}
+		if !projectCanvasMatches(p, cv) || cv.ShareEnabled || cv.ShareToken != "" {
+			return projectBlock("recovery_conflict")
 		}
 		ids = append(ids, cv.Id)
 	}
-	if err := checkProjectPurgeDependencies(tx, p.Id, ids); err != nil {
+	links, err := inspectProjectLinks(tx, []Project{p}, map[int][]int{p.Id: ids}, lock)
+	if err != nil {
 		return err
 	}
-	// 不改写异常跨空间记录或其他作者的素材。遇到混合归属时依赖复核失败，
-	// 即使关联发生在项目进入回收站之前，也不能让删除留下悬空的项目编号。
+	if links.blocked[p.Id] {
+		if links.generating[p.Id] {
+			return projectBlock("active_task")
+		}
+		return projectBlock("linked_content")
+	}
+	if err := checkProjectPurgeDependencies(tx, p.Id, ids, lock); err != nil {
+		return err
+	}
+	// 团队成员可在同一项目里生成和上传。保留其文件和历史，仅解除已经消失的项目归属。
 	var assets []Asset
-	if err := tx.Unscoped().Model(&Asset{}).Clauses(lock).Where("project_id=?", p.Id).Order("id").Find(&assets).Error; err != nil {
+	// 旧记录可能只靠任务画布定位项目。画布消失前先锁定这些记录，只为其保留来源快照和宽限期。
+	// 清理候选仍须满足 removableProjectSource 中的直接归属校验。
+	const projectAssets = `(project_id=? OR (COALESCE(project_id,0)=0 AND (user_id=? OR team_id>0) AND team_id=?
+ AND deleted_at IS NULL AND (source_removed_at IS NULL OR source_remove_reason='expired') AND COALESCE(purpose,'')=''
+ AND ` + assetOriginID + `=?))`
+	if err := projectRows(tx.Unscoped().Model(&Asset{}), lock).Where(projectAssets, p.Id, p.UserId, p.TeamId, p.Id).Order("id").Find(&assets).Error; err != nil {
 		return err
 	}
+	byAuthor := map[int][]Asset{p.UserId: nil}
 	for _, a := range assets {
-		if a.UserId != p.UserId || a.TeamId != p.TeamId {
-			return ErrProjectPurgeBlocked
+		if !projectSourceInSpace(p, a.UserId, a.TeamId) {
+			return projectBlock("ownership")
+		}
+		byAuthor[a.UserId] = append(byAuthor[a.UserId], a)
+	}
+	if m := request.manual; m != nil {
+		err := m.prepare(tx, actor, p, ids, assets, links)
+		if err != nil || m.preview {
+			return err
 		}
 	}
-	if request.preview || request.revision != "" {
-		owners := projectOwners{"project": {p.Id: true}}
-		children := map[string][]int{}
-		if err := visitProjectChildren(tx, &p, ids, func(_ *gorm.DB, row schema.Tabler, ownerIDs []int) error {
-			table := row.TableName()
-			children[table] = ownerIDs
-			owners.add(table, ownerIDs...)
-			return nil
-		}); err != nil {
-			return err
-		}
-		unused, err := request.classify(tx, actor, p, assets, owners, children)
-		if err != nil || request.preview {
-			return err
-		}
-		if request.revision != request.plan.Revision {
-			return ErrProjectPurgeChanged
-		}
-		if request.removeUnused && len(unused) > 0 {
-			if err := request.removeSources(tx, actor, p, unused); err != nil {
-				return err
-			}
-		}
+	if err := links.release(tx, p); err != nil {
+		return err
 	}
 	if err := purgeProjectChildren(tx, &p, ids); err != nil {
 		return err
 	}
-	var media []int
+	for _, author := range moveIDs(byAuthor) {
+		if err := archiveProjectSources(tx, p, author, byAuthor[author]); err != nil {
+			return err
+		}
+	}
+	q := tx.Unscoped().Where("id=? AND team_id=? AND user_id=? AND deleted_at IS NOT NULL", p.Id, p.TeamId, p.UserId)
+	if p.TrashBatch == "" {
+		q = q.Where("COALESCE(trash_batch,'')='' AND trash_policy=?", p.TrashPolicy)
+	} else {
+		q = q.Where("trash_batch=?", p.TrashBatch)
+	}
+	r := q.Delete(&Project{})
+	if r.Error != nil {
+		return r.Error
+	}
+	if r.RowsAffected != 1 {
+		return ErrProjectPurgeBlocked
+	}
+	if request.manual != nil {
+		return request.manual.queueFiles(tx, p)
+	}
+	return nil
+}
+
+func projectSourceInSpace(p Project, author, team int) bool {
+	return author > 0 && p.TeamId == team && (p.TeamId > 0 || p.UserId == author)
+}
+
+// 调用方已锁定项目与该作者的全部来源。解除归属不等同于移除来源或取消收录。
+func archiveProjectSources(tx *gorm.DB, p Project, author int, assets []Asset) error {
+	var media, inferred []int
 	for _, a := range assets {
+		if a.UserId != author || !projectSourceInSpace(p, a.UserId, a.TeamId) || a.ProjectId != 0 && a.ProjectId != p.Id {
+			return projectBlock("ownership")
+		}
+		if a.ProjectId == 0 {
+			inferred = append(inferred, a.Id)
+		}
 		if a.MediaPurgeProof != "" && a.DeletedAt.Valid {
 			media = append(media, a.Id)
 		}
@@ -182,30 +198,29 @@ func (request *projectPurgeRequest) execute(tx *gorm.DB, actor, teamID, projectI
 	if err != nil {
 		return err
 	}
-	// 素材包含个人、团队、副本、回收站记录，仅移除已不存在的项目归属。
-	r := tx.Unscoped().Model(&Asset{}).Where("project_id=? AND user_id=? AND team_id=?", p.Id, p.UserId, p.TeamId).
-		Updates(map[string]any{
-			"project_id":          0,
-			"origin_project_id":   gorm.Expr("CASE WHEN COALESCE(origin_project_id,0)=0 THEN ? ELSE origin_project_id END", p.Id),
-			"origin_project_name": gorm.Expr("CASE WHEN COALESCE(origin_project_id,0) IN (0,?) THEN ? ELSE origin_project_name END", p.Id, p.Name),
-		})
+	// 彻删后保留的普通来源从解除项目保护起算宽限期，避免旧项目一删就过期。
+	// 用户已明确移除的记录不延长，未登记的旧素材沿用独立补登流程。
+	origins := tx.Unscoped().Model(&Asset{}).Where("user_id=? AND team_id=?", author, p.TeamId)
+	if len(inferred) > 0 {
+		origins = origins.Where("(project_id=? OR (COALESCE(project_id,0)=0 AND id IN ?))", p.Id, inferred)
+	} else {
+		origins = origins.Where("project_id=?", p.Id)
+	}
+	r := origins.Updates(map[string]any{
+		"last_unreferenced_at": gorm.Expr(`CASE WHEN deleted_at IS NULL
+ AND (source_removed_at IS NULL OR source_remove_reason='expired') AND COALESCE(purpose,'')='' THEN GREATEST(COALESCE(last_unreferenced_at,0),?)
+ ELSE last_unreferenced_at END`, common.GetTimestamp()),
+		"project_id":          0,
+		"origin_project_id":   gorm.Expr("CASE WHEN COALESCE(origin_project_id,0)=0 THEN ? ELSE origin_project_id END", p.Id),
+		"origin_project_name": gorm.Expr("CASE WHEN COALESCE(origin_project_id,0) IN (0,?) THEN ? ELSE origin_project_name END", p.Id, p.Name),
+	})
 	if r.Error != nil {
 		return r.Error
 	}
 	if r.RowsAffected != int64(len(assets)) {
 		return ErrProjectPurgeBlocked
 	}
-	if err := refreshProjectMediaProofs(tx, verified, p.UserId, p.TeamId); err != nil {
-		return err
-	}
-	r = tx.Unscoped().Where("id=? AND team_id=? AND user_id=? AND deleted_at IS NOT NULL AND trash_batch=?", p.Id, p.TeamId, p.UserId, p.TrashBatch).Delete(&Project{})
-	if r.Error != nil {
-		return r.Error
-	}
-	if r.RowsAffected != 1 {
-		return ErrProjectPurgeBlocked
-	}
-	return nil
+	return refreshProjectMediaProofs(tx, verified, author, p.TeamId)
 }
 
 // 加工文件的核验凭证包含项目/团队归属。只允许本次事务锁定且原有签名
@@ -236,128 +251,39 @@ func refreshProjectMediaProofs(tx *gorm.DB, ids []int, owner, team int) error {
 	return nil
 }
 
-// 引用以表和行标识。同一个数字在三个业务表中可能指向不同对象。
-type projectOwners map[string]map[int]bool
-
-func (o projectOwners) add(table string, ids ...int) {
-	if o[table] == nil {
-		o[table] = make(map[int]bool)
-	}
-	for _, id := range ids {
-		o[table][id] = true
-	}
-}
-
-func (o projectOwners) contains(r StorageFileRef) bool {
-	return o[r.OwnerType][r.OwnerId]
-}
-
-// 只允许作者移除自己明确来自本项目、已登记的普通来源。旧归属、未确认
-// 的文件和团队管理员代删他人项目均只能解除项目关系。
-func removableProjectSource(a Asset, actor int, p Project) bool {
-	if actor != p.UserId || a.UserId != actor || a.TeamId != p.TeamId || a.ProjectId != p.Id ||
-		a.OriginProjectId != p.Id || a.RetentionPolicy <= 0 || a.Id <= 0 || a.FileId <= 0 ||
-		a.DeletedAt.Valid || a.LibraryCategory != "" || a.Purpose != "" || a.SourceRemovedAt != 0 {
-		return false
-	}
-	switch a.Source {
-	case AssetSourceUpload, AssetSourceGenerated, AssetSourceCompose, AssetSourceImport:
-		return true
-	default:
-		return false
-	}
-}
-
-func (request *projectPurgeRequest) classify(tx *gorm.DB, actor int, p Project, assets []Asset, owners projectOwners, children map[string][]int) ([]int, error) {
-	plan := ProjectPurgePlan{Canvases: len(children["canvas"])}
-	var candidates []Asset
-	for _, a := range assets {
-		if a.DeletedAt.Valid || a.IsAuxiliary() {
-			continue
-		}
-		plan.Total++
-		if a.LibraryCategory != "" {
-			plan.Library++
-		} else if removableProjectSource(a, actor, p) {
-			candidates = append(candidates, a)
-		}
-	}
-	var unused []int
-	for len(candidates) > 0 {
-		group := candidates[:min(len(candidates), AssetRemovalLimit)]
-		candidates = candidates[len(group):]
-		protected, err := RetentionProtectedBatch(tx, group, owners.contains)
-		if err != nil {
-			return nil, err
-		}
-		for _, a := range group {
-			if !protected[a.Id] {
-				unused = append(unused, a.Id)
-			}
-		}
-	}
-	plan.Unused = len(unused)
-	plan.InUse = plan.Total - plan.Library - plan.Unused
-	// 摘要涵盖同批子记录、归属、分类与具体候选 ID，不能只比较数量。
-	raw, err := json.Marshal([]any{actor, p.Id, p.UserId, p.TeamId, p.TrashBatch, p.DeletedAt, children, assets, unused})
-	if err != nil {
-		return nil, err
-	}
-	plan.Revision = digest(string(raw))
-	request.plan = plan
-	return unused, nil
-}
-
-func (request *projectPurgeRequest) removeSources(tx *gorm.DB, actor int, p Project, ids []int) error {
-	if request.graceDays <= 0 || actor != p.UserId {
-		return ErrProjectPurgeBlocked
-	}
-	now := common.GetTimestamp()
-	q := tx.Model(&Asset{}).Where("id IN ? AND user_id=? AND team_id=? AND project_id=? AND origin_project_id=?", ids, actor, p.TeamId, p.Id, p.Id).
-		Where("source_removed_at IS NULL AND COALESCE(library_category,'')='' AND COALESCE(purpose,'')='' AND retention_policy>0")
-	r := q.Updates(map[string]any{
-		"source_removed_at": now, "source_remove_reason": "project",
-		"recycle_after": gorm.Expr("GREATEST(COALESCE(recycle_after,0), ?)", now+int64(request.graceDays)*86400),
-	})
-	if r.Error != nil {
-		return r.Error
-	}
-	if r.RowsAffected != int64(len(ids)) {
-		return ErrProjectPurgeChanged
-	}
-	return nil
-}
-
 func (r *projectPurgeRequest) due(p Project) bool {
-	return r.cutoff > 0 && p.TrashExpiresAt > 0 && p.TrashExpiresAt <= common.GetTimestamp() && p.DeletedAt.Valid && p.TrashPolicy == projectTrashPolicy && p.TrashBatch != "" &&
-		p.TrashBatch == r.batch && !p.DeletedAt.Time.After(time.Unix(r.cutoff, 0))
+	if r.cutoff <= 0 || !p.DeletedAt.Valid || p.DeletedAt.Time.Unix() <= 0 || p.DeletedAt.Time.After(time.Unix(r.cutoff, 0)) ||
+		p.TrashExpiresAt <= 0 || p.TrashExpiresAt > common.GetTimestamp() || r.expires != p.TrashExpiresAt ||
+		p.TrashPolicy != r.policy || p.TrashBatch != r.batch {
+		return false
+	}
+	return (p.TrashPolicy == projectTrashPolicy && legacyTrashBatch.MatchString(p.TrashBatch)) ||
+		(p.TrashPolicy == unbatchedTrashPolicy && p.TrashBatch == "")
 }
 
-// 自动回收只处理新策略下明确成批移入的项目，始终保留独立的来源记录。
-// 每个项目独立提交，无法核验或仍有依赖的项目下次重查。
+func projectCleanupPaused() bool {
+	return common.IsDevInstance() || common.GetEnvOrDefaultBool("ASSET_AUTO_PURGE_DISABLED", false) || common.GetEnvOrDefaultBool("ASSET_PURGE_DISABLED", false)
+}
+
+// 仅处理已登记且到期的项目。每个项目单独提交，生成、上传等来源仍按各自期限保留。
 func SweepExpiredProjects(ctx context.Context, cutoff int64) error {
-	if cutoff <= 0 || cutoff >= common.GetTimestamp() || common.IsDevInstance() || common.GetEnvOrDefaultBool("ASSET_AUTO_PURGE_DISABLED", false) || common.GetEnvOrDefaultBool("ASSET_PURGE_DISABLED", false) {
+	if cutoff <= 0 || cutoff >= common.GetTimestamp() || projectCleanupPaused() {
 		return ErrPurgePaused
 	}
 	var batch []Project
 	var firstErr error
-	err := DB.WithContext(ctx).Unscoped().Select("id,user_id,team_id,trash_batch").
-		Where("trash_policy=? AND trash_batch<>'' AND deleted_at IS NOT NULL AND deleted_at<=? AND trash_expires_at>0 AND trash_expires_at<=?", projectTrashPolicy, time.Unix(cutoff, 0), common.GetTimestamp()).
+	err := DB.WithContext(ctx).Unscoped().Select("id,user_id,team_id,trash_batch,trash_policy,trash_expires_at").
+		Where("trash_policy IN ? AND deleted_at IS NOT NULL AND deleted_at<=? AND trash_expires_at>0 AND trash_expires_at<=?", []int{projectTrashPolicy, unbatchedTrashPolicy}, time.Unix(cutoff, 0), common.GetTimestamp()).
 		FindInBatches(&batch, 32, func(_ *gorm.DB, _ int) error {
-			policy, err := ReadRetentionPolicy()
-			if err != nil {
-				return err
-			}
-			if !policy.AutomaticDue(common.GetTimestamp()) {
-				return ErrPurgePaused
-			}
-			batchCutoff := min(cutoff, common.GetTimestamp()-int64(policy.ProjectDays)*daySeconds)
 			for _, p := range batch {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				r := projectPurgeRequest{batch: p.TrashBatch, cutoff: batchCutoff}
+				r := projectPurgeRequest{batch: p.TrashBatch, cutoff: cutoff, policy: p.TrashPolicy, expires: p.TrashExpiresAt}
 				err := r.run(ctx, p.UserId, p.TeamId, p.Id)
+				if errors.Is(err, ErrPurgePaused) {
+					return err
+				}
 				if errors.Is(err, ErrProjectPurgeBlocked) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrProjectPurgeChanged) {
 					continue
 				}
@@ -387,8 +313,6 @@ func projectDependencies(projects, canvases []int) []projectDependency {
 	}
 	linked := "(" + key + " OR canvas_id IN ?)"
 	return []projectDependency{
-		{&Work{}, "project_id,canvas_id,source_canvas_id", key + " OR canvas_id IN ? OR source_canvas_id IN ?", []any{target, canvases, canvases}},
-		{&Screenplay{}, "project_id,canvas_id", linked, []any{target, canvases}},
 		{&StorageReservation{}, "project_id", key + " AND state=? AND expires_at>?", []any{target, ReservationHeld, common.GetTimestamp()}},
 		{&GenerationTask{}, "project_id,canvas_id", linked + " AND status IN ?", []any{target, canvases, []string{TaskStatusPending, TaskStatusRunning}}},
 		{&GenerationBatch{}, "project_id,canvas_id", linked + " AND status IN ?", []any{target, canvases, []string{BatchRunning, BatchPaused}}},
@@ -398,24 +322,31 @@ func projectDependencies(projects, canvases []int) []projectDependency {
 	}
 }
 
-func checkProjectPurgeDependencies(tx *gorm.DB, id int, canvases []int) error {
+func checkProjectPurgeDependencies(tx *gorm.DB, id int, canvases []int, lock bool) error {
 	for _, dep := range projectDependencies([]int{id}, canvases) {
 		var hit []int
-		if err := tx.Model(dep.row).Clauses(clause.Locking{Strength: "UPDATE"}).Select("1").
+		if err := projectRows(tx.Model(dep.row), lock).Select("1").
 			Where(dep.where, dep.args...).Limit(1).Find(&hit).Error; err != nil {
 			return err
 		}
 		if len(hit) > 0 {
-			return ErrProjectPurgeBlocked
+			if _, timeline := dep.row.(*CanvasTimeline); timeline {
+				return projectBlock("locked_timeline")
+			}
+			return projectBlock("active_task")
 		}
 	}
 	return nil
 }
 
 func purgeProjectChildren(tx *gorm.DB, p *Project, canvases []int) error {
-	return visitProjectChildren(tx, p, canvases, func(q *gorm.DB, row schema.Tabler, ids []int) error {
+	err := visitProjectChildren(tx, p, canvases, true, func(q *gorm.DB, row schema.Tabler, ids []int) error {
 		// 使用标准删除回调停用存储引用，保留文件及变更记录。
-		r := q.Where("user_id=? AND id IN ?", p.UserId, ids).Delete(row)
+		owner := "user_id=?"
+		if _, ok := row.(*ProjectComment); ok {
+			owner = "(user_id=? OR deleted_at IS NOT NULL)"
+		}
+		r := q.Where(owner+" AND id IN ?", p.UserId, ids).Delete(row)
 		if r.Error != nil {
 			return r.Error
 		}
@@ -427,6 +358,11 @@ func purgeProjectChildren(tx *gorm.DB, p *Project, canvases []int) error {
 		}
 		return nil
 	})
+	if err != nil || len(canvases) == 0 || !StorageTrackingEnabled(tx) {
+		return err
+	}
+	// 仅解除本次彻删画布的临时引用。已保存的引用由各自的回调处理。
+	return tx.Where("owner_type='canvas_draft' AND owner_id IN ? AND active=0", canvases).Delete(&StorageFileRef{}).Error
 }
 
 type projectChild struct {
@@ -447,15 +383,18 @@ func projectChildren(projects, canvases []int) []projectChild {
 	}
 }
 
-func visitProjectChildren(tx *gorm.DB, p *Project, canvases []int, visit func(*gorm.DB, schema.Tabler, []int) error) error {
+func visitProjectChildren(tx *gorm.DB, p *Project, canvases []int, lock bool, visit func(*gorm.DB, schema.Tabler, []int) error) error {
 	// 依附于项目的元数据才可级联。协作产生的其他成员内容不由本操作清除。
 	for _, child := range projectChildren([]int{p.Id}, canvases) {
 		if len(child.ids) == 0 {
 			continue
 		}
 		q := tx.Unscoped().Model(child.row).Where(child.key+" IN ?", child.ids)
-		var owned []struct{ Id, UserId int }
-		if err := q.Session(&gorm.Session{}).Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,user_id").Order("id").Find(&owned).Error; err != nil {
+		var owned []struct {
+			Id, UserId int
+			Retired    bool
+		}
+		if err := projectRows(q.Session(&gorm.Session{}), lock).Select("id,user_id" + child.retiredCommentColumn()).Order("id").Find(&owned).Error; err != nil {
 			return err
 		}
 		if len(owned) == 0 {
@@ -463,8 +402,8 @@ func visitProjectChildren(tx *gorm.DB, p *Project, canvases []int, visit func(*g
 		}
 		ids := make([]int, 0, len(owned))
 		for _, row := range owned {
-			if row.UserId != p.UserId {
-				return ErrProjectPurgeBlocked
+			if row.UserId != p.UserId && !row.Retired {
+				return projectBlock("ownership")
 			}
 			ids = append(ids, row.Id)
 		}
@@ -473,4 +412,13 @@ func visitProjectChildren(tx *gorm.DB, p *Project, canvases []int, visit func(*g
 		}
 	}
 	return nil
+}
+
+// 已被作者或项目所有者移除的批注没有恢复入口，不能永久阻塞团队项目。
+// 不使用通用 deleted_at 条件，以免误删其他成员仍可恢复的版本、画布等内容。
+func (child projectChild) retiredCommentColumn() string {
+	if _, ok := child.row.(*ProjectComment); ok {
+		return ", (deleted_at IS NOT NULL) AS retired"
+	}
+	return ""
 }

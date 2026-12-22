@@ -57,6 +57,8 @@ type StorageFileRef struct {
 	RequiresAsset bool
 	Active        bool
 	UpdatedAt     int64
+	// 仅在投影时锁定带查询参数或片段的原地址，不落库、不用于文件归属。
+	baseURLHash string
 }
 
 func (StorageFileRef) TableName() string { return "storage_file_ref" }
@@ -136,7 +138,7 @@ func blockedAssetIdsTx(tx *gorm.DB, ids []int) ([]int, error) {
 	// 删除事务在建立读快照前已按顺序锁定全部候选资产；写入者新增
 	// 依赖时也要获取该锁。引用行不必再加锁，预览可使用同一只读查询。
 	err := tx.Model(&StorageFileRef{}).Distinct("asset_id").
-		Where("asset_id IN ? AND active = ? AND requires_asset = ?", ids, true, true).
+		Where("asset_id IN ? AND (active = ? OR "+strings.ReplaceAll(draftRefActive, "r.", "")+") AND requires_asset = ?", ids, true, true).
 		Order("asset_id").Pluck("asset_id", &blocked).Error
 	return blocked, err
 }

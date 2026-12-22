@@ -53,10 +53,12 @@ type LegacyReport struct {
 }
 
 type LegacyMigrationStatus struct {
-	Enabled         bool          `json:"enabled"`
-	PendingAssets   int64         `json:"pending_assets"`
-	PendingProjects int64         `json:"pending_projects"`
-	Last            *LegacyReport `json:"last,omitempty"`
+	AutoProjectEnrollment bool          `json:"auto_project_enrollment"`
+	LegacyProjects        int64         `json:"legacy_projects"`
+	Enabled               bool          `json:"enabled"`
+	PendingAssets         int64         `json:"pending_assets"`
+	PendingProjects       int64         `json:"pending_projects"`
+	Last                  *LegacyReport `json:"last,omitempty"`
 }
 
 func waitingLegacyAssets(tx *gorm.DB) *gorm.DB {
@@ -74,6 +76,10 @@ func ReadLegacyMigration(ctx context.Context, root bool) (LegacyMigrationStatus,
 			return err
 		}
 		status.Enabled = p.Enabled
+		status.AutoProjectEnrollment = true
+		if err := legacyProjectRows(tx).Count(&status.LegacyProjects).Error; err != nil {
+			return err
+		}
 		if err := waitingLegacyAssets(tx).Count(&status.PendingAssets).Error; err != nil {
 			return err
 		}

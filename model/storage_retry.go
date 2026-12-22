@@ -148,7 +148,11 @@ func RetryHeldFiles(ctx context.Context, verify func(context.Context, StorageFil
 
 // 只接受已有清理事务留下的单一原件/封面绑定。重试不会重新登记或覆盖对象身份。
 func retryProvenance(f StorageFile) bool {
-	return f.StorageRetryAt > 0 && f.UpdatedAt > 0 && f.PurgeAssetId > 0 && f.PurgeUserId > 0 && f.PurgeTeamId >= 0 &&
+	return f.StorageRetryAt > 0 && validPurgeReceipt(f)
+}
+
+func validPurgeReceipt(f StorageFile) bool {
+	return f.UpdatedAt > 0 && f.PurgeAssetId > 0 && f.PurgeUserId > 0 && f.PurgeTeamId >= 0 &&
 		(f.PurgeSlot == "original" || f.PurgeSlot == "cover") && (f.PurgeMediaId == 0 || f.PurgeMediaId == f.PurgeAssetId) && validPurgeFile(f)
 }
 
@@ -166,6 +170,9 @@ func retryHeldFile(ctx context.Context, snapshot StorageFile, verify func(contex
 	if snapshot.UpdatedAt > snapshot.StorageRetryAt || !retryProvenance(snapshot) || !retryableHold(snapshot.PurgeReason) {
 		reason = "invalid_file"
 	} else if err := verify(ctx, snapshot); err != nil {
+		if errors.Is(err, ErrPurgePaused) {
+			return nil
+		}
 		reason = storageReason(err, "read_failed")
 	}
 	if ctx.Err() != nil {

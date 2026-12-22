@@ -16,7 +16,7 @@ func TestLegacyProjectRejectsUnknownBatch(t *testing.T) {
 	p := Project{Id: 7, UserId: 1, TrashBatch: strings.Repeat("A", 32), DeletedAt: deleted}
 	var rows []Project
 	for _, modify := range []func(*Project){
-		func(p *Project) { p.TrashBatch = "" },
+		func(p *Project) { p.TrashBatch = "partial" },
 		func(p *Project) { p.TrashBatch = strings.Repeat("!", 32) },
 		func(p *Project) { p.TrashPolicy = projectTrashPolicy },
 		func(p *Project) { p.TrashPolicy = legacyProjectWaiting },

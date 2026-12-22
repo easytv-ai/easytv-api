@@ -174,11 +174,11 @@ func MyTeams(userId int) []map[string]any {
 	return items
 }
 
-// ProjectAccess 当前用户对项目的权限标记（纯函数）：作者是 owner，可编辑、删除、换空间；
+// ProjectAccess 当前用户对项目的权限标记。团队作者的删除权限与锁内成员复核保持一致。
 // 团队项目的非作者按团队权限：管理员 / 编辑者可编辑，管理员可删除 / 恢复，查看者只读。teamPerm 为空表示不是该团队成员。
 func ProjectAccess(viewerId int, p *model.Project, teamPerm string) (perm string, canEdit, canDelete, canMove bool) {
 	if p.UserId == viewerId {
-		return CanvasPermOwner, true, true, true
+		return CanvasPermOwner, true, p.TeamId == 0 || teamPerm == model.TeamPermAdmin || teamPerm == model.TeamPermEditor, true
 	}
 	if p.TeamId <= 0 || teamPerm == "" {
 		return "", false, false, false

@@ -58,6 +58,7 @@ func taskView(t *model.GenerationTask) map[string]any {
 		"result_asset_id": t.ResultAssetId,
 		"result_url":      t.ResultUrl,
 		"result_expired":  t.ResultExpired,
+		"result_removed":  t.ResultRemoved,
 		"result_text":     t.ResultText,
 		"error_msg":       t.ErrorMsg,
 		"points_frozen":   t.PointsFrozen,

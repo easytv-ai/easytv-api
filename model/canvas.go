@@ -296,8 +296,6 @@ func AdminRestoreCanvas(id int) error {
 	return nil
 }
 
-func AdminDeleteCanvas(id int) error { return ErrPurgePaused }
-
 // GetUserTrashCanvases 用户回收站画布（不含 graph）。
 func GetUserTrashCanvases(userId int, pageInfo *common.PageInfo) (list []*Canvas, total int64, err error) {
 	query := DB.Unscoped().Model(&Canvas{}).Where("user_id = ? AND deleted_at IS NOT NULL", userId)
@@ -317,7 +315,7 @@ func RestoreCanvas(userId, id int) error {
 		}
 		if cv.ProjectId > 0 {
 			if err := tx.Unscoped().Model(&Project{}).Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", cv.ProjectId, userId).
-				Updates(map[string]any{"deleted_at": nil, "trash_batch": "", "trash_policy": 0, "trash_expires_at": 0}).Error; err != nil {
+				Updates(projectRestoreFields()).Error; err != nil {
 				return err
 			}
 		}

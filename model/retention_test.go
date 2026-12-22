@@ -128,6 +128,52 @@ func TestAssetLabLifecycle(t *testing.T) {
 	if pinned.SourceExpiresAt < now+30*daySeconds || pinned.SourceRemovedAt != 0 {
 		t.Fatal("lost protection on reference release")
 	}
+	// 活跃项目中的未收录、零引用来源不参与自动清理。旧任务仅能由结果和画布反查项目。
+	project := Project{UserId: user.Id, Name: "keep"}
+	must(tx.Create(&project).Error)
+	must(tx.Model(&cv).Update("project_id", project.Id).Error)
+	legacy := add(AssetSourceGenerated)
+	must(tx.Create(&GenerationTask{TaskNo: NewTaskNo(), UserId: user.Id, CanvasId: cv.Id, Status: TaskStatusSucceeded, ResultAssetId: legacy.Id, ResultUrl: legacy.Url, Type: "image"}).Error)
+	linked := []Asset{legacy}
+	for _, source := range []string{AssetSourceGenerated, AssetSourceUpload, AssetSourceCompose} {
+		a := add(source)
+		must(tx.Model(&a).Update("project_id", project.Id).Error)
+		linked = append(linked, a)
+	}
+	linkedIDs := []int{legacy.Id, linked[1].Id, linked[2].Id, linked[3].Id}
+	var count int64
+	must(lifecycleCandidates(tx, now).Where("id IN ?", linkedIDs).Count(&count).Error)
+	if count != 0 {
+		t.Fatal("project asset selected for automatic expiry")
+	}
+	preview = RetentionPreview{}
+	must(checkLifecyclePage(tx, p, now, linked, &preview, map[int]bool{}))
+	if preview.Protected != len(linked) || preview.Eligible != 0 {
+		t.Fatalf("unsafe preview %+v", preview)
+	}
+	must(checkLifecyclePage(tx, p, now, linked, nil, nil))
+	must(tx.Model(&Asset{}).Where("id IN ? AND source_removed_at IS NULL", linkedIDs).Count(&count).Error)
+	if count != int64(len(linked)) {
+		t.Fatal("lost project record")
+	}
+	filter.ProjectId, filter.Retention = project.Id, "expiring"
+	_, n, err = GetAssets(filter, page)
+	must(err)
+	if n != 0 {
+		t.Fatalf("unexpected project reminders %d", n)
+	}
+	filter.Retention = "unused"
+	rows, n, err = GetAssets(filter, page)
+	must(err)
+	if n != 3 || len(rows) != 3 || rows[0].RetentionStatus != "project" || rows[0].Protected || rows[0].SourceExpiresAt != 0 {
+		t.Fatalf("manual selection: %d %+v", n, rows)
+	}
+	req := AssetRemovalRequest{Scope: AssetSourceUpload, IDs: []int{linked[2].Id}, PurgeFiles: true, PurgeIDs: []int{linked[2].Id}}
+	removed, err := req.Apply(context.Background(), user.Id, 0, func(StorageFile) bool { return true })
+	must(err)
+	if len(removed.PendingFileIDs) != 1 || removed.PendingFileIDs[0] != linked[2].FileId {
+		t.Fatal("project prevented explicit removal of the last unused entry")
+	}
 	must(tx.Model(&orphan).Updates(map[string]any{"source_removed_at": now - 32*daySeconds, "recycle_after": now - 1}).Error)
 	result, err := purgeAssets(context.Background(), user.Id, 0, []int{orphan.Id}, purgeRemovedSource, func(StorageFile) bool { return true })
 	must(err)
@@ -138,6 +184,14 @@ func TestAssetLabLifecycle(t *testing.T) {
 	must(tx.First(&after, task.Id).Error)
 	if !after.ResultExpired || after.ResultUrl != "" || after.CostPoints != 123 || after.Status != TaskStatusSucceeded {
 		t.Fatal("billing or retention state")
+	}
+	// 旧画布文档可能从未写入过文件投影。即使到期，当文件只被 URL 引用时仍保留历史。
+	older := add(AssetSourceUpload)
+	must(tx.Exec("UPDATE canvas SET thumbnail_url=? WHERE id=?", older.Url, cv.Id).Error)
+	must(checkLifecyclePage(tx, p, now, []Asset{older}, nil, nil))
+	must(tx.First(&older, older.Id).Error)
+	if older.SourceRemovedAt > 0 {
+		t.Fatal("URL-only legacy canvas lost its source")
 	}
 	// Disabling scheduled expiry still honors explicit user removal.
 	p.Enabled = false
@@ -155,6 +209,12 @@ func TestAssetLabLifecycle(t *testing.T) {
 }
 
 func TestAssetLabProjectRemovalOptions(t *testing.T) {
+	for _, mode := range []string{"automatic", "manual", "manual_remove_unused", "manual_purge_files"} {
+		t.Run(mode, func(t *testing.T) { checkLabProjectSources(t, mode) })
+	}
+}
+
+func checkLabProjectSources(t *testing.T, mode string) {
 	tx := labDB(t).Begin()
 	if tx.Error != nil {
 		t.Fatal(tx.Error)
@@ -192,33 +252,83 @@ func TestAssetLabProjectRemovalOptions(t *testing.T) {
 	addGraph(b.Id, used.Id)
 	must(TrashProject(user.Id, a.Id))
 	ctx := context.Background()
-	plan, err := PreviewProjectPurge(ctx, user.Id, 0, a.Id)
-	must(err)
-	if plan.Unused != 1 || plan.InUse != 1 || plan.Library != 1 || plan.Total != 3 || plan.Revision == "" {
-		t.Fatalf("plan %+v", plan)
+	purgeFiles := mode == "manual_purge_files"
+	removeUnused := mode == "manual_remove_unused" || purgeFiles
+	if mode == "automatic" {
+		var trash Project
+		must(tx.Unscoped().First(&trash, a.Id).Error)
+		request := projectPurgeRequest{batch: trash.TrashBatch, policy: trash.TrashPolicy, cutoff: time.Now().Unix() - daySeconds, expires: trash.TrashExpiresAt}
+		if err := request.execute(tx, user.Id, 0, a.Id); err != ErrProjectPurgeChanged {
+			t.Fatalf("premature expiry %v", err)
+		}
+		request.expires = time.Now().Unix() - 1
+		must(tx.Unscoped().Model(&trash).UpdateColumns(map[string]any{"deleted_at": time.Now().Add(-40 * 24 * time.Hour), "trash_expires_at": request.expires}).Error)
+		must(request.execute(tx, user.Id, 0, a.Id))
+	} else {
+		plan, err := PreviewProjectPurge(ctx, user.Id, 0, a.Id)
+		must(err)
+		if plan.Unused != 1 || plan.InUse != 1 || plan.Library != 1 || plan.Total != 3 || plan.Revision == "" {
+			t.Fatalf("plan %+v", plan)
+		}
+		must(SetLibraryCategoryTx(tx, user.Id, 0, unused.Id, "", "prop", nil))
+		if err := ConfirmProjectPurge(ctx, user.Id, 0, a.Id, plan.Revision, true); err != ErrProjectPurgeChanged {
+			t.Fatalf("stale preview: %v", err)
+		}
+		if err := SetLibraryCategoryTx(tx, user.Id, 0, unused.Id, "prop", "", nil); err != ErrLibraryChanged {
+			t.Fatalf("unlist while recovering: %v", err)
+		}
+		skipped, err := RemoveAssetRecords(user.Id, 0, AssetSourceUpload, []int{unused.Id})
+		must(err)
+		if len(skipped.Removed) != 0 || len(skipped.Missing) != 1 {
+			t.Fatal("removed source during project recovery")
+		}
+		must(RestoreProject(user.Id, a.Id))
+		must(SetLibraryCategoryTx(tx, user.Id, 0, unused.Id, "prop", "", nil))
+		must(TrashProject(user.Id, a.Id))
+		plan, err = PreviewProjectPurge(ctx, user.Id, 0, a.Id)
+		must(err)
+		if purgeFiles {
+			ids, err := ConfirmProjectFilePurge(ctx, user.Id, 0, a.Id, plan.Revision, func(StorageFile) bool { return true })
+			must(err)
+			var f StorageFile
+			must(tx.Where("storage_key=?", unused.StorageKey).First(&f).Error)
+			if len(ids) != 1 || ids[0] != f.Id || f.State != FilePurgePending || f.PurgeAssetId != unused.Id {
+				t.Fatalf("expected only the unused original to be queued, got %v, state=%s", ids, f.State)
+			}
+		} else {
+			must(ConfirmProjectPurge(ctx, user.Id, 0, a.Id, plan.Revision, removeUnused))
+		}
 	}
-	must(SetLibraryCategoryTx(tx, user.Id, 0, unused.Id, "", "prop", nil))
-	if err := ConfirmProjectPurge(ctx, user.Id, 0, a.Id, plan.Revision, true); err != ErrProjectPurgeChanged {
-		t.Fatalf("stale preview: %v", err)
-	}
-	must(SetLibraryCategoryTx(tx, user.Id, 0, unused.Id, "prop", "", nil))
-	plan, err = PreviewProjectPurge(ctx, user.Id, 0, a.Id)
-	must(err)
-	must(ConfirmProjectPurge(ctx, user.Id, 0, a.Id, plan.Revision, true))
 	list, n, err := GetAssets(AssetFilter{UserId: user.Id, Space: true, Source: "upload", ProjectState: "deleted"}, &common.PageInfo{Page: 1, PageSize: 100})
 	must(err)
-	if n != 2 || len(list) != 2 {
+	want := 3
+	if removeUnused {
+		want--
+	}
+	if n != int64(want) || len(list) != want {
 		t.Fatalf("deleted-origin filter returned %d", n)
 	}
 	for _, v := range list {
-		if v.OriginProjectName != a.Name || v.ProjectId != 0 || v.OriginProjectId != a.Id || v.Id == unused.Id || !v.Protected {
+		if v.OriginProjectName != a.Name || v.ProjectId != 0 || v.OriginProjectId != a.Id || (v.Id != unused.Id && !v.Protected) {
 			t.Fatalf("lost protections %+v", v)
 		}
 	}
-	var removed Asset
-	must(tx.First(&removed, unused.Id).Error)
-	if removed.SourceRemoveReason != "project" || removed.RecycleAfter <= time.Now().Unix() {
-		t.Fatal("optional removal must start protection")
+	if purgeFiles {
+		var n int64
+		must(tx.Unscoped().Model(&Asset{}).Where("id=?", unused.Id).Count(&n).Error)
+		if n != 0 {
+			t.Fatal("confirmed unused record retained")
+		}
+	} else {
+		var kept Asset
+		must(tx.First(&kept, unused.Id).Error)
+		if removeUnused {
+			if kept.SourceRemovedAt == 0 || kept.SourceRemoveReason != "project" || kept.RecycleAfter <= time.Now().Unix() {
+				t.Fatal("missing protection period for legacy request")
+			}
+		} else if kept.SourceRemovedAt != 0 || kept.SourceExpiresAt != unused.SourceExpiresAt || kept.LastUnreferencedAt < unused.CreatedAt {
+			t.Fatal("project removal changed source lifetime without consent")
+		}
 	}
 	_, err = AdditionalProtection(user.Id, 0, used.Id)
 	must(err)

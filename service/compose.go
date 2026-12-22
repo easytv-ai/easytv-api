@@ -345,6 +345,14 @@ func runComposeJob(j *model.ComposeJob) {
 	final, total, warning, outW, outH := res.Path, res.Total, res.Warning, res.Width, res.Height
 	qcJSON, _ := json.Marshal(res.QC)
 
+	// 渲染期间画布可移入回收站，团队成片作者也可能与画布作者不同。
+	// 以任务空间核验实际来源。查不到来源时停止，避免误写成未关联文件。
+	cv, err := model.ComposeOutputCanvas(j)
+	if err != nil {
+		finishComposeFail(j, "无法确认成片来源项目，请恢复画布后重试")
+		return
+	}
+	projectId := cv.ProjectId
 	// 4. 上传并入资产库
 	f, err := os.Open(final)
 	if err != nil {
@@ -362,11 +370,6 @@ func runComposeJob(j *model.ComposeJob) {
 	dur, _ := ProbeMedia(ctx, final)
 	if dur <= 0 {
 		dur = total
-	}
-	cv, _ := model.GetUserCanvas(j.UserId, j.CanvasId)
-	projectId := 0
-	if cv != nil {
-		projectId = cv.ProjectId
 	}
 	// 成片归属沿用创建时存下的空间（worker 没有请求上下文）
 	asset := &model.Asset{
@@ -399,7 +402,7 @@ func runComposeJob(j *model.ComposeJob) {
 	if j.Preview {
 		model.PushNotification(j.UserId, model.NotificationTypeTask, "预览已合成", fmt.Sprintf("《%s》的低清预览已生成，回到合成步骤试听", assetTitle(cv)), fmt.Sprintf("/create?compose=%d", j.Id))
 	} else {
-		model.PushNotification(j.UserId, model.NotificationTypeTask, "成片已合成", fmt.Sprintf("《%s》已进入资产库，可以发布为作品了", assetTitle(cv)), fmt.Sprintf("/create?compose=%d", j.Id))
+		model.PushNotification(j.UserId, model.NotificationTypeTask, "成片已合成", fmt.Sprintf("《%s》已保存到生成历史，可以发布为作品了", assetTitle(cv)), fmt.Sprintf("/create?compose=%d", j.Id))
 	}
 }
 

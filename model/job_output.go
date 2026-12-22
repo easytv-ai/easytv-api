@@ -54,6 +54,25 @@ func (slot OutputSlot) Insert(a *Asset) error {
 	})
 }
 
+// ComposeOutputCanvas 只用于已提交作业的落库，不授予对已删除画布的访问权。
+func ComposeOutputCanvas(job *ComposeJob) (*Canvas, error) {
+	if job == nil || job.CanvasId <= 0 || job.UserId <= 0 || job.TeamId < 0 {
+		return nil, ErrNotFound
+	}
+	var cv Canvas
+	q := DB.Unscoped().Model(&Canvas{}).Select("canvas.id,canvas.name,canvas.project_id,canvas.user_id").
+		Joins("LEFT JOIN project p ON p.id=canvas.project_id").Where("canvas.id=?", job.CanvasId)
+	if job.TeamId > 0 {
+		q = q.Where("p.team_id=?", job.TeamId)
+	} else {
+		q = q.Where("canvas.user_id=? AND (COALESCE(canvas.project_id,0)=0 OR (p.user_id=? AND p.team_id=0))", job.UserId, job.UserId)
+	}
+	if err := q.Take(&cv).Error; err != nil {
+		return nil, wrapNotFound(err)
+	}
+	return &cv, nil
+}
+
 // The final video and the transition to done must either both commit or
 // both roll back. Uploading the file and generating extras precede the lock.
 func CompleteComposeOutput(id int, asset *Asset, fields map[string]any) error {

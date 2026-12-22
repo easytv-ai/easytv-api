@@ -6,31 +6,52 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"strconv"
+	"strings"
 )
 
 // Do not expose the old download URL via the task centre or re-run candidates.
 // Preserve the audit row, charge and successful completion state.
 func MaskRemovedTaskOutputs(list []*GenerationTask) error {
-	var ids []int
+	var ids, retired []int
 	for _, t := range list {
 		if t.ResultAssetId > 0 {
 			ids = append(ids, t.ResultAssetId)
+		} else if t.ResultExpired && t.Status == TaskStatusSucceeded && t.Id > 0 {
+			retired = append(retired, t.Id)
+		}
+	}
+	// 原件已退役后依据同事务的移除记录区分用户选择和自动到期。
+	if len(retired) > 0 {
+		var removed []int
+		if err := DB.Model(&StorageChange{}).Where("owner_type='generation_task' AND action='result_removed' AND owner_id IN ?", retired).Pluck("owner_id", &removed).Error; err != nil {
+			return err
+		}
+		byTask := map[int]bool{}
+		for _, id := range removed {
+			byTask[id] = true
+		}
+		for _, t := range list {
+			if byTask[t.Id] {
+				t.ResultRemoved, t.ResultExpired, t.ResultAssetId, t.ResultUrl = true, false, 0, ""
+			}
 		}
 	}
 	if len(ids) == 0 {
 		return nil
 	}
-	var available []int
-	if err := DB.Model(&Asset{}).Where("id IN ? AND source_removed_at IS NULL", ids).Pluck("id", &available).Error; err != nil {
+	var rows []Asset
+	if err := DB.Select("id", "source_removed_at", "source_remove_reason").Where("id IN ?", ids).Find(&rows).Error; err != nil {
 		return err
 	}
-	allowed := map[int]bool{}
-	for _, id := range available {
-		allowed[id] = true
+	byID := map[int]Asset{}
+	for _, a := range rows {
+		byID[a.Id] = a
 	}
 	for _, t := range list {
-		if t.ResultAssetId > 0 && !allowed[t.ResultAssetId] {
-			t.ResultExpired = true
+		a, ok := byID[t.ResultAssetId]
+		if t.ResultAssetId > 0 && (!ok || a.SourceRemovedAt > 0) {
+			t.ResultRemoved = a.SourceRemoveReason == "manual" || a.SourceRemoveReason == "project"
+			t.ResultExpired = !t.ResultRemoved
 			t.ResultAssetId = 0
 			t.ResultUrl = ""
 		}
@@ -38,32 +59,34 @@ func MaskRemovedTaskOutputs(list []*GenerationTask) error {
 	return nil
 }
 
-// Only opaque reasons for non-browsable dependencies. Never send foreign
-// titles, owner ids, hidden version details or workflow contents.
-func AdditionalProtection(user, team, id int) ([]string, error) {
-	var kinds []string
+// 只输出保护类型和版本数，不返回其他成员的版本名称或原始 ID。
+type AssetProtection struct {
+	Versions int
+	Other    bool
+	Known    bool
+}
+
+func AdditionalProtection(user, team, id int) (AssetProtection, error) {
+	var kinds []struct {
+		Kind  string
+		Total int
+	}
 	err := DB.Model(&Asset{}).Where("asset.user_id=? AND asset.team_id=?", user, team).Joins("JOIN storage_file_ref r ON "+lifecycleMatch).
-		Where("asset.id=? AND r.active=1 AND "+lifecycleRef, id).
-		Distinct("r.owner_type").Pluck("r.owner_type", &kinds).Error
+		Where("asset.id=? AND "+lifecycleLive+" AND "+lifecycleRef, id).
+		Select("r.owner_type AS kind,COUNT(DISTINCT r.owner_id) AS total").Group("r.owner_type").Scan(&kinds).Error
 	if err != nil {
-		return nil, err
+		return AssetProtection{}, err
 	}
-	var result []string
-	version, other := false, false
+	var result AssetProtection
 	for _, k := range kinds {
-		switch k {
+		switch k.Kind {
 		case "canvas_version", "subject_version", "work_version", "skill_version":
-			version = true
+			result.Versions += k.Total
 		case "canvas", "subject", "work", "canvas_timeline":
+			result.Known = true
 		default:
-			other = true
+			result.Other = true
 		}
-	}
-	if version {
-		result = append(result, "version")
-	}
-	if other {
-		result = append(result, "protected")
 	}
 	return result, nil
 }
@@ -127,14 +150,27 @@ func retireAssetOutputs(tx *gorm.DB, a Asset) error {
 		return nil
 	}
 	if a.Source == AssetSourceGenerated {
-		res := tx.Model(&GenerationTask{}).Where("user_id=? AND team_id=? AND status=? AND result_asset_id=? AND BINARY result_url=?", a.UserId, a.TeamId, TaskStatusSucceeded, a.Id, a.Url).
-			Updates(map[string]any{"result_asset_id": 0, "result_url": "", "result_expired": true})
-		if res.Error != nil {
-			return res.Error
+		var tasks []GenerationTask
+		if err := tx.Table("generation_task t").Select("t.id,t.team_id").Clauses(clause.Locking{Strength: "UPDATE"}).
+			Joins("JOIN asset ON asset.id=t.result_asset_id").
+			Where("t.user_id=? AND t.status=? AND t.result_asset_id=? AND BINARY t.result_url=? AND (t.team_id=? OR "+movedGenerationResult+")", a.UserId, TaskStatusSucceeded, a.Id, a.Url, a.TeamId).
+			Order("t.id").Find(&tasks).Error; err != nil {
+			return err
+		}
+		for _, t := range tasks {
+			if err := tx.Model(&t).Updates(map[string]any{"result_asset_id": 0, "result_url": "", "result_expired": true}).Error; err != nil {
+				return err
+			}
+			if a.SourceRemoveReason == "manual" || a.SourceRemoveReason == "project" {
+				if err := tx.Create(&StorageChange{OwnerType: "generation_task", OwnerId: t.Id, TeamId: &t.TeamId, Action: "result_removed"}).Error; err != nil {
+					return err
+				}
+			}
 		}
 	}
 	var refs []StorageFileRef
-	if err := tx.Where("active=1 AND owner_type IN ? AND (asset_id=? OR file_id=?)", []string{"compose_job", "media_job"}, a.Id, a.FileId).Find(&refs).Error; err != nil {
+	// 独立副本可能共用同一原件。已有明确素材 ID 的任务不能仅凭文件 ID 归到当前素材。
+	if err := tx.Where("active=1 AND owner_type IN ? AND (asset_id=? OR (COALESCE(asset_id,0)=0 AND file_id=?))", []string{"compose_job", "media_job"}, a.Id, a.FileId).Find(&refs).Error; err != nil {
 		return err
 	}
 	done := map[[2]int]bool{}
@@ -151,16 +187,16 @@ func retireAssetOutputs(tx *gorm.DB, a Asset) error {
 		var job any
 		var raw, column, url string
 		var id int
-		q := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND user_id=? AND team_id=? AND status=2", ref.OwnerId, a.UserId, a.TeamId)
+		q := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=? AND user_id=? AND status=2", ref.OwnerId, a.UserId)
 		if pack {
 			var c ComposeJob
-			if err := q.Take(&c).Error; err != nil {
+			if err := q.Where("(team_id=? OR EXISTS (SELECT 1 FROM asset WHERE asset.id=? AND "+strings.ReplaceAll(movedComposeResult, "j.", "compose_job.")+"))", a.TeamId, a.Id).Take(&c).Error; err != nil {
 				return err
 			}
 			job, raw, column, url, id = &c, c.PackageJSON, "package_json", c.OutputUrl, c.OutputAssetId
 		} else {
 			var m MediaJob
-			if err := q.Take(&m).Error; err != nil {
+			if err := q.Where("team_id=?", a.TeamId).Take(&m).Error; err != nil {
 				return err
 			}
 			job, raw, column, url, id = &m, m.Outputs, "outputs", m.OutputUrl, m.OutputAssetId

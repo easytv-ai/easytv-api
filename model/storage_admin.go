@@ -147,12 +147,19 @@ func StorageOverview(ctx context.Context, days, userID, teamID int) (AdminStorag
 }
 
 type AdminAssetUsage struct {
-	AssetID        int    `json:"asset_id"`
-	RefCount       int64  `json:"references"`
-	FileState      string `json:"file_state"`
-	TrashedProject bool   `json:"trashed_project"`
-	Released       int64  `json:"-"`
-	ExpiresAt      int64  `json:"source_expires_at"`
+	AssetID         int    `json:"asset_id"`
+	RefCount        int64  `json:"references"`
+	FileState       string `json:"file_state"`
+	TrashedProject  bool   `json:"trashed_project"`
+	ProjectRetained bool   `json:"project_retained"`
+	SourceProjectID int    `json:"source_project_id"`
+	DraftHeld       bool   `json:"draft_held"`
+	ReviewAfter     int64  `json:"review_after"`
+	ExpiryPaused    bool   `json:"expiry_paused"`
+	Bucket          int    `json:"-"`
+	SourceName      string `json:"-"`
+	Released        int64  `json:"-"`
+	ExpiresAt       int64  `json:"source_expires_at"`
 }
 
 // Reuse the expiry predicates. Completed task output and independent file
@@ -168,9 +175,12 @@ func AdminAssetRetention(ctx context.Context, list []*Asset) (map[int]AdminAsset
 	}
 	var rows []AdminAssetUsage
 	err := DB.WithContext(ctx).Raw(`
- SELECT asset.id AS asset_id, COALESCE(f.state,'unverified') AS file_state, `+inTrashProject+` AS trashed_project, `+lifecycleLast+` AS released,
+ SELECT asset.id AS asset_id, COALESCE(f.state,'unverified') AS file_state,
+ src_deleted IS NOT NULL AS trashed_project, `+assetGroupKey+` AS bucket, (src_id IS NOT NULL OR COALESCE(asset.project_id,0)<>0) AS project_retained, src_id AS source_project_id,
+ EXISTS(SELECT 1 FROM storage_file_ref r WHERE `+draftRefActive+` AND `+lifecycleMatch+`) AS draft_held,
+ COALESCE(src_name,asset.origin_project_name,'') AS source_name, `+lifecycleLast+` AS released,
  (SELECT COUNT(*) FROM storage_file_ref r WHERE r.active=1 AND `+lifecycleMatch+` AND `+lifecycleRef+`) AS ref_count
- FROM asset LEFT JOIN storage_file f ON f.id=asset.file_id WHERE asset.id IN ?`, ids).Scan(&rows).Error
+ FROM asset `+assetOriginJoin+` LEFT JOIN storage_file f ON f.id=asset.file_id WHERE asset.id IN ?`, ids).Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
@@ -180,10 +190,25 @@ func AdminAssetRetention(ctx context.Context, list []*Asset) (map[int]AdminAsset
 	p := CurrentRetentionPolicy()
 	for _, a := range list {
 		row, ok := byID[a.Id]
-		if ok && p.Enabled && !a.DeletedAt.Valid && !row.TrashedProject && row.RefCount == 0 && a.LibraryCategory == "" && a.SourceRemovedAt == 0 {
-			row.ExpiresAt = retentionDeadline(*a, row.Released, p)
-			byID[a.Id] = row
+		if !ok || a.DeletedAt.Valid || row.DraftHeld || row.RefCount != 0 || a.LibraryCategory != "" || row.TrashedProject {
+			continue
 		}
+		switch {
+		case a.SourceRemovedAt == 0 && p.Enabled && !row.ProjectRetained:
+			row.ExpiresAt = retentionDeadline(*a, row.Released, p)
+		case a.SourceRemovedAt > 0 && a.RecycleAfter > 0 && a.Purpose == "":
+			// 主动移除和过期清理的暂停规则不同。展示最早可复核时间，不能把它当作删除时间。
+			switch a.SourceRemoveReason {
+			case "manual", "project":
+				row.ReviewAfter = removedSourceDeadline(*a, row.Released, p)
+			case "expired":
+				row.ExpiryPaused = !p.Enabled
+				if p.Enabled && !row.ProjectRetained && a.RetentionPolicy > 0 {
+					row.ReviewAfter = max(p.AutoAfter, removedSourceDeadline(*a, row.Released, p))
+				}
+			}
+		}
+		byID[a.Id] = row
 	}
 	return byID, nil
 }

@@ -115,6 +115,12 @@ func SetLibraryCategoryTx(tx *gorm.DB, userID, teamID, id int, previous, categor
 	fields := map[string]any{"library_category": category}
 	if category == "" {
 		fields = unlistLibraryFields(common.GetTimestamp())
+		// 旧客户端不传 purge_files，也不能取消回收站项目中的收录。
+		res := tx.Model(&a).Where("NOT " + inTrashProject).Updates(fields)
+		if res.Error == nil && res.RowsAffected != 1 {
+			return ErrLibraryChanged
+		}
+		return res.Error
 	}
 	return tx.Model(&a).Updates(fields).Error
 }

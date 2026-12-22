@@ -234,6 +234,10 @@ func legacyDocCondition(table string, docs, numbers []string, tracked bool) stri
 // 兼容期包含回收站与历史版本，不按当前成员过滤（例如队友的画布或前成员素材）。
 // 数据库按整批候选 ID 粗筛，逐行解析，避免每个文件重复查询全部历史记录。
 func legacyAssetProtection(tx *gorm.DB, ids []int, protected map[int]bool) error {
+	return legacyAssetProtectionExcept(tx, ids, protected, nil)
+}
+
+func legacyAssetProtectionExcept(tx *gorm.DB, ids []int, protected map[int]bool, removing projectOwners) error {
 	numbers := make([]string, len(ids))
 	for i, id := range ids {
 		numbers[i] = strconv.Itoa(id)
@@ -263,6 +267,9 @@ func legacyAssetProtection(tx *gorm.DB, ids []int, protected map[int]bool) error
 	}
 	for _, src := range sources {
 		q := tx.Table(src.table)
+		if ignore := removing.ids(src.table); len(ignore) > 0 {
+			q = q.Where("id NOT IN ?", ignore)
+		}
 		if src.filter != "" {
 			q = q.Where(src.filter)
 		}
@@ -355,6 +362,13 @@ func scanLegacyAssetRefs(rows *sql.Rows, direct, count int, protected map[int]bo
 		}
 	}
 	return rows.Err()
+}
+
+// ReferencesAsset 与删除保护共用字段、数组和字符串 ID 的解析规则。
+func ReferencesAsset(v any, id int) bool {
+	used := map[int]bool{id: false}
+	collectLegacyAssetRefs(v, false, used)
+	return used[id]
 }
 
 func collectLegacyAssetRefs(v any, assetField bool, protected map[int]bool) {

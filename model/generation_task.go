@@ -40,6 +40,7 @@ type GenerationTask struct {
 	ProviderTaskId string `json:"provider_task_id" gorm:"size:100;index;comment:网关侧任务 ID，重启后据此恢复轮询"`
 	ImageRunner    string `json:"-" gorm:"size:32;default:'';comment:同步图片生成进程标记"`
 	ResultExpired  bool   `json:"result_expired,omitempty" gorm:"default:false"`
+	ResultRemoved  bool   `json:"result_removed,omitempty" gorm:"-"`
 	ResultAssetId  int    `json:"result_asset_id" gorm:"default:0;comment:结果资产ID"`
 	ResultUrl      string `json:"result_url" gorm:"type:varchar(1000);default:'';comment:结果地址"`
 	ResultText     string `json:"result_text" gorm:"type:text;comment:文本结果（text 任务）"`

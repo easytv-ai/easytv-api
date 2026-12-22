@@ -107,7 +107,9 @@ func TestProjectAccessFlags(t *testing.T) {
 		want     flags
 	}{
 		{"作者·个人项目", 8, &model.Project{UserId: 8}, "", flags{"owner", true, true, true}},
-		{"作者·团队项目（即使是查看者）", 8, &model.Project{UserId: 8, TeamId: 3}, "viewer", flags{"owner", true, true, true}},
+		{"作者·团队查看者", 8, &model.Project{UserId: 8, TeamId: 3}, "viewer", flags{"owner", true, false, true}},
+		{"作者·已离开团队", 8, &model.Project{UserId: 8, TeamId: 3}, "", flags{"owner", true, false, true}},
+		{"作者·团队编辑者", 8, &model.Project{UserId: 8, TeamId: 3}, "editor", flags{"owner", true, true, true}},
 		{"管理员·团队项目", 9, &model.Project{UserId: 8, TeamId: 3}, "admin", flags{"admin", true, true, false}},
 		{"编辑者·团队项目", 9, &model.Project{UserId: 8, TeamId: 3}, "editor", flags{"editor", true, false, false}},
 		{"查看者·团队项目", 9, &model.Project{UserId: 8, TeamId: 3}, "viewer", flags{"viewer", false, false, false}},

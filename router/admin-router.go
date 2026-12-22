@@ -43,7 +43,6 @@ func SetAdminRouter(router *gin.Engine) {
 		// 创作域：项目
 		adminRouter.GET("/project", controller.AdminGetProjects)
 		adminRouter.PUT("/project/:id/status", controller.AdminSetProjectStatus)
-		adminRouter.DELETE("/project/:id", controller.AdminDeleteProject)
 
 		// 创作域：画布
 		adminRouter.GET("/canvas", controller.AdminGetCanvases)

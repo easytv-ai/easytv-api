@@ -17,7 +17,7 @@ import (
 // 同名、不同 CDN、带签名的 URL、JSON 转义斜线等宁可保留，不能猜测归属。
 // 这里只返回存在性，不从数据库导出用户内容。
 func legacyFileUsage(tx *gorm.DB, key string) (bool, error) {
-	return historicalFileUsage(tx, key, 0, false)
+	return historicalFileUsage(tx, key, 0, false, false)
 }
 
 // 自动回收不能只看当前活跃对象。包含已完成任务、已删除记录、旧版本、
@@ -27,16 +27,26 @@ func mediaFileUsage(tx *gorm.DB, f StorageFile, assetID int, review bool) (bool,
 		return true, nil
 	}
 	var used bool
-	err := tx.Raw("SELECT EXISTS(SELECT 1 FROM storage_file_ref WHERE (asset_id=? OR file_id=? OR url_hash=?) "+
-		"AND updated_at>=? AND NOT (owner_type='asset' AND owner_id=? AND (active=0 OR (? AND slot IN ('original','cover')))))",
-		assetID, f.Id, f.URLHash, time.Now().Unix()-MediaRetentionSeconds, assetID, review).Row().Scan(&used)
+	query := "SELECT EXISTS(SELECT 1 FROM storage_file_ref WHERE (asset_id=? OR file_id=? OR url_hash=?) " +
+		"AND updated_at>=? AND NOT (owner_type='asset' AND owner_id=? AND (active=0 OR (? AND slot IN ('original','cover'))))"
+	args := []any{assetID, f.Id, f.URLHash, time.Now().Unix() - MediaRetentionSeconds, assetID, review}
+	sourceRetry := f.StorageRetryAt > 0 && f.PurgeMediaId == 0 && f.PurgeAssetId == assetID
+	if sourceRetry {
+		// 普通来源重试时，已精确退役的任务结果不是近期的新用途。保留任务输入、
+		// 其他素材和版本的近期保护，加工文件仍使用原始的完整七天检查。
+		query += " AND NOT (active=0 AND COALESCE(asset_id,0)=? AND COALESCE(file_id,0)=? AND COALESCE(url_hash,'')=? AND (" +
+			"(owner_type='generation_task' AND slot='result') OR " +
+			"(owner_type IN ('compose_job','media_job') AND (slot='output' OR slot LIKE 'output.%'))))"
+		args = append(args, assetID, f.Id, f.URLHash)
+	}
+	err := tx.Raw(query+")", args...).Row().Scan(&used)
 	if err != nil || used {
 		return used, err
 	}
-	return historicalFileUsage(tx, f.StorageKey, assetID, review)
+	return historicalFileUsage(tx, f.StorageKey, assetID, review, sourceRetry)
 }
 
-func historicalFileUsage(tx *gorm.DB, key string, mediaID int, review bool) (bool, error) {
+func historicalFileUsage(tx *gorm.DB, key string, mediaID int, review, sourceRetry bool) (bool, error) {
 	name := path.Base(key)
 	if name == "." || len(name) < 8 {
 		return true, nil
@@ -99,6 +109,10 @@ func historicalFileUsage(tx *gorm.DB, key string, mediaID int, review bool) (boo
 			}
 		}
 		conditions := "(" + strings.Join(terms, " OR ") + ")"
+		if sourceRetry && table == "asset_grant" {
+			// 普通引入记录退役后保留授权履历，已失效的授权不再代表其他使用方。
+			conditions += " AND active=1"
+		}
 		if review && table == "asset" {
 			conditions += " AND id<>?"
 			args = append(args, mediaID)
@@ -109,6 +123,8 @@ func historicalFileUsage(tx *gorm.DB, key string, mediaID int, review bool) (boo
 	err := tx.Raw("SELECT "+strings.Join(checks, " OR "), args...).Row().Scan(&used)
 	return used, err
 }
+
+const FilePurgeBatchSize = 16
 
 // 除非已经有提交成功的 purge_pending 状态，否则不会触碰任何对象。
 // 物理回收使用独立行锁穿过核验和删除。所有写入者对同一对象也获取该锁。
@@ -125,12 +141,12 @@ func CollectPendingFiles(ctx context.Context, remove func(context.Context, Stora
 		if len(requested) == 0 {
 			return 0, 0, nil
 		}
-		if len(requested) > 16 {
+		if len(requested) > FilePurgeBatchSize {
 			return 0, 0, ErrAssetCheckIncomplete
 		}
 		q = q.Where("id IN ?", requested)
 	}
-	if err := q.Order("updated_at,id").Limit(16).Pluck("id", &ids).Error; err != nil {
+	if err := q.Order("updated_at,id").Limit(FilePurgeBatchSize).Pluck("id", &ids).Error; err != nil {
 		return 0, 0, err
 	}
 	done, held := 0, 0
@@ -157,9 +173,9 @@ func CollectPendingFiles(ctx context.Context, remove func(context.Context, Stora
 }
 
 func pendingFileUsage(tx *gorm.DB, f StorageFile) (bool, error) {
-	assetID := f.PurgeMediaId
-	if f.StorageRetryAt > 0 {
-		assetID = f.PurgeAssetId
+	assetID := f.PurgeAssetId
+	if f.PurgeMediaId != 0 {
+		assetID = f.PurgeMediaId
 	}
 	var ids []int
 	if assetID > 0 {
@@ -169,7 +185,7 @@ func pendingFileUsage(tx *gorm.DB, f StorageFile) (bool, error) {
 	if used || err != nil {
 		return used, err
 	}
-	if assetID != 0 {
+	if f.PurgeMediaId != 0 || f.StorageRetryAt > 0 {
 		return mediaFileUsage(tx, f, assetID, false)
 	}
 	return legacyFileUsage(tx, f.StorageKey)
@@ -193,12 +209,16 @@ func collectPendingFile(parent context.Context, id int, remove func(context.Cont
 			next = FilePurgeHold
 			return changePurgeState(tx, f, next)
 		}
-		if f.StorageRetryAt > 0 {
+		if f.PurgeAssetId > 0 || f.StorageRetryAt > 0 {
+			if !validPurgeReceipt(f) {
+				next, f.PurgeReason = FilePurgeHold, "binding_conflict"
+				return changePurgeState(tx, f, next)
+			}
 			ok, err := retiredBinding(tx, f)
 			if err != nil {
 				return err
 			}
-			if !ok || !retryProvenance(f) {
+			if !ok {
 				next, f.PurgeReason = FilePurgeHold, "binding_conflict"
 				return changePurgeState(tx, f, next)
 			}
@@ -210,6 +230,10 @@ func collectPendingFile(parent context.Context, id int, remove func(context.Cont
 		if used {
 			next, f.PurgeReason = FileReady, "referenced"
 		} else if removeErr := remove(ctx, f); removeErr != nil {
+			// 实例暂停不等于文件核验失败。保留原始队列等待恢复。
+			if errors.Is(removeErr, ErrPurgePaused) {
+				return nil
+			}
 			next, f.PurgeReason = FilePurgeHold, storageReason(removeErr, "delete_failed")
 		} else {
 			next, f.PurgeReason = FilePurged, "removed"

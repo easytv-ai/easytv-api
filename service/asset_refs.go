@@ -15,6 +15,7 @@ const assetRefsLimit = 20
 
 // AssetRef 一处引用。
 type AssetRef struct {
+	Count   int      `json:"count,omitempty"`
 	Type    string   `json:"type"` // canvas / subject / work / timeline
 	Id      int      `json:"id"`
 	Name    string   `json:"name"`
@@ -27,7 +28,7 @@ func FindAssetRefs(userId, teamId, assetId int) ([]AssetRef, error) {
 	if userId <= 0 || assetId <= 0 {
 		return refs, nil
 	}
-	needle := fmt.Sprintf("%%:%d%%", assetId)
+	needle := fmt.Sprintf("%%%d%%", assetId)
 
 	var canvases []*model.Canvas
 	// 与 CanvasAccess 一致，按项目当前归属判断队友画布，不能按画布作者是否在团队里判断。
@@ -123,27 +124,7 @@ func FindAssetRefs(userId, teamId, assetId int) ([]AssetRef, error) {
 
 // jsonReferencesAsset 递归判断节点数据里是否有键（assetId / asset_id / *AssetId）等于该资产 id。
 func jsonReferencesAsset(v any, assetId int) bool {
-	switch x := v.(type) {
-	case map[string]any:
-		for k, child := range x {
-			if k == "assetId" || k == "asset_id" || strings.HasSuffix(k, "AssetId") {
-				if toInt(child) == assetId {
-					return true
-				}
-				continue
-			}
-			if jsonReferencesAsset(child, assetId) {
-				return true
-			}
-		}
-	case []any:
-		for _, child := range x {
-			if jsonReferencesAsset(child, assetId) {
-				return true
-			}
-		}
-	}
-	return false
+	return model.ReferencesAsset(v, assetId)
 }
 
 // AssetRefsSummary 一句话概括引用（删除确认用）。

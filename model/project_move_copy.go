@@ -31,7 +31,7 @@ func (a projectCopyAccess) allowed(source int) bool {
 
 // 仅引入当前画布、时间线和封面实际使用的作者项目资产。目标空间已有的
 // 有效副本直接复用。与常规引入相同，不重新计费，不复制任务和存储密钥。
-func (s *projectMoveScan) importCurrent(tx *gorm.DB) (map[int]int, error) {
+func (s *projectMoveScan) importCurrent(tx *gorm.DB, projectID int) (map[int]int, error) {
 	ids := moveIDs(s.copySources)
 	if len(ids) == 0 {
 		return map[int]int{}, nil
@@ -48,13 +48,15 @@ func (s *projectMoveScan) importCurrent(tx *gorm.DB) (map[int]int, error) {
 	for _, id := range ids {
 		a := assets[id]
 		if a == nil || a.UserId != p.UserId || a.TeamId != p.TeamId || a.ImportFrom != 0 || a.SourceRemoveReason == "expired" ||
-			(a.ProjectId != p.Id && !s.results[id]) || a.Url == "" {
+			!s.ownsSource(*a) || a.Url == "" {
 			return nil, ErrProjectMoveChanged
 		}
 		if existing[id] > 0 {
 			continue
 		}
 		row := a.NewImportCopy(p.UserId, s.target, a.Id)
+		// 仅本次新建的副本归于新项目；目标空间已有的同源副本保留初始来源和收录状态。
+		row.ProjectId = projectID
 		if err := row.InsertTx(tx); err != nil {
 			return nil, err
 		}
@@ -64,15 +66,20 @@ func (s *projectMoveScan) importCurrent(tx *gorm.DB) (map[int]int, error) {
 }
 
 func (s *projectMoveScan) copyCurrent(tx *gorm.DB) (int, error) {
-	remap, err := s.importCurrent(tx)
-	if err != nil {
-		return 0, err
-	}
 	now := common.GetTimestamp()
-	p := Project{UserId: s.project.UserId, TeamId: s.target, Name: s.project.Name, CoverUrl: s.project.CoverUrl,
+	p := Project{UserId: s.project.UserId, TeamId: s.target, Name: s.project.Name,
 		Status: ProjectStatusNormal, CreatedAt: now, UpdatedAt: now}
 	if err := tx.Create(&p).Error; err != nil {
 		return 0, err
+	}
+	remap, err := s.importCurrent(tx, p.Id)
+	if err != nil {
+		return 0, err
+	}
+	if s.project.CoverUrl != "" {
+		if err := tx.Model(&p).Update("cover_url", s.project.CoverUrl).Error; err != nil {
+			return 0, err
+		}
 	}
 	// 只重读核验并锁定过的当前行，不将整批历史 JSON 留在内存。新行按白名单
 	// 构造，旧分享、工作流历史、回收站和时间线锁均不随副本传播。

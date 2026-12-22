@@ -12,6 +12,7 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -25,6 +26,20 @@ import (
 // Opt in only for the dedicated local lab account and database. All forms
 // operate on fresh fixtures. Project purging additionally requires a dedicated opt-in.
 func TestAssetLabHTTP(t *testing.T) {
+	testAssetLabHTTP(t, false)
+}
+
+func TestAssetLabHTTPDeletionMatrix(t *testing.T) {
+	if os.Getenv("EASYTV_LAB_PURGE") != "fresh-fixtures-only" {
+		t.Skip("requires explicit opt-in for isolated fixture removal")
+	}
+	testAssetLabHTTP(t, true)
+}
+
+type labObject = map[string]any
+type labRequest func(*testing.T, labObject, string, string, any, bool, ...string) labObject
+
+func testAssetLabHTTP(t *testing.T, matrix bool) {
 	dir := os.Getenv("EASYTV_ASSET_LAB")
 	if dir == "" {
 		t.Skip("requires isolated local asset lab")
@@ -54,7 +69,7 @@ func TestAssetLabHTTP(t *testing.T) {
 		t.Fatal("refusing to test a non-lab service")
 	}
 	type obj = map[string]any
-	call := func(who obj, method, path string, body any, expected bool, uploadKey ...string) obj {
+	request := func(t *testing.T, who obj, method, path string, body any, expected bool, uploadKey ...string) obj {
 		t.Helper()
 		var r io.Reader
 		ct := "application/json"
@@ -74,6 +89,11 @@ func TestAssetLabHTTP(t *testing.T) {
 			}
 			if len(uploadKey) > 1 {
 				if err = w.WriteField("source", uploadKey[1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(uploadKey) > 2 {
+				if err = w.WriteField("project_id", uploadKey[2]); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -125,6 +145,10 @@ func TestAssetLabHTTP(t *testing.T) {
 		}
 		return out
 	}
+	call := func(who obj, method, path string, body any, expected bool, uploadKey ...string) obj {
+		t.Helper()
+		return request(t, who, method, path, body, expected, uploadKey...)
+	}
 	admin := call(nil, "POST", "/user/login", obj{"username": cfg["ROOT_USERNAME"], "password": cfg["ROOT_PASSWORD"]}, true)
 	var u obj
 	if upgrade {
@@ -135,6 +159,13 @@ func TestAssetLabHTTP(t *testing.T) {
 	suffix := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	raw, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 	key := "lab-" + suffix
+	if matrix {
+		if !fresh {
+			t.Skip("deletion matrix requires the fresh fixture database")
+		}
+		exerciseAssetDeletions(t, request, client, host, u, admin, raw, suffix)
+		return
+	}
 	cover := call(u, "POST", "/user/asset/upload", raw, true, key)
 	replayed := call(u, "POST", "/user/asset/upload", raw, true, key)
 	if cover["id"] != replayed["id"] {
@@ -297,12 +328,79 @@ func TestAssetLabHTTP(t *testing.T) {
 		p := call(u, "POST", "/user/project", obj{"name": "purge-" + suffix}, true)
 		projectPath := "/user/project/" + fmt.Sprint(p["id"])
 		call(u, "POST", "/user/canvas", obj{"project_id": p["id"], "name": "purge-test", "graph": obj{"nodes": []any{}, "edges": []any{}}}, true)
+		linked := call(u, "POST", "/user/asset/upload", raw, true, "linked-"+suffix, "upload", fmt.Sprint(p["id"]))
+		// 同一个关键词只命中这次新建的来源。聚合数必须和展开后的素材严格一致。
+		checkGroup := func(bucket any, filter string, recovering bool) {
+			t.Helper()
+			query := "?source=upload&keyword=purge-" + suffix
+			groups := call(u, "GET", "/user/asset/groups"+query, nil, true)["items"].([]any)
+			if len(groups) != 1 {
+				t.Fatalf("wrong source groups: %+v", groups)
+			}
+			g := groups[0].(obj)
+			if g["project_id"] != bucket || g["total"] != float64(1) || g["latest_at"] != linked["created_at"] {
+				t.Fatalf("wrong source counts: %+v", g)
+			}
+			rows := call(u, "GET", "/user/asset"+query+filter, nil, true)["items"].([]any)
+			if len(rows) != 1 || rows[0].(obj)["id"] != linked["id"] || (rows[0].(obj)["project_recovering"] == true) != recovering {
+				t.Fatalf("wrong group content: %+v", rows)
+			}
+		}
+		checkGroup(p["id"], "&project_id="+fmt.Sprint(p["id"]), false)
+		call(u, "DELETE", projectPath+"?trash_assets=true", nil, true)
+		checkGroup(float64(-1), "&project_state=trashed", true)
+		blocked := call(u, "POST", "/user/asset/remove", obj{"ids": []any{linked["id"]}, "scope": "upload"}, true)
+		if len(blocked["removed"].([]any)) != 0 || len(blocked["missing"].([]any)) != 1 {
+			t.Fatal("recoverable source was removed")
+		}
+		call(u, "POST", projectPath+"/restore", obj{}, true)
+		checkGroup(p["id"], "&project_id="+fmt.Sprint(p["id"]), false)
 		call(u, "DELETE", projectPath, nil, true)
+		checkGroup(float64(0), "&project_id=0", true)
 		preview := call(u, "GET", projectPath+"/purge-preview", nil, true)
 		call(u, "DELETE", projectPath+"/purge", nil, false)
 		call(u, "DELETE", projectPath+"/purge?revision="+fmt.Sprint(preview["revision"]), nil, true)
 		call(u, "POST", projectPath+"/restore", nil, false)
+		checkGroup(float64(0), "&project_id=0", false)
+		checkBytes(linked["url"], raw)
+		t.Log("passed project groups, trash choices, restore and archived-origin readback")
 		t.Log("passed project purge")
+		// 只对当前独立实例内新上传的本地样本启用实际文件清理。
+		held := call(u, "POST", "/user/asset/upload", raw, true, "draft-"+suffix)
+		gone := call(u, "POST", "/user/asset/upload", raw, true, "orphan-"+suffix)
+		draft := call(u, "POST", "/user/canvas", obj{"name": "draft-" + suffix, "graph": obj{"nodes": []any{}, "edges": []any{}}}, true)
+		call(admin, "POST", "/user/asset/hold", obj{"canvas_id": draft["id"], "ids": []any{held["id"]}}, false)
+		bad := call(u, "POST", "/user/asset/import", obj{"canvas_id": draft["id"], "asset_ids": []any{gone["id"], 999999999}, "atomic": true}, true)
+		if bad["missing"] != float64(1) || bad["copied"] != float64(0) {
+			t.Fatalf("partial import %+v", bad)
+		}
+		hold := call(u, "POST", "/user/asset/hold", obj{"canvas_id": draft["id"], "ids": []any{held["id"]}}, true)
+		if len(hold["missing"].([]any)) != 0 {
+			t.Fatal("hold failed")
+		}
+		checkBytes(gone["url"], raw)
+		ids := []any{held["id"], gone["id"]}
+		out := call(u, "POST", "/user/asset/remove", obj{"scope": "upload", "ids": ids, "purge_files": true, "purge_ids": ids}, true)
+		if kept, queued := out["kept_ids"].([]any), out["queued_ids"].([]any); len(kept) != 1 || kept[0] != held["id"] || len(queued) != 1 || queued[0] != gone["id"] {
+			t.Fatalf("wrong file decisions: %+v", out)
+		}
+		for until := time.Now().Add(12 * time.Second); ; {
+			r, err := client.Get(host + fmt.Sprint(gone["url"]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Body.Close()
+			if r.StatusCode == http.StatusNotFound {
+				break
+			}
+			if time.Now().After(until) {
+				t.Fatalf("unreferenced local object still readable, HTTP %d", r.StatusCode)
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		checkBytes(held["url"], raw)
+		call(u, "GET", "/user/asset/"+fmt.Sprint(gone["id"]), nil, false)
+		t.Log("passed draft protection, atomic import failure and physical removal of a new unreferenced local file")
 	}
 	skill := call(u, "POST", "/user/skill", obj{"title": title, "guide": "生成分镜示例", "cover_url": cover["url"], "video_asset_id": asset["id"]}, true)
 	id := fmt.Sprint(skill["id"])
@@ -428,8 +526,8 @@ func TestAssetLabHTTP(t *testing.T) {
 	call(u, "DELETE", projectPath, nil, true)
 	if os.Getenv("EASYTV_LAB_PURGE") == "fresh-fixtures-only" {
 		preview := call(u, "GET", projectPath+"/purge-preview", nil, true)
-		if preview["blocked"] != true {
-			t.Fatal("project with linked publication not blocked", preview)
+		if preview["blocked"] == true || preview["revision"] == nil {
+			t.Fatal("a standalone published snapshot should survive project deletion", preview)
 		}
 	}
 	frozen, _ := json.Marshal(call(nil, "GET", path+"/process", nil, true))
@@ -453,6 +551,338 @@ func TestAssetLabHTTP(t *testing.T) {
 	}
 	report := call(admin, "GET", "/admin/asset/reconciliation?page=1&page_size=20", nil, true)
 	t.Logf("tracked=%v unresolved=%v unverified=%v", summary["tracked_bytes"], report["unresolved"], report["unverified"])
+}
+
+// Each scenario owns its fixtures. Compare the local object bytes on both sides
+// of each operation; success=true alone is not proof of a physical deletion.
+func exerciseAssetDeletions(t *testing.T, request labRequest, client *http.Client, host string, u, admin labObject, png []byte, stamp string) {
+	type obj = labObject
+	for _, name := range []string{"cross_project", "trash_dependency", "stale_project_preview", "legacy_project_confirm", "active_project_video", "last_library_entry", "cleanup_recheck", "consent_subset", "invalid_or_repeat", "subject", "style_cover", "style_reference", "workflow", "delete_node", "version_only", "late_save_after_delete"} {
+		t.Run(name, func(t *testing.T) {
+			label := name + "-" + stamp
+			call := func(method, path string, body any, ok bool) obj {
+				t.Helper()
+				return request(t, u, method, "/user/"+path, body, ok)
+			}
+			project := func(s string) obj {
+				t.Helper()
+				return call("POST", "project", obj{"name": label + s}, true)
+			}
+			upload := func(key string, data []byte, p obj) obj {
+				t.Helper()
+				keys := []string{label + key}
+				if p != nil {
+					keys = append(keys, "upload", fmt.Sprint(p["id"]))
+				}
+				return request(t, u, "POST", "/user/asset/upload", data, true, keys...)
+			}
+			checkFile := func(a obj, want []byte) {
+				t.Helper()
+				url := fmt.Sprint(a["url"])
+				if !strings.HasPrefix(url, "/upload/") {
+					t.Fatal("non-local fixture")
+				}
+				for until := time.Now().Add(10 * time.Second); ; {
+					res, err := client.Get(host + url)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := io.ReadAll(io.LimitReader(res.Body, int64(len(want)+1)))
+					res.Body.Close()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if want != nil {
+						if res.StatusCode != 200 || !bytes.Equal(got, want) {
+							t.Fatalf("asset %v did not survive intact, HTTP %d", a["id"], res.StatusCode)
+						}
+						return
+					}
+					if res.StatusCode == 404 {
+						return
+					}
+					if time.Now().After(until) || res.StatusCode != 200 {
+						t.Fatalf("asset %v still available or unexpected status %d", a["id"], res.StatusCode)
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			}
+			checkIDs := func(out obj, field string, want ...any) {
+				t.Helper()
+				ids, ok := out[field].([]any)
+				if !ok || !slices.Equal(ids, want) {
+					t.Fatalf("expected %s=%v, got %+v", field, want, out)
+				}
+			}
+			checkList := func(a obj, scope string, present bool) {
+				t.Helper()
+				rows, _ := call("GET", "asset?source="+scope+"&page_size=100", nil, true)["items"].([]any)
+				for _, row := range rows {
+					if row.(obj)["id"] == a["id"] {
+						if !present {
+							t.Fatalf("unexpected %v in %s", a["id"], scope)
+						}
+						return
+					}
+				}
+				if present {
+					t.Fatalf("%v not in %s", a["id"], scope)
+				}
+			}
+			remove := func(a obj) obj {
+				t.Helper()
+				ids := []any{a["id"]}
+				return call("POST", "asset/remove", obj{"scope": "upload", "ids": ids, "purge_files": true, "purge_ids": ids}, true)
+			}
+			library := func(a obj, from, to string, files, ok bool) obj {
+				t.Helper()
+				return call("PUT", "asset/"+fmt.Sprint(a["id"])+"/library", obj{"category": to, "previous_category": from, "purge_files": files}, ok)
+			}
+			graph := func(a obj) obj {
+				nodes := []obj{}
+				if a != nil {
+					nodes = append(nodes, obj{"id": "n1", "data": obj{"kind": "image", "assetId": a["id"], "content": a["url"]}})
+				}
+				return obj{"nodes": nodes, "edges": []obj{}}
+			}
+			canvas := func(p, a obj) obj {
+				t.Helper()
+				return call("POST", "canvas", obj{"name": label, "project_id": p["id"], "graph": graph(a)}, true)
+			}
+			switch name {
+			case "cross_project", "trash_dependency", "stale_project_preview", "legacy_project_confirm":
+				p := project("-A")
+				a := upload("-a", png, p)
+				canvas(p, a)
+				path := "project/" + fmt.Sprint(p["id"])
+				if name == "legacy_project_confirm" {
+					call("DELETE", path, nil, true)
+					rev := call("GET", path+"/purge-preview", nil, true)["revision"]
+					call("DELETE", path+"/purge?revision="+fmt.Sprint(rev)+"&remove_unused=true", nil, true)
+					checkList(a, "upload", false)
+					checkFile(a, png)
+					return
+				}
+				onlyA := upload("-solo", png, p)
+				saved := upload("-saved", png, p)
+				library(saved, "", "scene", false, true)
+				b := project("-B")
+				bpath := "project/" + fmt.Sprint(b["id"])
+				var cv obj
+				if name != "stale_project_preview" {
+					cv = canvas(b, a)
+				}
+				if name == "trash_dependency" {
+					call("DELETE", bpath, nil, true)
+				}
+				call("DELETE", path+"?trash_assets=true", nil, true)
+				preview := func() obj { return call("GET", path+"/purge-preview", nil, true) }
+				plan := preview()
+				purge := func(plan obj, ok bool) {
+					t.Helper()
+					call("DELETE", path+"/purge?revision="+fmt.Sprint(plan["revision"])+"&remove_unused=true&purge_files=true", nil, ok)
+				}
+				if name == "stale_project_preview" {
+					if plan["unused"] != float64(2) {
+						t.Fatal("expected two candidates", plan)
+					}
+					cv = canvas(b, a)
+					purge(plan, false)
+					checkFile(onlyA, png)
+					plan = preview()
+				}
+				if plan["unused"] != float64(1) || plan["library"] != float64(1) || plan["in_use"] != float64(1) {
+					t.Fatal("unexpected visibility counts", plan)
+				}
+				purge(plan, true)
+				call("POST", path+"/restore", nil, false)
+				if name == "trash_dependency" {
+					call("POST", bpath+"/restore", nil, true)
+				}
+				view := call("GET", "canvas/"+fmt.Sprint(cv["id"]), nil, true)
+				data := view["graph"].(obj)["nodes"].([]any)[0].(obj)["data"].(obj)
+				if data["assetId"] != a["id"] || data["content"] != a["url"] {
+					t.Fatal("B lost its source", data)
+				}
+				checkFile(onlyA, nil)
+				checkList(onlyA, "upload", false)
+				checkList(saved, "library", true)
+				checkList(a, "upload", true)
+				checkFile(a, png)
+				checkFile(saved, png)
+			case "active_project_video":
+				p := project("-A")
+				data, err := os.ReadFile(os.Getenv("EASYTV_ASSET_LAB_CLIP"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				video := upload("-video", data, p)
+				checkFile(video, data)
+				out := remove(video)
+				checkIDs(out, "queued_ids", video["id"])
+				checkFile(video, nil)
+				canvas(p, nil)
+			case "last_library_entry":
+				a := upload("", png, nil)
+				library(a, "", "scene", false, true)
+				out := remove(a)
+				checkIDs(out, "kept_ids", a["id"])
+				checkList(a, "library", true)
+				checkList(a, "upload", false)
+				library(a, "prop", "", true, false)
+				checkFile(a, png)
+				out = library(a, "scene", "", true, true)
+				checkIDs(out, "queued_ids", a["id"])
+				checkList(a, "library", false)
+				checkFile(a, nil)
+			case "cleanup_recheck":
+				only := upload("-only", png, nil)
+				save := upload("-save", png, nil)
+				reuse := upload("-ref", png, nil)
+				unchecked := upload("-unticked", png, nil)
+				rows := call("GET", "asset/cleanup-preview?filters=unassigned", nil, true)["items"].([]any)
+				seen := map[any]bool{}
+				for _, row := range rows {
+					seen[row.(obj)["id"]] = true
+				}
+				for _, a := range []obj{only, save, reuse, unchecked} {
+					if !seen[a["id"]] {
+						t.Fatal("missing candidate", a["id"])
+					}
+				}
+				library(save, "", "prop", false, true)
+				canvas(project("-late"), reuse)
+				body := obj{"filters": []string{"unassigned"}, "ids": []any{only["id"], save["id"], reuse["id"]}, "purge_files": true}
+				out := call("POST", "asset/cleanup", body, true)
+				checkIDs(out, "queued_ids", only["id"])
+				checkIDs(out, "missing", save["id"], reuse["id"])
+				checkFile(only, nil)
+				again := call("POST", "asset/cleanup", body, true)
+				checkIDs(again, "removed")
+				for _, a := range []obj{save, reuse, unchecked} {
+					checkFile(a, png)
+					checkList(a, "upload", true)
+				}
+			case "consent_subset":
+				a, b := upload("-a", png, nil), upload("-b", png, nil)
+				body := obj{"scope": "upload", "ids": []any{a["id"], b["id"]}, "purge_files": true, "purge_ids": []any{a["id"]}}
+				out := call("POST", "asset/remove", body, true)
+				checkIDs(out, "removed", a["id"], b["id"])
+				checkIDs(out, "queued_ids", a["id"])
+				checkIDs(out, "kept_ids", b["id"])
+				checkFile(a, nil)
+				checkFile(b, png)
+				checkList(b, "upload", false)
+			case "invalid_or_repeat":
+				a := upload("", png, nil)
+				id := a["id"]
+				ids := []any{id}
+				for _, body := range []obj{
+					{"scope": "upload", "ids": []any{id, id}},
+					{"scope": "upload", "ids": []any{-1}},
+					{"scope": "upload", "ids": []any{}},
+					{"scope": "upload", "ids": ids, "purge_files": true},
+					{"scope": "upload", "ids": ids, "purge_files": true, "purge_ids": []any{999999999}},
+					{"scope": "upload", "ids": ids, "purge_ids": ids},
+					{"scope": "styles", "ids": ids},
+				} {
+					call("POST", "asset/remove", body, false)
+				}
+				over := make([]int, 101)
+				for i := range over {
+					over[i] = i + 1
+				}
+				call("POST", "asset/remove", obj{"ids": over, "scope": "upload"}, false)
+				call("POST", "asset/cleanup", obj{"ids": over, "filters": []string{"unused"}}, false)
+				call("POST", "asset/cleanup", obj{"ids": ids, "filters": []string{"other"}}, false)
+				call("GET", "asset/cleanup-preview?filters=unused&before_id=-1", nil, false)
+				wrong := call("POST", "asset/remove", obj{"ids": ids, "scope": "generated"}, true)
+				checkIDs(wrong, "missing", id)
+				checkList(a, "upload", true)
+				checkFile(a, png)
+				checkIDs(remove(a), "queued_ids", id)
+				checkIDs(remove(a), "missing", id)
+				checkFile(a, nil)
+			case "subject", "style_cover", "style_reference", "workflow":
+				a := upload("", png, nil)
+				path := ""
+				switch name {
+				case "subject":
+					sub := call("POST", "subject/from-asset", obj{"asset_id": a["id"], "name": label}, true)
+					path = "subject/" + fmt.Sprint(sub["id"])
+				case "workflow":
+					flow := call("POST", "workflow", obj{"name": label, "graph": graph(a)}, true)
+					path = "workflow/" + fmt.Sprint(flow["id"])
+				default:
+					payload := obj{"name": label, "prompt": "fixture"}
+					if name == "style_cover" {
+						payload["cover_url"] = a["url"]
+					} else {
+						payload["ref_urls"] = []any{a["url"]}
+					}
+					style := call("POST", "style", payload, true)
+					path = "style/" + fmt.Sprint(style["id"])
+				}
+				request(t, admin, "DELETE", "/user/"+path, nil, false)
+				out := remove(a)
+				checkIDs(out, "kept_ids", a["id"])
+				checkIDs(out, "queued_ids")
+				checkList(a, "upload", false)
+				checkFile(a, png)
+				call("DELETE", path, nil, true)
+				call("DELETE", path, nil, false)
+				checkFile(a, png)
+			case "late_save_after_delete":
+				p := project("-late")
+				cv := canvas(p, nil)
+				path := "canvas/" + fmt.Sprint(cv["id"])
+				a := upload("-gone", png, p)
+				checkFile(a, png)
+				checkIDs(remove(a), "queued_ids", a["id"])
+				checkFile(a, nil)
+				// A stale tab may have only an ID, or only the preview URL.
+				for _, data := range []obj{
+					{"assetId": a["id"]},
+					{"content": a["url"]},
+					{"content": fmt.Sprint(a["url"]) + "?version=1"},
+					{"content": fmt.Sprint(a["url"]) + "#preview"},
+				} {
+					data["kind"] = "image"
+					g := obj{"nodes": []obj{{"id": "n1", "data": data}}, "edges": []obj{}}
+					call("PUT", path, obj{"graph": g, "version": cv["version"], "snapshot": true}, false)
+					after := call("GET", path, nil, true)
+					if after["version"] != cv["version"] || len(after["graph"].(obj)["nodes"].([]any)) != 0 {
+						t.Fatal("late save changed the canvas")
+					}
+				}
+				// The same version must still be usable with a live file.
+				live := upload("-live", png, p)
+				call("PUT", path, obj{"graph": graph(live), "version": cv["version"], "snapshot": true}, true)
+				checkFile(live, png)
+			case "delete_node", "version_only":
+				p := project("-source")
+				a := upload("", png, p)
+				cv := canvas(p, a)
+				path := "canvas/" + fmt.Sprint(cv["id"])
+				if name == "version_only" {
+					call("PUT", path, obj{"graph": graph(a), "version": cv["version"], "snapshot": true}, true)
+					cv = call("GET", path, nil, true)
+				}
+				call("PUT", path, obj{"graph": graph(nil), "version": cv["version"], "snapshot": false}, true)
+				v := call("GET", path, nil, true)
+				if len(v["graph"].(obj)["nodes"].([]any)) != 0 {
+					t.Fatal("node survived edit")
+				}
+				checkList(a, "upload", true)
+				checkFile(a, png)
+				if name == "version_only" {
+					out := remove(a)
+					checkIDs(out, "kept_ids", a["id"])
+					checkFile(a, png)
+				}
+			}
+		})
+	}
 }
 
 func checkLabImageEdit(t *testing.T, data []byte, prompt string) {

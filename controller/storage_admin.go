@@ -50,9 +50,12 @@ func AdminStorageAssetRefs(c *gin.Context) {
 
 func retentionResponse(c *gin.Context, policy model.RetentionPolicy) {
 	common.ApiSuccess(c, gin.H{
-		"policy":              policy,
-		"automatic_available": service.AutomaticRecycleEnabled() && model.StorageTrackingEnabled(model.DB),
-		"purge_disabled":      common.GetEnvOrDefaultBool("ASSET_PURGE_DISABLED", false),
+		"policy":                        policy,
+		"auto_after":                    policy.AutoAfter,
+		"queue_consumer_available":      service.QueueConsumerAvailable(),
+		"automatic_available":           service.AutomaticRecycleEnabled() && model.StorageTrackingEnabled(model.DB),
+		"purge_disabled":                common.GetEnvOrDefaultBool("ASSET_PURGE_DISABLED", false),
+		"manual_project_purge_disabled": model.ManualProjectPurgePaused(),
 	})
 }
 

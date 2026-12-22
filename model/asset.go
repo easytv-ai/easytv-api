@@ -18,8 +18,10 @@ type Asset struct {
 	LastUnreferencedAt int64  `json:"-" gorm:"default:0"`
 	RetentionPolicy    int    `json:"-" gorm:"default:0;index"`
 	ProjectState       string `json:"project_state,omitempty" gorm:"-"`
+	ProjectRecovering  bool   `json:"project_recovering,omitempty" gorm:"-"`
 	RetentionStatus    string `json:"retention_status,omitempty" gorm:"-"`
 	Protected          bool   `json:"protected" gorm:"-"`
+	InUse              bool   `json:"in_use" gorm:"-"`
 
 	OutputKey   *string `json:"-" gorm:"type:char(64);uniqueIndex;default:null"`
 	FileId      int     `json:"-" gorm:"index;default:null"`
@@ -241,16 +243,16 @@ func inAssetLibrarySpace(db *gorm.DB, userId, teamId int) *gorm.DB {
 	return db.Where("user_id = ? AND team_id = 0", userId)
 }
 
-// GetAssets 资产列表。先限定当前可见空间。
-func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
-	query := DB.Model(&Asset{})
+// 列表和分组共享完全一致的空间、来源、归属、关键词与保留状态条件。
+func assetListQuery(filter AssetFilter) *gorm.DB {
+	query := DB.Model(&Asset{}).Joins(assetOriginJoin)
 	if filter.Space {
 		query = inAssetLibrarySpace(query, filter.UserId, filter.TeamId)
 	} else if filter.UserId > 0 {
 		query = query.Where("user_id = ?", filter.UserId)
 	}
 	if filter.ProjectId > 0 {
-		query = query.Where("project_id = ?", filter.ProjectId)
+		query = query.Where("src_id = ? AND src_deleted IS NULL", filter.ProjectId)
 	}
 	if filter.Type != "" {
 		query = query.Where("type = ?", filter.Type)
@@ -268,13 +270,16 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	query = filterLifecycle(query, filter)
 	if filter.Keyword != "" {
 		like := "%" + filter.Keyword + "%"
-		projects := inAssetLibrarySpace(DB.Model(&Project{}), filter.UserId, filter.TeamId).
-			Select("id").Where("name LIKE ?", like)
 		// 团队成员共享产物，但不能通过关键词探查其他成员的任务提示词。
 		tasks := DB.Model(&GenerationTask{}).Select("id").
 			Where("user_id = ? AND team_id = ? AND prompt LIKE ?", filter.UserId, filter.TeamId, like)
-		query = query.Where("(name LIKE ? OR project_id IN (?) OR task_id IN (?))", like, projects, tasks)
+		query = query.Where("(name LIKE ? OR src_name LIKE ? OR (project_id=0 AND user_id=? AND origin_project_name LIKE ?) OR task_id IN (?))", like, like, filter.UserId, like, tasks)
 	}
+	return query
+}
+
+func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
+	query := assetListQuery(filter)
 	if err = query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
@@ -287,8 +292,14 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	case "smallest":
 		order = "size asc, id desc"
 	}
-	if err = query.Order(order).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error; err != nil {
+	var rows []assetListRow
+	if err = query.Select("asset.*, src_name, src_id, src_deleted IS NOT NULL AS recovering, " + assetGroupKey + " AS bucket").
+		Order(order).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&rows).Error; err != nil {
 		return nil, 0, err
+	}
+	list = make([]*Asset, 0, len(rows))
+	for i := range rows {
+		list = append(list, rows[i].displayAsset(filter.UserId))
 	}
 	if err := decorateLifecycle(list, filter); err != nil {
 		return nil, 0, err

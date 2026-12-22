@@ -27,6 +27,7 @@ type Project struct {
 	UpdatedAt      int64          `json:"updated_at" gorm:"bigint;comment:更新时间（Unix 秒）"`
 	DeletedAt      gorm.DeletedAt `json:"deleted_at" gorm:"index;comment:回收站时间"`
 	TrashBatch     string         `json:"-" gorm:"type:char(32);comment:项目级联移除批次"`
+	TrashAssets    bool           `json:"trash_assets,omitempty" gorm:"default:false;comment:未收录的生成和上传记录随项目显示在回收站"`
 	TrashPolicy    int            `json:"-" gorm:"default:0;index;comment:本次回收适用的自动清理版本，0 为不自动处理"`
 	TrashExpiresAt int64          `json:"trash_expires_at,omitempty" gorm:"default:0;index;comment:入回收站时承诺的最早自动处理时间"`
 
@@ -103,21 +104,33 @@ func GetUserProjects(userId int, keyword string, pageInfo *common.PageInfo) (lis
 	return list, total, nil
 }
 
-// GetUserTrashProjects 用户回收站项目。
-func GetUserTrashProjects(userId int, pageInfo *common.PageInfo) (list []*Project, total int64, err error) {
-	return GetTrashProjectsInSpace(userId, 0, pageInfo)
+func GetTrashProjectsInSpace(userId, teamId int, pageInfo *common.PageInfo) ([]*Project, int64, error) {
+	return ListTrashProjects(userId, teamId, false, pageInfo)
 }
 
-func GetTrashProjectsInSpace(userId, teamId int, pageInfo *common.PageInfo) (list []*Project, total int64, err error) {
-	query := DB.Unscoped().Model(&Project{}).Where("user_id = ? AND team_id = ? AND deleted_at IS NOT NULL", userId, teamId)
+// 旧客户端及清空本人回收站始终只列自己的项目。管理员显式查看时也只返回本团队。
+func ListTrashProjects(userId, teamId int, includeManaged bool, pageInfo *common.PageInfo) (list []*Project, total int64, err error) {
+	if userId <= 0 || teamId < 0 {
+		return nil, 0, ErrNotFound
+	}
+	query := DB.Unscoped().Model(&Project{}).Where("team_id = ? AND deleted_at IS NOT NULL", teamId)
+	if includeManaged && teamId > 0 {
+		query = query.Where(`(project.user_id=? OR EXISTS (SELECT 1 FROM team_member m WHERE m.team_id=project.team_id
+ AND m.user_id=? AND (m.role='owner' OR m.permission='admin')))`, userId, userId)
+	} else {
+		query = query.Where("user_id = ?", userId)
+	}
 	if err = query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	err = query.Order("deleted_at desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
+	err = query.Order("deleted_at desc, id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
 	if err != nil {
 		return nil, 0, err
 	}
 	attachProjectCovers(list)
+	if includeManaged && teamId > 0 {
+		attachProjectOwners(list)
+	}
 	return list, total, nil
 }
 
@@ -152,17 +165,18 @@ func attachLatestCanvas(list []*Project) {
 // 优先图片或视频抽帧，再退到画布缩略图。还没有任何画面的项目保持空封面。
 func attachProjectCovers(list []*Project) {
 	need := make([]int, 0, len(list))
+	expected := make(map[int]*Project, len(list))
 	for _, p := range list {
 		if p != nil && strings.TrimSpace(p.CoverUrl) == "" && p.Id > 0 {
 			need = append(need, p.Id)
+			expected[p.Id] = p
 		}
 	}
 	if len(need) == 0 {
 		return
 	}
 	best := map[int]coverCandidate{}
-	collectAssetCovers(best, need)
-	collectTaskCovers(best, need)
+	collectAssetCovers(best, need, expected)
 	for _, p := range list {
 		if p == nil || strings.TrimSpace(p.CoverUrl) != "" {
 			continue
@@ -199,68 +213,30 @@ func considerCover(best map[int]coverCandidate, projectId, assetId int, typ, url
 	best[projectId] = coverCandidate{id: assetId, url: preview}
 }
 
-type coverRow struct {
-	ProjectId int
-	Id        int
-}
-
-func collectAssetCovers(best map[int]coverCandidate, projectIds []int) {
-	var rows []coverRow
-	err := DB.Model(&Asset{}).
-		Select("project_id, MAX(id) AS id").
-		Where("project_id IN ?", projectIds).
+// 封面与资产库共用来源校验。仅选同空间的可见来源或已收录素材，排除已过期结果。
+// 选择最新 ID 与读取 URL 在一条 SQL 内完成，避免换空间后又按孤立 ID 取回另一空间的文件。
+func collectAssetCovers(best map[int]coverCandidate, projectIds []int, expected map[int]*Project) {
+	ranked := DB.Model(&Asset{}).Joins(assetOriginJoin).
+		Select("src_id, src_owner, src_team, MAX(asset.id) AS candidate_id").
+		Where("src_id IN ?", projectIds).
+		Where("COALESCE(source_remove_reason,'') <> 'expired' AND (source_removed_at IS NULL OR COALESCE(library_category,'')<>'')").
+		Where("COALESCE(purpose,'')<>'auxiliary'").
 		Where("(type = ? AND url <> '') OR (type = ? AND cover_url <> '')", AssetTypeImage, AssetTypeVideo).
-		Group("project_id").
-		Scan(&rows).Error
-	if err != nil || len(rows) == 0 {
+		Group("src_id, src_owner, src_team")
+	var rows []struct {
+		ProjectId, UserId, TeamId, Id int
+		Type, Url, CoverUrl           string
+	}
+	if err := DB.Table("(?) AS candidate", ranked).
+		Select("src_id AS project_id, src_owner AS user_id, src_team AS team_id, a.id, a.type, a.url, a.cover_url").
+		Joins("JOIN asset a ON a.id=candidate.candidate_id").Scan(&rows).Error; err != nil {
 		return
-	}
-	applyCoverRows(best, rows)
-}
-
-func collectTaskCovers(best map[int]coverCandidate, projectIds []int) {
-	// 产物有时只挂在任务 / 画布上，asset.project_id 还是 0。
-	expr := "COALESCE(NULLIF(a.project_id, 0), NULLIF(t.project_id, 0), NULLIF(c.project_id, 0))"
-	var rows []coverRow
-	err := DB.Table("generation_task AS t").
-		Select(expr+" AS project_id, MAX(a.id) AS id").
-		Joins("INNER JOIN asset AS a ON a.id = t.result_asset_id AND a.deleted_at IS NULL").
-		Joins("LEFT JOIN canvas AS c ON c.id = t.canvas_id").
-		Where("t.result_asset_id > 0").
-		Where(expr+" IN ?", projectIds).
-		Where("(a.type = ? AND a.url <> '') OR (a.type = ? AND a.cover_url <> '')", AssetTypeImage, AssetTypeVideo).
-		Group(expr).
-		Scan(&rows).Error
-	if err != nil || len(rows) == 0 {
-		return
-	}
-	applyCoverRows(best, rows)
-}
-
-func applyCoverRows(best map[int]coverCandidate, rows []coverRow) {
-	ids := make([]int, 0, len(rows))
-	for _, r := range rows {
-		if r.Id > 0 {
-			ids = append(ids, r.Id)
-		}
-	}
-	if len(ids) == 0 {
-		return
-	}
-	var assets []Asset
-	if err := DB.Select("id, type, url, cover_url").Where("id IN ?", ids).Find(&assets).Error; err != nil {
-		return
-	}
-	byID := make(map[int]Asset, len(assets))
-	for _, a := range assets {
-		byID[a.Id] = a
 	}
 	for _, r := range rows {
-		a, ok := byID[r.Id]
-		if !ok {
+		if p := expected[r.ProjectId]; p == nil || p.UserId != r.UserId || p.TeamId != r.TeamId {
 			continue
 		}
-		considerCover(best, r.ProjectId, a.Id, a.Type, a.Url, a.CoverUrl)
+		considerCover(best, r.ProjectId, r.Id, r.Type, r.Url, r.CoverUrl)
 	}
 }
 
@@ -275,26 +251,30 @@ func fillCanvasThumbCovers(list []*Project) {
 		return
 	}
 	type row struct {
-		ProjectId    int
-		ThumbnailUrl string
+		ProjectId      int
+		UserId, TeamId int
+		ThumbnailUrl   string
 	}
 	var rows []row
 	if err := DB.Unscoped().Model(&Canvas{}).
-		Select("project_id, thumbnail_url").
-		Where("project_id IN ? AND thumbnail_url <> ''", need).
-		Order("updated_at desc, id desc").
+		Select("canvas.project_id, canvas.user_id, p.team_id, canvas.thumbnail_url").
+		Joins("JOIN project p ON p.id=canvas.project_id AND p.user_id=canvas.user_id").
+		Where("canvas.project_id IN ? AND canvas.thumbnail_url <> ''", need).
+		Order("canvas.updated_at desc, canvas.id desc").
 		Scan(&rows).Error; err != nil {
 		return
 	}
-	picked := map[int]string{}
+	picked := map[int]row{}
 	for _, r := range rows {
 		if _, ok := picked[r.ProjectId]; !ok {
-			picked[r.ProjectId] = r.ThumbnailUrl
+			picked[r.ProjectId] = r
 		}
 	}
 	for _, p := range list {
 		if p != nil && strings.TrimSpace(p.CoverUrl) == "" {
-			p.CoverUrl = picked[p.Id]
+			if r, ok := picked[p.Id]; ok && r.UserId == p.UserId && r.TeamId == p.TeamId {
+				p.CoverUrl = r.ThumbnailUrl
+			}
 		}
 	}
 }
@@ -320,12 +300,35 @@ func TouchProject(id int) {
 	DB.Model(&Project{}).Where("id = ?", id).Update("updated_at", common.GetTimestamp())
 }
 
+type ProjectTrashPreview struct {
+	Generated int64 `json:"generated"`
+	Upload    int64 `json:"upload"`
+}
+
+// PreviewProjectTrash 由调用方校验项目管理权限，只统计随行选项影响的未收录记录。
+func PreviewProjectTrash(ctx context.Context, owner, team, id int) (ProjectTrashPreview, error) {
+	var preview ProjectTrashPreview
+	if owner <= 0 || team < 0 || id <= 0 {
+		return preview, ErrNotFound
+	}
+	q := DB.WithContext(ctx).Model(&Asset{}).Where(assetOriginID+" = ? AND user_id = ? AND team_id = ?", id, owner, team).
+		Where("source_removed_at IS NULL AND COALESCE(library_category,'') = '' AND COALESCE(purpose,'') NOT IN ('project','auxiliary')")
+	err := q.Select("COUNT(CASE WHEN source IN ? THEN 1 END) AS `generated`, COUNT(CASE WHEN source IN ? THEN 1 END) AS `upload`",
+		LibrarySources(AssetSourceGenerated), LibrarySources(AssetSourceUpload)).
+		Scan(&preview).Error
+	return preview, err
+}
+
 // TrashProject 项目进回收站，级联其画布。
 func TrashProject(userId, id int) error {
-	if userId <= 0 {
+	return TrashProjectInSpace(userId, 0, userId, id, false)
+}
+
+func TrashProjectInSpace(actor, team, owner, id int, trashAssets bool) error {
+	if actor <= 0 || owner <= 0 || team < 0 || id <= 0 {
 		return ErrNotFound
 	}
-	return setProjectTrash(userId, id, true, nil)
+	return setProjectTrash(owner, id, projectTrashOptions{actor: actor, team: team, trashAssets: trashAssets}, nil)
 }
 
 // RestoreProject 仅联动本次项目移除的画布，历史无批次的画布仍可逐张恢复。
@@ -333,7 +336,8 @@ func RestoreProject(userId, id int) error {
 	if userId <= 0 {
 		return ErrNotFound
 	}
-	return setProjectTrash(userId, id, false, &ProjectRecovery{})
+	_, err := RestoreProjectSelection(userId, id, nil)
+	return err
 }
 
 type RecoveryCanvas struct {
@@ -343,22 +347,45 @@ type RecoveryCanvas struct {
 }
 
 type ProjectRecovery struct {
-	CanvasIDs []int            `json:"-"`
-	Choices   []RecoveryCanvas `json:"canvases,omitempty"`
-	Restored  int64            `json:"restored"`
+	CanvasIDs   []int            `json:"-"`
+	Choices     []RecoveryCanvas `json:"canvases,omitempty"`
+	Independent bool             `json:"independent,omitempty"`
+	Restored    int64            `json:"restored"`
 }
 
 var ErrChooseCanvases = errors.New("旧项目没有删除批次，请选择要一起恢复的画布")
 
-// 权限由调用方确认。旧版没有记录哪些画布单独删除过，不按时间猜测删除意图。
+// 旧版没有记录哪些画布单独删除过，不按时间猜测删除意图。
 func RestoreProjectSelection(owner, id int, ids []int) (ProjectRecovery, error) {
+	return RestoreProjectInSpace(owner, 0, owner, id, ids)
+}
+
+func RestoreProjectInSpace(actor, team, owner, id int, ids []int) (ProjectRecovery, error) {
+	return RestoreProjectWithChoices(actor, team, owner, id, ids, false)
+}
+
+func RestoreProjectWithChoices(actor, team, owner, id int, ids []int, chooseIndependent bool) (ProjectRecovery, error) {
+	if actor <= 0 || owner <= 0 || team < 0 || id <= 0 {
+		return ProjectRecovery{}, ErrNotFound
+	}
 	r := ProjectRecovery{CanvasIDs: ids}
-	err := setProjectTrash(owner, id, false, &r)
+	err := setProjectTrash(owner, id, projectTrashOptions{actor: actor, team: team, chooseIndependent: chooseIndependent}, &r)
 	return r, err
 }
 
+type projectTrashOptions struct {
+	actor, team       int
+	trashAssets       bool
+	chooseIndependent bool
+}
+
+func projectRestoreFields() map[string]any {
+	return map[string]any{"deleted_at": nil, "trash_batch": "", "trash_assets": false, "trash_policy": 0, "trash_expires_at": 0}
+}
+
 // userId=0 仅允许管理端调用。保留 GORM Delete 回调中的旧作品保护。
-func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) error {
+func setProjectTrash(userId, id int, opts projectTrashOptions, recovery *ProjectRecovery) error {
+	trash := recovery == nil
 	var deadline int64
 	if trash {
 		policy, err := ReadRetentionPolicy()
@@ -371,7 +398,19 @@ func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) erro
 		project := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id)
 		canvases := tx.Model(&Canvas{}).Where("project_id = ?", id)
 		if userId != 0 {
-			project = project.Where("user_id = ?", userId)
+			// 切换空间、转移项目或撤销授权后，旧的预览不能用来修改项目。
+			if opts.team > 0 {
+				member, err := LockTeamMembership(tx, opts.team, opts.actor)
+				if err != nil {
+					return err
+				}
+				if member.EffectivePermission() == TeamPermViewer || (opts.actor != userId && member.EffectivePermission() != TeamPermAdmin) {
+					return ErrNotFound
+				}
+			} else if opts.actor != userId {
+				return ErrNotFound
+			}
+			project = project.Where("user_id = ? AND team_id = ?", userId, opts.team)
 			canvases = canvases.Where("user_id = ?", userId)
 		}
 		if !trash {
@@ -383,7 +422,8 @@ func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) erro
 		}
 		if trash {
 			batch := common.GetRandomString(32)
-			if err := tx.Model(&p).Updates(map[string]any{"trash_batch": batch, "trash_policy": projectTrashPolicy, "trash_expires_at": deadline}).Error; err != nil {
+			// 保留原始关联以便恢复。来源列表根据该批次的选择分组，不会级联删除资产。
+			if err := tx.Model(&p).Updates(map[string]any{"trash_batch": batch, "trash_assets": opts.trashAssets, "trash_policy": projectTrashPolicy, "trash_expires_at": deadline}).Error; err != nil {
 				return err
 			}
 			if err := tx.Delete(&p).Error; err != nil {
@@ -398,7 +438,10 @@ func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) erro
 		}
 		old := canvases.Unscoped().Where("deleted_at IS NOT NULL")
 		if p.TrashBatch == "" {
-			old = old.Where("COALESCE(trash_batch,'') = ''").Session(&gorm.Session{})
+			if !opts.chooseIndependent {
+				old = old.Where("COALESCE(trash_batch,'') = ''")
+			}
+			old = old.Session(&gorm.Session{})
 			if err := old.Select("id, name, deleted_at").Clauses(clause.Locking{Strength: "UPDATE"}).Order("id").Find(&recovery.Choices).Error; err != nil {
 				return err
 			}
@@ -406,6 +449,27 @@ func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) erro
 				return ErrChooseCanvases
 			}
 			old = old.Where("id IN ?", recovery.CanvasIDs)
+		} else if opts.chooseIndependent {
+			// 只额外恢复明确选中的旧批次或单删画布。空数组表示只恢复本批，省略则先返回选择。
+			others := old.Session(&gorm.Session{}).Where("COALESCE(trash_batch,'') <> ?", p.TrashBatch)
+			if err := others.Select("id, name, deleted_at").Clauses(clause.Locking{Strength: "UPDATE"}).Order("id").Find(&recovery.Choices).Error; err != nil {
+				return err
+			}
+			if len(recovery.Choices) > 0 && recovery.CanvasIDs == nil {
+				recovery.Independent = true
+				return ErrChooseCanvases
+			}
+			allowed := make(map[int]bool, len(recovery.Choices))
+			for _, c := range recovery.Choices {
+				allowed[c.Id] = true
+			}
+			for _, id := range recovery.CanvasIDs {
+				if !allowed[id] {
+					return ErrNotFound
+				}
+				delete(allowed, id)
+			}
+			old = old.Where("(trash_batch = ? OR id IN ?)", p.TrashBatch, recovery.CanvasIDs)
 		} else {
 			if recovery.CanvasIDs != nil {
 				return ErrNotFound
@@ -413,7 +477,7 @@ func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) erro
 			old = old.Where("trash_batch = ?", p.TrashBatch)
 		}
 		if err := tx.Unscoped().Model(&Project{}).Where("id = ?", p.Id).
-			Updates(map[string]any{"deleted_at": nil, "trash_batch": "", "trash_policy": 0, "trash_expires_at": 0}).Error; err != nil {
+			Updates(projectRestoreFields()).Error; err != nil {
 			return err
 		}
 		res := old.Updates(canvasRestoreFields())
@@ -427,27 +491,6 @@ func setProjectTrash(userId, id int, trash bool, recovery *ProjectRecovery) erro
 		recovery.Choices = nil
 		return nil
 	})
-}
-
-// PurgeTrashedBefore 迁移前保留所有仍可能恢复的历史工程。
-func PurgeTrashedBefore(cutoff int64) (int64, error) {
-	return 0, ErrPurgePaused
-}
-
-// GetAllProjects 管理端列表。
-func GetAllProjects(userId int, keyword string, pageInfo *common.PageInfo) (list []*Project, total int64, err error) {
-	query := DB.Model(&Project{})
-	if userId > 0 {
-		query = query.Where("user_id = ?", userId)
-	}
-	if keyword != "" {
-		query = query.Where("name LIKE ?", "%"+keyword+"%")
-	}
-	if err = query.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-	err = query.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
-	return list, total, err
 }
 
 // ===== 管理端 =====
@@ -476,17 +519,20 @@ func GetAllProjectsAdmin(userId int, keyword, trashed string, pageInfo *common.P
 
 // AdminTrashProject 管理端移入回收站（级联画布）。
 func AdminTrashProject(id int) error {
-	return setProjectTrash(0, id, true, nil)
+	return setProjectTrash(0, id, projectTrashOptions{}, nil)
 }
 
 // AdminRestoreProject 管理端恢复。
 func AdminRestoreProject(id int) error {
-	return setProjectTrash(0, id, false, &ProjectRecovery{})
+	_, err := AdminRestoreProjectSelection(id, nil)
+	return err
 }
 
-func PurgeUserProject(userId, id int) error { return PurgeDeletedProject(userId, 0, id) }
-
-func AdminDeleteProject(id int) error { return ErrPurgePaused }
+func AdminRestoreProjectSelection(id int, ids []int) (ProjectRecovery, error) {
+	r := ProjectRecovery{CanvasIDs: ids}
+	err := setProjectTrash(0, id, projectTrashOptions{}, &r)
+	return r, err
+}
 
 // GetTeamProjects 团队空间的项目（API.md 20）：team_id = 该团队的全部项目，不分作者。
 func GetTeamProjects(teamId int, keyword string, pageInfo *common.PageInfo) (list []*Project, total int64, err error) {

@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
+	"time"
 
 	"easytv-api/model"
 	"easytv-api/setting"
@@ -72,14 +76,31 @@ func verifyPurgeContent(ctx context.Context, r io.Reader, f model.StorageFile) e
 	}
 	hash := sha256.New()
 	n, err := io.Copy(hash, io.LimitReader(r, f.Size+1))
-	if err != nil || n != f.Size || hex.EncodeToString(hash.Sum(nil)) != f.Checksum {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return model.CheckRead
+	}
+	if n != f.Size || hex.EncodeToString(hash.Sum(nil)) != f.Checksum {
 		return errFileIdentity
+	}
+	return nil
+}
+
+// 对象读回可能耗时较长。调用实际删除前再检查一次，暂停时保留原有队列。
+func checkRemovalAllowed(ctx context.Context) error {
+	if !purgeEnabled() {
+		return model.ErrPurgePaused
 	}
 	return ctx.Err()
 }
 
 func removeVerifiedFile(ctx context.Context, f model.StorageFile) error {
-	if !purgeEnabled() || f.State != model.FilePurgePending {
+	if err := checkRemovalAllowed(ctx); err != nil {
+		return err
+	}
+	if f.State != model.FilePurgePending {
 		return errFileIdentity
 	}
 	store := configuredStorage()
@@ -113,6 +134,26 @@ func removeVerifiedLocal(ctx context.Context, f model.StorageFile, key string) e
 	if !before.Mode().IsRegular() || before.Size() != f.Size || !sameHistoricalObject(f, before.ModTime(), "") {
 		return errFileIdentity
 	}
+	// Windows 预览短暂打开文件时会阻止删除。仅重试共享冲突，每次核对最初的
+	// 文件身份、内容和暂停开关。持续占用仍交给现有待复核流程。
+	const windowsSharingViolation = syscall.Errno(32)
+	for attempt := 0; ; attempt++ {
+		if err := checkRemovalAllowed(ctx); err != nil {
+			return err
+		}
+		err = removeCheckedLocal(ctx, root, name, before, f)
+		if runtime.GOOS != "windows" || !errors.Is(err, windowsSharingViolation) || attempt >= 3 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After((25 * time.Millisecond) << attempt):
+		}
+	}
+}
+
+func removeCheckedLocal(ctx context.Context, root *os.Root, name string, before os.FileInfo, f model.StorageFile) error {
 	src, err := root.Open(name)
 	if err != nil {
 		return err
@@ -120,6 +161,9 @@ func removeVerifiedLocal(ctx context.Context, f model.StorageFile, key string) e
 	identity, err := src.Stat()
 	if err != nil || !os.SameFile(before, identity) {
 		_ = src.Close()
+		if err != nil {
+			return err
+		}
 		return errFileIdentity
 	}
 	err = verifyPurgeContent(ctx, src, f)
@@ -131,8 +175,14 @@ func removeVerifiedLocal(ctx context.Context, f model.StorageFile, key string) e
 		return closeErr
 	}
 	last, err := root.Lstat(name)
-	if err != nil || !os.SameFile(last, before) || !last.ModTime().Equal(before.ModTime()) || last.Size() != before.Size() || ctx.Err() != nil {
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(last, before) || !last.ModTime().Equal(before.ModTime()) || last.Size() != before.Size() {
 		return errFileIdentity
+	}
+	if err := checkRemovalAllowed(ctx); err != nil {
+		return err
 	}
 	return root.Remove(name)
 }
@@ -182,6 +232,9 @@ func (s *OSSStorage) removeVerified(ctx context.Context, f model.StorageFile, ke
 	if err != nil {
 		return err
 	}
+	if err := checkRemovalAllowed(ctx); err != nil {
+		return err
+	}
 	res, err = s.objectRequest(ctx, key, http.MethodDelete, etag)
 	if err != nil {
 		return err
@@ -206,8 +259,14 @@ func removeVerifiedQiniu(ctx context.Context, f model.StorageFile, key string) e
 		return err
 	}
 	info, err := manager.Stat(f.Bucket, key)
-	if err != nil || !sameHistoricalObject(f, qiniuModified(info.PutTime), info.Hash) || info.Fsize != f.Size || info.Hash == "" || strings.Trim(obj.ETag, "\"") != info.Hash || ctx.Err() != nil {
+	if err != nil {
+		return model.CheckRead
+	}
+	if !sameHistoricalObject(f, qiniuModified(info.PutTime), info.Hash) || info.Fsize != f.Size || info.Hash == "" || strings.Trim(obj.ETag, "\"") != info.Hash {
 		return errFileIdentity
+	}
+	if err := checkRemovalAllowed(ctx); err != nil {
+		return err
 	}
 	return manager.Delete(f.Bucket, key)
 }

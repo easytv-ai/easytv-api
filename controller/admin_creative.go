@@ -131,15 +131,17 @@ func AdminGetProjects(c *gin.Context) {
 	items := make([]gin.H, 0, len(list))
 	for _, p := range list {
 		items = append(items, gin.H{
-			"id":          p.Id,
-			"user_id":     p.UserId,
-			"owner_name":  names[p.UserId],
-			"name":        p.Name,
-			"description": p.Description,
-			"cover_url":   p.CoverUrl,
-			"status":      trashedStatus(p.DeletedAt.Valid),
-			"created_at":  p.CreatedAt,
-			"updated_at":  p.UpdatedAt,
+			"id":               p.Id,
+			"user_id":          p.UserId,
+			"owner_name":       names[p.UserId],
+			"name":             p.Name,
+			"description":      p.Description,
+			"cover_url":        p.CoverUrl,
+			"status":           trashedStatus(p.DeletedAt.Valid),
+			"trash_expires_at": p.TrashExpiresAt,
+			"trash_assets":     p.TrashAssets,
+			"created_at":       p.CreatedAt,
+			"updated_at":       p.UpdatedAt,
 		})
 	}
 	pagedResponse(c, items, total)
@@ -180,16 +182,6 @@ func AdminSetProjectStatus(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, nil)
-}
-
-// AdminDeleteProject 保留旧接口，保护期拒绝物理删除。
-func AdminDeleteProject(c *gin.Context) {
-	id := paramInt(c, "id")
-	if id == 0 {
-		common.ApiErrorMsg(c, "无效的项目 ID")
-		return
-	}
-	respondModelError(c, model.ErrPurgePaused, "删除失败")
 }
 
 // ----- 画布 -----
@@ -313,8 +305,15 @@ func AdminGetAssets(c *gin.Context) {
 			"owner_name":           names[a.UserId],
 			"team_id":              a.TeamId,
 			"origin_project_id":    a.OriginProjectId,
+			"origin_project_name":  usage[a.Id].SourceName,
+			"project_group_id":     usage[a.Id].Bucket,
 			"source_expires_at":    usage[a.Id].ExpiresAt,
 			"trashed_project":      usage[a.Id].TrashedProject,
+			"project_retained":     usage[a.Id].ProjectRetained,
+			"source_project_id":    usage[a.Id].SourceProjectID,
+			"draft_held":           usage[a.Id].DraftHeld,
+			"review_after":         usage[a.Id].ReviewAfter,
+			"expiry_paused":        usage[a.Id].ExpiryPaused,
 			"source_remove_reason": a.SourceRemoveReason,
 			"recycle_after":        a.RecycleAfter,
 			"purpose":              a.Purpose,

@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // 绑定的归属从已落库的业务行推导，不能相信图内声称的用户、空间或素材 ID。
@@ -84,6 +85,31 @@ func (s storageScope) sharedInputs(tx *gorm.DB, assets map[int]Asset) (map[int]b
 		}
 	}
 	return shared, nil
+}
+
+// 其他标签先彻删时，锁定读已找不到素材行。必须在权限过滤清空陌生 ID 前
+// 复核原件的退役凭证。保留旧图原有的引用和无法核实的历史编号。
+func (p *storageProjection) checkRetiredInputs(tx *gorm.DB, refs bindingSet, assets map[int]Asset) error {
+	var missing []int
+	for _, r := range refs {
+		if r.Active && r.RequiresAsset && r.AssetId > 0 && assets[r.AssetId].Id == 0 && !p.priorAssets[r.AssetId] {
+			missing = append(missing, r.AssetId)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	// 保存事务可能已有旧快照，和读取素材行一样使用当前读。
+	var retired []int
+	if err := tx.Model(&StorageFileRef{}).Clauses(clause.Locking{Strength: "SHARE"}).
+		Where("owner_type='asset' AND owner_id IN ? AND slot='original' AND active=0 AND file_id>0", missing).
+		Order("owner_id").Limit(1).Pluck("owner_id", &retired).Error; err != nil {
+		return err
+	}
+	if len(retired) > 0 {
+		return ErrAssetInTrash
+	}
+	return nil
 }
 
 func (p *storageProjection) checkAssetScope(tx *gorm.DB, table string, refs bindingSet, assets map[int]Asset) error {

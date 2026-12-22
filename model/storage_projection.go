@@ -90,6 +90,9 @@ func (b bindingSet) put(slot string, id int, url string, require bool) {
 	ref := StorageFileRef{Slot: slot, AssetId: id, RequiresAsset: require && id > 0, Active: true}
 	if url != "" {
 		ref.URLHash = digest(url)
+		if i := strings.IndexAny(url, "?#"); i > 0 {
+			ref.baseURLHash = digest(url[:i])
+		}
 	}
 	b[slot] = ref
 }
@@ -283,7 +286,7 @@ func syncStorageOwners(tx *gorm.DB, table string, ids []int, action string, prio
 			return errors.New("无法读取素材关联记录")
 		}
 		// A pruned version loses only its own binding, never the object.
-		if err := tx.Model(&StorageFileRef{}).Where("owner_type = ? AND owner_id = ?", table, id).Update("active", false).Error; err != nil {
+		if err := tx.Model(&StorageFileRef{}).Where("owner_type = ? AND owner_id = ? AND active=1", table, id).Update("active", false).Error; err != nil {
 			return err
 		}
 		changes = append(changes, StorageChange{OwnerType: table, OwnerId: id, Action: action})
@@ -317,6 +320,7 @@ func (p *storageProjection) syncRefs(tx *gorm.DB, table string, next bindingSet,
 		pending[k] = v
 	}
 	var retire []int
+	var replaced []StorageFileRef
 	for _, old := range previous {
 		r, ok := next[old.Slot]
 		if !ok {
@@ -326,6 +330,11 @@ func (p *storageProjection) syncRefs(tx *gorm.DB, table string, next bindingSet,
 		if old.AssetId == r.AssetId && old.URLHash == r.URLHash && old.RequiresAsset == r.RequiresAsset {
 			next[r.Slot] = old
 			delete(pending, r.Slot)
+		} else if table != "asset" && (old.AssetId != r.AssetId || old.URLHash != r.URLHash) {
+			// 固定槽位（封面、缩略图等）会被原位覆盖，另存旧绑定的最后解绑时间。
+			old.Slot = "released." + digest(fmt.Sprintf("%s/%d/%s", old.Slot, old.AssetId, old.URLHash))
+			old.Id, old.Active, old.UpdatedAt = 0, false, 0
+			replaced = append(replaced, old)
 		}
 	}
 	if len(pending) > 0 {
@@ -342,7 +351,8 @@ func (p *storageProjection) syncRefs(tx *gorm.DB, table string, next bindingSet,
 				}
 			}
 		}
-		upserts := make([]StorageFileRef, 0, len(pending))
+		upserts := make([]StorageFileRef, 0, len(pending)+len(replaced))
+		upserts = append(upserts, replaced...)
 		for _, ref := range pending {
 			ref.OwnerType, ref.OwnerId = table, p.Id
 			next[ref.Slot] = ref
@@ -355,6 +365,21 @@ func (p *storageProjection) syncRefs(tx *gorm.DB, table string, next bindingSet,
 	if len(retire) > 0 {
 		if err := tx.Model(&StorageFileRef{}).Where("id IN ?", retire).Update("active", false).Error; err != nil {
 			return err
+		}
+	}
+	if table == "canvas" && len(pending) > 0 && !creating && !partial && !p.DeletedAt.Valid {
+		var saved []int
+		for _, ref := range pending {
+			if ref.Active && ref.AssetId > 0 && ref.FileId > 0 {
+				saved = append(saved, ref.AssetId)
+			}
+		}
+		// 正式引用写入和临时保护移交同一个事务，未保存的其他素材继续受保护。
+		if len(saved) > 0 {
+			q := tx.Where("owner_type='canvas_draft' AND owner_id=? AND active=0", p.Id)
+			if err := q.Where("(asset_id IN ? OR updated_at<=UNIX_TIMESTAMP()-600)", saved).Delete(&StorageFileRef{}).Error; err != nil {
+				return err
+			}
 		}
 	}
 	if table == "asset" {
@@ -381,6 +406,10 @@ func (p *storageProjection) resolveFileRefs(tx *gorm.DB, table string, refs bind
 		}
 		if ref.URLHash != "" {
 			hashes = append(hashes, ref.URLHash)
+			if ref.baseURLHash != "" && table != "user" {
+				// 头像有独立的 avatar.base 引用，其余地址只额外锁定，不能据此认领文件。
+				hashes = append(hashes, ref.baseURLHash)
+			}
 		}
 	}
 	assets := map[int]Asset{}
@@ -392,6 +421,11 @@ func (p *storageProjection) resolveFileRefs(tx *gorm.DB, table string, refs bind
 		}
 		for _, a := range rows {
 			assets[a.Id] = a
+		}
+		if table == "canvas" || table == "canvas_timeline" {
+			if err := p.checkRetiredInputs(tx, refs, assets); err != nil {
+				return err
+			}
 		}
 	}
 	if err := p.checkAssetScope(tx, table, refs, assets); err != nil {

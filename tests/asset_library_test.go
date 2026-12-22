@@ -39,7 +39,7 @@ func TestAssetLibraryDefaultAndHistory(t *testing.T) {
 		t.Run("list"+tc.query, func(t *testing.T) {
 			mock := initMockDB(t)
 			expectAuthUser(mock)
-			where := "FROM `asset` WHERE .*user_id = .*team_id = 0.*" + tc.where
+			where := "FROM `asset` LEFT JOIN .*src_team=asset.team_id.*src_owner=asset.user_id.*WHERE .*user_id = .*team_id = 0.*" + tc.where
 			count := mock.ExpectQuery("SELECT count.*" + where)
 			if tc.query == "?source=generated" {
 				count.WithArgs(1, "generated", "compose")
@@ -55,14 +55,14 @@ func TestAssetLibraryDefaultAndHistory(t *testing.T) {
 func TestAssetLibrarySearchScope(t *testing.T) {
 	mock := initMockDB(t)
 	authAssetTeam(mock)
-	// 项目按团队，提示词仅限当前空间的本人任务。明确传 0 时只取未归属素材。
-	where := "FROM `asset` WHERE team_id = .*library_category <> ''.*project_id=0 AND COALESCE.*origin_project_id.*name LIKE .*FROM `project` WHERE team_id = .*name LIKE .*FROM `generation_task` WHERE user_id = .*team_id = .*prompt LIKE "
+	// 未关联含归档。当前项目名按空间限定，历史快照和任务提示词仅搜索本人记录。
+	where := "FROM `asset` LEFT JOIN .*src_team=asset.team_id.*WHERE team_id = .*library_category <> ''.*CASE .*src_follow=1.*END=0.*name LIKE .*src_name LIKE .*project_id=0 AND user_id=.*origin_project_name LIKE .*FROM `generation_task` WHERE user_id = .*team_id = .*prompt LIKE "
 	mock.ExpectQuery("SELECT count.*"+where).
-		WithArgs(3, "%story%", 3, "%story%", 1, 3, "%story%").
+		WithArgs(3, "%story%", "%story%", 1, "%story%", 1, 3, "%story%").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery("SELECT .*" + where + " .*ORDER BY size desc, id desc").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id"}).AddRow(9, 2, 3))
-	mock.ExpectQuery("SELECT id,EXISTS.*FROM .asset. WHERE id IN").WithArgs(9).WillReturnRows(sqlmock.NewRows([]string{"id", "used", "released"}).AddRow(9, false, 0))
+	mock.ExpectQuery("SELECT id,EXISTS.*FROM .asset. LEFT JOIN .*src_team=asset.team_id.* WHERE id IN").WithArgs(9).WillReturnRows(sqlmock.NewRows([]string{"id", "used", "released"}).AddRow(9, false, 0))
 	_, resp := do(t, initTestRouter(), "GET", "/user/asset?keyword=story&project_id=0&sort=largest", "", teamHeaders("3"))
 	checkAssetResult(t, mock, resp, true)
 	items := resp["data"].(map[string]any)["items"].([]any)
@@ -74,11 +74,11 @@ func TestAssetLibrarySearchScope(t *testing.T) {
 func TestAssetLibraryUploadOrder(t *testing.T) {
 	mock := initMockDB(t)
 	expectAuthUser(mock)
-	mock.ExpectQuery("SELECT count.*FROM `asset` WHERE .*user_id = .*team_id = 0.*source IN").
+	mock.ExpectQuery("SELECT count.*FROM `asset` LEFT JOIN .*WHERE .*user_id = .*team_id = 0.*source IN").
 		WithArgs(1, "upload", "import").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
 	mock.ExpectQuery("SELECT .*FROM `asset` .*ORDER BY created_at asc, id asc").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7).AddRow(8))
-	mock.ExpectQuery("SELECT id,EXISTS.*FROM .asset. WHERE id IN").WithArgs(7, 8).WillReturnRows(sqlmock.NewRows([]string{"id", "used", "released"}).AddRow(7, true, 0).AddRow(8, false, 0))
+	mock.ExpectQuery("SELECT id,EXISTS.*FROM .asset. LEFT JOIN .*src_team=asset.team_id.* WHERE id IN").WithArgs(7, 8).WillReturnRows(sqlmock.NewRows([]string{"id", "used", "released"}).AddRow(7, true, 0).AddRow(8, false, 0))
 	_, resp := do(t, initTestRouter(), "GET", "/user/asset?source=upload&sort=oldest", "", authHeaders())
 	checkAssetResult(t, mock, resp, true)
 	items := resp["data"].(map[string]any)["items"].([]any)
@@ -89,6 +89,24 @@ func TestAssetLibraryUploadOrder(t *testing.T) {
 		if _, ok := item.(map[string]any)["favorited"]; ok {
 			t.Fatalf("资产不应返回收藏状态: %v", item)
 		}
+	}
+}
+
+func TestAssetCleanupInvalidScope(t *testing.T) {
+	mock := initMockDB(t)
+	r := initTestRouter()
+	for _, tc := range []struct{ method, path, body string }{
+		{"GET", "/user/asset/cleanup-preview?filters=library", ""},
+		{"GET", "/user/asset/cleanup-preview?filters=unused&before_id=-1", ""},
+		{"POST", "/user/asset/cleanup", `{"filters":["archived"],"ids":[1,1]}`},
+		{"POST", "/user/asset/cleanup", `{"filters":["unassigned"],"ids":[]}`},
+		{"POST", "/user/asset/cleanup", `{"filters":["unassigned"],"ids":[7],"purge_files":"true"}`},
+		{"PUT", "/user/asset/7/library", `{"category":"scene","previous_category":"","purge_files":true}`},
+		{"PUT", "/user/asset/7/library", `{"category":"","previous_category":"","purge_files":true}`},
+	} {
+		expectAuthUser(mock)
+		_, resp := do(t, r, tc.method, tc.path, tc.body, authHeaders())
+		checkAssetResult(t, mock, resp, false)
 	}
 }
 
@@ -168,6 +186,10 @@ func TestAssetRemovalRequiresExplicitList(t *testing.T) {
 	for _, body := range []string{
 		`{"ids":[7]}`, `{"scope":"favorites","ids":[7]}`, `{"scope":"upload","ids":[]}`,
 		`{"scope":"generated","ids":[0]}`, `{"scope":"library","ids":[7,7]}`,
+		`{"scope":"generated","ids":[7],"purge_files":true}`,
+		`{"scope":"generated","ids":[7],"purge_ids":[7]}`,
+		`{"scope":"generated","ids":[7],"purge_files":true,"purge_ids":[8]}`,
+		`{"scope":"generated","ids":[7,8],"purge_files":true,"purge_ids":[7,7]}`,
 		`{"scope":"library","ids":[` + strings.Repeat("7,", 100) + `8]}`,
 	} {
 		expectAuthUser(mock)

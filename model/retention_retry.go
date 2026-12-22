@@ -69,12 +69,8 @@ func SweepRetryMedia(ctx context.Context, p RetentionPolicy, after int) (int, er
 	}
 	for _, id := range ids {
 		err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			active, err := readPolicy(tx)
-			if err != nil {
+			if err := checkSweepPolicy(tx, p); err != nil {
 				return err
-			}
-			if !active.Enabled || active.Revision != p.Revision {
-				return ErrRetentionConflict
 			}
 			var tasks []GenerationTask
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=?", id).Where(due, now).Find(&tasks).Error; err != nil {

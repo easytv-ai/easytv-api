@@ -4,6 +4,22 @@ import (
 	"gorm.io/gorm"
 )
 
+// 引用以表和行标识。同一个数字在三个业务表中可能指向不同对象。
+type projectOwners map[string]map[int]bool
+
+func (o projectOwners) add(table string, ids ...int) {
+	if o[table] == nil {
+		o[table] = make(map[int]bool)
+	}
+	for _, id := range ids {
+		o[table][id] = true
+	}
+}
+
+func (o projectOwners) contains(r StorageFileRef) bool {
+	return o[r.OwnerType][r.OwnerId]
+}
+
 // 主体不会随项目一起移动，目标空间必须能直接使用原主体。
 func (s *projectMoveScan) canKeepSubject(row Subject) bool {
 	if row.TeamId != s.target {
@@ -83,40 +99,53 @@ func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
 			}
 			s.document(t.Data)
 		}
+	}
+	// 旧作业可能只保留项目编号。不能在挂项目、不挂画布的上传或生成写回前换空间。
+	{
 		var tasks []GenerationTask
-		if err := read.Select("id, canvas_id, status, result_asset_id").Where("canvas_id IN ?", canvasIDs).Order("id").Find(&tasks).Error; err != nil {
+		if err := read.Select("id, user_id, team_id, project_id, canvas_id, status, result_asset_id, result_url").Where("(project_id=? OR canvas_id IN ?)", s.project.Id, canvasIDs).Order("id").Find(&tasks).Error; err != nil {
 			return err
 		}
 		for _, t := range tasks {
-			s.record("task", t.Id, t.Status, t.ResultAssetId)
-			if t.ResultAssetId > 0 {
-				s.results[t.ResultAssetId] = true
+			s.record("task", t.Id, t.UserId, t.TeamId, t.ProjectId, t.CanvasId, t.Status, t.ResultAssetId)
+			pos, linked := positions[t.CanvasId]
+			if t.ResultAssetId > 0 && t.Status == TaskStatusSucceeded && t.UserId == s.project.UserId && t.TeamId == s.project.TeamId &&
+				(t.ProjectId == 0 || t.ProjectId == s.project.Id) && (t.CanvasId == 0 || linked) && t.ResultUrl != "" {
+				if _, seen := s.outputTasks[t.ResultAssetId]; seen {
+					s.outputTasks[t.ResultAssetId] = GenerationTask{} // 多条任务声称同一结果，不推断来源
+				} else {
+					s.outputTasks[t.ResultAssetId] = t
+				}
 			}
 			if t.Status == TaskStatusPending || t.Status == TaskStatusRunning {
-				s.position = positions[t.CanvasId]
+				s.position = ProjectMoveBlocker{Kind: "project"}
+				if linked {
+					s.position = pos
+				}
 				s.block("task")
 				s.liveBlocked = true // 即使画布在回收站，也先等待运行中的任务结束。
 			}
 		}
 		// 排队或执行中的作业仍可能写出旧空间产物，等待终态后重新预览。
-		for _, job := range []struct {
-			model  any
-			states any
-		}{
-			{&GenerationBatch{}, []string{BatchRunning, BatchPaused}},
-			{&ComposeJob{}, []int{ComposeStatusQueued, ComposeStatusRunning}},
-			{&MediaJob{}, []int{MediaStatusQueued, MediaStatusRunning}},
-		} {
-			var active []struct {
-				Id       int
-				CanvasId int
+		for _, job := range projectDependencies([]int{s.project.Id}, canvasIDs) {
+			switch job.row.(type) {
+			case *GenerationTask, *CanvasTimeline:
+				continue
 			}
-			if err := read.Model(job.model).Where("canvas_id IN ? AND status IN ?", canvasIDs, job.states).Order("id").Select("id, canvas_id").Find(&active).Error; err != nil {
+			var active []struct {
+				ProjectId int
+				CanvasId  int
+			}
+			// 上传预占以 request_hash 为主键，按各依赖表实际具备的关联列读取。
+			if err := read.Model(job.row).Where(job.where, job.args...).Order(job.columns).Select(job.columns).Find(&active).Error; err != nil {
 				return err
 			}
-			s.record("active", active)
+			s.record("active", job.columns, active)
 			for _, a := range active {
-				s.position = positions[a.CanvasId]
+				s.position = ProjectMoveBlocker{Kind: "project"}
+				if pos, ok := positions[a.CanvasId]; ok {
+					s.position = pos
+				}
 				s.block("task")
 				s.liveBlocked = true
 			}
@@ -143,11 +172,8 @@ func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
 	for id := range s.ids {
 		lookup[id] = true
 	}
-	for id := range s.results {
-		lookup[id] = true
-	}
-	q := read.Unscoped().Select("id, user_id, project_id, team_id, import_from, file_id, cover_file_id, url, cover_url, size, deleted_at,library_category,source,purpose,source_removed_at,source_remove_reason,media_purge_proof").
-		Where("(project_id = ? AND user_id = ?)", s.project.Id, s.project.UserId)
+	q := read.Unscoped().Model(&Asset{}).Select("id, user_id, project_id, origin_project_id, task_id, team_id, import_from, file_id, cover_file_id, url, cover_url, size, deleted_at,library_category,source,purpose,source_removed_at,source_remove_reason,media_purge_proof,"+assetOriginID+" AS resolved_origin").
+		Where("(user_id=? AND (project_id=? OR (COALESCE(project_id,0)=0 AND team_id=? AND "+assetOriginID+"=?)))", s.project.UserId, s.project.Id, s.project.TeamId, s.project.Id)
 	if len(lookup) > 0 {
 		if s.target > 0 {
 			q = q.Or("((user_id = ? OR team_id = ?) AND id IN ?)", s.project.UserId, s.target, moveIDs(lookup))
@@ -170,15 +196,30 @@ func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
 			q = q.Or("(user_id = ? AND (url IN ? OR cover_url IN ?))", s.project.UserId, urls, urls)
 		}
 	}
-	var assets []Asset
-	if err := q.Order("id").Find(&assets).Error; err != nil {
+	var sources []struct {
+		Asset
+		ResolvedOrigin int
+	}
+	if err := q.Order("id").Find(&sources).Error; err != nil {
 		return err
+	}
+	assets := make([]Asset, 0, len(sources))
+	for _, row := range sources {
+		a := row.Asset
+		if row.ResolvedOrigin == s.project.Id && a.ProjectId == 0 && a.UserId == s.project.UserId && a.TeamId == s.project.TeamId {
+			if a.OriginProjectId == 0 && a.Source == AssetSourceGenerated && !s.matchesTask(a) {
+				s.block("owner")
+			} else {
+				s.results[a.Id] = true
+			}
+		}
+		assets = append(assets, a)
 	}
 	// 作者入库的文件和其他项目仍在使用的文件必须留在原空间。只有授权通过的
 	// “复制当前版本”可在目标空间另建独立副本并重写引用。
 	var check []Asset
 	for _, a := range assets {
-		if a.UserId != s.project.UserId || a.TeamId != s.project.TeamId || (a.ProjectId != s.project.Id && !s.results[a.Id]) || a.ImportFrom > 0 || a.LibraryCategory != "" {
+		if !s.ownsSource(a) || a.TeamId != s.project.TeamId || a.ImportFrom > 0 || a.LibraryCategory != "" {
 			continue
 		}
 		if !StorageTrackingEnabled(read) {
@@ -192,7 +233,7 @@ func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
 	for len(check) > 0 {
 		group := check[:min(len(check), AssetRemovalLimit)]
 		check = check[len(group):]
-		used, err := RetentionProtectedBatch(read.Session(&gorm.Session{NewDB: true}), group, owners.contains)
+		used, err := retentionProtectedBatch(read.Session(&gorm.Session{NewDB: true}), group, owners.contains, owners)
 		if err != nil {
 			return err
 		}
@@ -201,7 +242,56 @@ func (s *projectMoveScan) readDependencies(read *gorm.DB) error {
 				s.shared[id] = true
 			}
 		}
+		// 旧版画布和封面可能只有 URL，既没有素材 ID 也没有引用行。
+		// 排除同一项目同时迁移的文档，其他项目或历史版本命中则仅允许授权复制。
+		var unverified []int
+		for _, a := range group {
+			if !used[a.Id] && a.Url != "" {
+				unverified = append(unverified, a.Id)
+			}
+		}
+		if len(unverified) > 0 {
+			var shared []int
+			refs, args := legacyCanvasURL(owners)
+			if err := read.Session(&gorm.Session{NewDB: true}).Unscoped().Model(&Asset{}).
+				Where("id IN ?", unverified).Where("("+refs+")", args...).Pluck("id", &shared).Error; err != nil {
+				return err
+			}
+			for _, id := range shared {
+				s.shared[id] = true
+			}
+		}
 	}
 	s.classify(assets)
+	return nil
+}
+
+// 空间迁出时，队友的历史留在原团队。先保存迁出前可见的项目名，
+// 不再让个人项目继续关联原团队的素材或覆盖其来源快照。
+func archiveProjectPeers(tx *gorm.DB, p Project) error {
+	if p.TeamId <= 0 || p.Id <= 0 || p.UserId <= 0 {
+		return ErrProjectMoveChanged
+	}
+	var rows []Asset
+	if err := projectRows(tx.Unscoped(), true).
+		Select("id,user_id,team_id,project_id,deleted_at,media_purge_proof").
+		Where("team_id=? AND user_id<>?", p.TeamId, p.UserId).
+		Where(`(project_id=? OR (COALESCE(project_id,0)=0 AND deleted_at IS NULL
+ AND (source_removed_at IS NULL OR source_remove_reason='expired') AND COALESCE(purpose,'')='' AND `+assetOriginID+"=?))", p.Id, p.Id).
+		Order("id").Find(&rows).Error; err != nil {
+		return err
+	}
+	authors := map[int][]Asset{}
+	for _, a := range rows {
+		if !projectSourceInSpace(p, a.UserId, a.TeamId) || a.UserId == p.UserId {
+			return ErrProjectMoveChanged
+		}
+		authors[a.UserId] = append(authors[a.UserId], a)
+	}
+	for _, author := range moveIDs(authors) {
+		if err := archiveProjectSources(tx, p, author, authors[author]); err != nil {
+			return err
+		}
+	}
 	return nil
 }

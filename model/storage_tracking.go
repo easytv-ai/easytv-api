@@ -159,8 +159,14 @@ func captureStorageOwners(tx *gorm.DB) {
 		// 首次编辑旧文档时区分原有跨作者引用与本次新填的 ID。复用已有的行锁，
 		// 有完整覆盖的正常更新不传回大字段。表名和字段均来自固定白名单。
 		cols := []string{"id"}
+		covered := "EXISTS (SELECT 1 FROM storage_coverage sc WHERE sc.owner_type = '" + table + "' AND sc.owner_id = " + table + ".id AND sc.fingerprint <> ''"
+		if table == "canvas" || table == "canvas_timeline" {
+			// 旧版可能为无效 ID 写入了空槽。只有旧文档实际还含该编号时，
+			// 才允许保留它，不能凭空槽重新引入已退役的素材。
+			covered += " AND NOT EXISTS (SELECT 1 FROM storage_file_ref r WHERE r.owner_type=sc.owner_type AND r.owner_id=sc.owner_id AND r.active=0 AND r.asset_id=0 AND r.slot LIKE 'asset.%')"
+		}
 		for _, col := range docs {
-			cols = append(cols, "IF(EXISTS (SELECT 1 FROM storage_coverage sc WHERE sc.owner_type = '"+table+"' AND sc.owner_id = "+table+".id AND sc.fingerprint <> ''), NULL, "+col+") AS "+col)
+			cols = append(cols, "IF("+covered+"), NULL, "+col+") AS "+col)
 		}
 		var previous []storageProjection
 		if err := q.Select(strings.Join(cols, ", ")).Find(&previous).Error; err != nil {

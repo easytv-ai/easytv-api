@@ -13,7 +13,7 @@ func legacyAssetRows(tx *gorm.DB) *gorm.DB {
 		Where("source IN ?", []string{AssetSourceGenerated, AssetSourceCompose, AssetSourceUpload, AssetSourceImport})
 }
 
-// 项目归属只用于核实来源；回收站和实际使用该文件的引用才阻止纳入。
+// 项目归属用于核实来源。自动纳入还需排除来源项目仍在的记录。
 // 个人空间要匹配作者，团队空间要能核实成员资格，跨空间副本必须有自己的授权。
 const legacyScopeSQL = `EXISTS(SELECT 1 FROM user u WHERE u.id=asset.user_id AND u.deleted_at IS NULL AND u.status=1)
  AND (asset.team_id=0 OR EXISTS(SELECT 1 FROM team_member m JOIN team t ON t.id=m.team_id
@@ -26,17 +26,46 @@ const legacyScopeSQL = `EXISTS(SELECT 1 FROM user u WHERE u.id=asset.user_id AND
 // 已登记的文件和历史文档 ID 由 RetentionProtectedBatch 处理。早期项目封面和
 // 画布可能只留了 URL，没有素材 ID 和引用行。URL 路径按字节匹配，
 // 避免逐资产对每份历史文档进行 Unicode 排序规则转换。
-const legacyCanvasURL = `EXISTS(SELECT 1 FROM project p WHERE p.cover_url=asset.url OR (asset.cover_url<>'' AND p.cover_url=asset.cover_url))
- OR EXISTS(SELECT 1 FROM canvas c WHERE c.thumbnail_url=asset.url OR (asset.cover_url<>'' AND c.thumbnail_url=asset.cover_url)
-      OR LOCATE(CAST(asset.url AS BINARY),c.graph)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),c.graph)>0))
- OR EXISTS(SELECT 1 FROM canvas_version v WHERE LOCATE(CAST(asset.url AS BINARY),v.graph)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),v.graph)>0))
- OR EXISTS(SELECT 1 FROM canvas_timeline l WHERE LOCATE(CAST(asset.url AS BINARY),l.data)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),l.data)>0))
+func legacyCanvasURL(removing projectOwners) (string, []any) {
+	var args []any
+	outside := func(table, alias string) string {
+		ids := removing.ids(table)
+		if len(ids) == 0 {
+			return ""
+		}
+		args = append(args, ids)
+		return alias + ".id NOT IN ? AND "
+	}
+	sql := `EXISTS(SELECT 1 FROM project p WHERE ` + outside("project", "p") + `(p.cover_url=asset.url OR (asset.cover_url<>'' AND p.cover_url=asset.cover_url)))
+ OR EXISTS(SELECT 1 FROM canvas c WHERE ` + outside("canvas", "c") + `(c.thumbnail_url=asset.url OR (asset.cover_url<>'' AND c.thumbnail_url=asset.cover_url)
+      OR LOCATE(CAST(asset.url AS BINARY),c.graph)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),c.graph)>0)))
+ OR EXISTS(SELECT 1 FROM canvas_version v WHERE ` + outside("canvas_version", "v") + `(LOCATE(CAST(asset.url AS BINARY),v.graph)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),v.graph)>0)))
+ OR EXISTS(SELECT 1 FROM canvas_timeline l WHERE ` + outside("canvas_timeline", "l") + `(LOCATE(CAST(asset.url AS BINARY),l.data)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),l.data)>0)))
  OR EXISTS(SELECT 1 FROM canvas_workflow w WHERE w.deleted_at IS NULL AND
       (w.cover_url=asset.url OR LOCATE(CAST(asset.url AS BINARY),w.graph)>0 OR (asset.cover_url<>'' AND (w.cover_url=asset.cover_url OR LOCATE(CAST(asset.cover_url AS BINARY),w.graph)>0))))`
+	return sql, args
+}
 
 // 调用方在确认时按 ID 锁住资产；文件也按 ID 读取并锁定。试算只读。
 // 此处只确定是否允许开始计时，不能替代到期和最终清理两次复核。
 func classifyLegacyAssets(tx *gorm.DB, rows []Asset, lock bool) (eligible []int, protected, unresolved int, err error) {
+	return classifyAssetRows(tx, rows, lock, nil, classifyLegacy)
+}
+
+// 主动清理也核验已登记的普通来源。仅项目彻删能排除其锁定的同批子记录。
+func classifySourceRows(tx *gorm.DB, rows []Asset, lock bool, removing projectOwners) (eligible []int, protected, unresolved int, err error) {
+	return classifyAssetRows(tx, rows, lock, removing, classifySource)
+}
+
+type assetCheckScope uint8
+
+const (
+	classifyLegacy assetCheckScope = iota
+	classifySource
+	classifyLastLibraryEntry
+)
+
+func classifyAssetRows(tx *gorm.DB, rows []Asset, lock bool, removing projectOwners, scope assetCheckScope) (eligible []int, protected, unresolved int, err error) {
 	if len(rows) == 0 {
 		return nil, 0, 0, nil
 	}
@@ -78,7 +107,23 @@ func classifyLegacyAssets(tx *gorm.DB, rows []Asset, lock bool) (eligible []int,
 		}
 		bindings[r.OwnerId][r.Slot] = r
 	}
-	used, err := RetentionProtectedBatch(tx, rows, nil)
+	var skip func(StorageFileRef) bool
+	checkRows, projectGuard, verify := legacyAssetRows(tx), inTrashProject, legacyBindingsVerified
+	switch scope {
+	case classifyLegacy:
+		projectGuard = projectRetainsSource
+	case classifySource:
+		checkRows = tx.Model(&Asset{}).Where("source_removed_at IS NULL AND COALESCE(purpose,'')='' AND COALESCE(library_category,'')=''")
+		verify = sourceBindingsVerified
+	case classifyLastLibraryEntry:
+		checkRows = tx.Model(&Asset{}).Where("source_removed_at>0 AND source_remove_reason IN ('manual','project') AND COALESCE(purpose,'')='' AND library_category<>''")
+		verify = lastLibraryBindingsVerified
+	}
+	if len(removing) > 0 {
+		skip = removing.contains
+		projectGuard = "0"
+	}
+	used, err := retentionProtectedBatch(tx, rows, skip, removing)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -87,8 +132,8 @@ func classifyLegacyAssets(tx *gorm.DB, rows []Asset, lock bool) (eligible []int,
 	var lookup []int
 	valid := map[int]bool{}
 	for _, a := range rows {
-		used[a.Id] = used[a.Id] || a.LibraryCategory != "" || a.StorageCheck == "referenced"
-		if !used[a.Id] && legacyBindingsVerified(a, byID, bindings[a.Id]) {
+		used[a.Id] = used[a.Id] || (scope != classifyLastLibraryEntry && a.LibraryCategory != "") || a.StorageCheck == "referenced"
+		if !used[a.Id] && verify(a, byID, bindings[a.Id]) {
 			valid[a.Id] = true
 			lookup = append(lookup, a.Id)
 		}
@@ -97,8 +142,9 @@ func classifyLegacyAssets(tx *gorm.DB, rows []Asset, lock bool) (eligible []int,
 		Id               int
 		Verified, Pinned bool
 	}
-	if err := legacyAssetRows(tx).Select("id, ("+legacyScopeSQL+") AS verified, ("+inTrashProject+
-		" OR IF(asset.id IN ?, ("+legacyCanvasURL+"),0)) AS pinned", lookup).Where("id IN ?", ids).Scan(&checks).Error; err != nil {
+	urlCheck, args := legacyCanvasURL(removing)
+	if err := checkRows.Select("id, ("+legacyScopeSQL+") AS verified, ("+projectGuard+
+		" OR IF(asset.id IN ?, ("+urlCheck+"),0)) AS pinned", append([]any{lookup}, args...)...).Where("id IN ?", ids).Scan(&checks).Error; err != nil {
 		return nil, 0, 0, err
 	}
 	verified := map[int]bool{}
@@ -120,8 +166,20 @@ func classifyLegacyAssets(tx *gorm.DB, rows []Asset, lock bool) (eligible []int,
 }
 
 func legacyBindingsVerified(a Asset, files map[int]StorageFile, refs bindingSet) bool {
-	if a.Id <= 0 || a.UserId <= 0 || a.TeamId < 0 || a.ProjectId < 0 || a.RetentionPolicy != 0 ||
-		a.SourceExpiresAt != 0 || a.SourceRemovedAt != 0 || a.SourceRemoveReason != "" || a.DeletedAt.Valid ||
+	return a.RetentionPolicy == 0 && a.SourceExpiresAt == 0 && sourceBindingsVerified(a, files, refs)
+}
+
+func sourceBindingsVerified(a Asset, files map[int]StorageFile, refs bindingSet) bool {
+	return a.SourceRemovedAt == 0 && a.SourceRemoveReason == "" && ordinaryBindingsVerified(a, files, refs)
+}
+
+func lastLibraryBindingsVerified(a Asset, files map[int]StorageFile, refs bindingSet) bool {
+	return a.LibraryCategory != "" && a.SourceRemovedAt > 0 && (a.SourceRemoveReason == "manual" || a.SourceRemoveReason == "project") &&
+		ordinaryBindingsVerified(a, files, refs)
+}
+
+func ordinaryBindingsVerified(a Asset, files map[int]StorageFile, refs bindingSet) bool {
+	if a.Id <= 0 || a.UserId <= 0 || a.TeamId < 0 || a.ProjectId < 0 || a.DeletedAt.Valid ||
 		a.Purpose != "" || a.MediaPurgeProof != "" || a.MediaReviewedAt != 0 || a.StorageRetryAt != 0 ||
 		(a.StorageCheck != "" && a.StorageCheck != "registered") {
 		return false

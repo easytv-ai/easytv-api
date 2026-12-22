@@ -1,0 +1,238 @@
+package model
+
+import (
+	"context"
+	"database/sql"
+	"slices"
+	"strings"
+	"time"
+
+	"easytv-api/common"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+const cleanupIdleSeconds = 90 * daySeconds
+
+type AssetCleanupFilters []string
+
+func (filters AssetCleanupFilters) Valid() bool {
+	if len(filters) == 0 || len(filters) > 4 {
+		return false
+	}
+	for i, filter := range filters {
+		switch filter {
+		case "unassigned", "archived", "unused", "unused_project":
+		default:
+			return false
+		}
+		if slices.Contains(filters[:i], filter) {
+			return false
+		}
+	}
+	return true
+}
+
+type AssetCleanupItem struct {
+	ProjectId         int      `json:"project_id"`
+	OriginProjectName string   `json:"origin_project_name,omitempty"`
+	ProjectState      string   `json:"project_state"`
+	Id                int      `json:"id"`
+	Name              string   `json:"name"`
+	Type              string   `json:"type"`
+	Source            string   `json:"source"`
+	Size              int64    `json:"size"`
+	CreatedAt         int64    `json:"created_at"`
+	Filters           []string `json:"filters"`
+}
+
+type AssetCleanupPreview struct {
+	Items        []AssetCleanupItem `json:"items"`
+	NextBeforeID int                `json:"next_before_id"`
+}
+
+// 生成、合成、上传和引入共享一个游标。项目在回收站时，即使来源显示在
+// 未关联列表中也不参与清理，保留完整恢复的机会。
+func (filters AssetCleanupFilters) candidates(tx *gorm.DB, userID, teamID int, cutoff int64) *gorm.DB {
+	q := tx.Model(&Asset{}).Where("user_id=? AND team_id=?", userID, teamID).
+		Where("source IN ? AND source_removed_at IS NULL AND COALESCE(source_remove_reason,'')=''", []string{AssetSourceGenerated, AssetSourceCompose, AssetSourceUpload, AssetSourceImport}).
+		Where("file_id>0 AND COALESCE(library_category,'')='' AND COALESCE(purpose,'')=''").
+		Where("(retention_policy>0 OR (COALESCE(retention_policy,0) IN (0,?) AND COALESCE(source_expires_at,0)=0))", legacyAssetWaiting).
+		Where("NOT " + inTrashProject)
+	var conditions []string
+	var args []any
+	if slices.Contains(filters, "unassigned") {
+		conditions = append(conditions, "(COALESCE(project_id,0)=0 AND NOT "+projectRetainsSource+")")
+	} else if slices.Contains(filters, "archived") {
+		conditions = append(conditions, "(COALESCE(project_id,0)=0 AND origin_project_id>0 AND NOT "+projectRetainsSource+")")
+	}
+	for _, key := range []string{"unused", "unused_project"} {
+		if !slices.Contains(filters, key) {
+			continue
+		}
+		project := projectRetainsSource
+		if key == "unused" {
+			project = "COALESCE(project_id,0)=0 AND NOT " + project
+		}
+		conditions = append(conditions, "(created_at>0 AND created_at<=? AND COALESCE(last_unreferenced_at,0)<=? AND "+project+")")
+		args = append(args, cutoff, cutoff)
+	}
+	return q.Where("("+strings.Join(conditions, " OR ")+")", args...)
+}
+
+// 仅在资产和文件通过引用核验后计算分组。发现阶段的创建时间不能单独证明
+// 90 天未使用，还需核对最后解绑及取消收录时间。一个来源只返回一次。
+func (filters AssetCleanupFilters) matches(a Asset, flag lifecycleFlags, cutoff int64) []string {
+	var tags []string
+	if a.ProjectId == 0 && !flag.ProjectRetained {
+		tags = append(tags, "unassigned")
+		if a.OriginProjectId > 0 {
+			tags = append(tags, "archived")
+		}
+	}
+	if a.CreatedAt > 0 && max(a.CreatedAt, a.LastUnreferencedAt, flag.Released) <= cutoff {
+		if flag.ProjectRetained {
+			tags = append(tags, "unused_project")
+		} else if a.ProjectId == 0 {
+			tags = append(tags, "unused")
+		}
+	}
+	for _, tag := range tags {
+		if slices.Contains(filters, tag) {
+			return tags
+		}
+	}
+	return nil
+}
+
+func (filters AssetCleanupFilters) check(tx *gorm.DB, rows []Asset, cutoff int64, lock bool) ([]AssetCleanupItem, error) {
+	ids, _, _, err := classifySourceRows(tx, rows, lock, nil)
+	if err != nil {
+		return nil, err
+	}
+	flags, err := lifecycleState(tx, ids)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]AssetCleanupItem, 0, len(ids))
+	for _, a := range rows {
+		flag, ok := flags[a.Id]
+		if !ok || flag.Used {
+			continue
+		}
+		if tags := filters.matches(a, flag, cutoff); len(tags) != 0 {
+			item := AssetCleanupItem{
+				Id: a.Id, Name: a.Name, Type: a.Type, Source: a.Source, Size: a.Size, CreatedAt: a.CreatedAt, Filters: tags,
+				ProjectState: "unassigned",
+			}
+			if flag.ProjectRetained {
+				item.ProjectState, item.ProjectId, item.OriginProjectName = "active", flag.ProjectId, flag.ProjectName
+			} else if a.OriginProjectId > 0 {
+				item.ProjectState, item.OriginProjectName = "archived", a.OriginProjectName
+			}
+			items = append(items, item)
+		}
+	}
+	return items, nil
+}
+
+func PreviewAssetCleanup(ctx context.Context, userID, teamID int, filters AssetCleanupFilters, beforeID int) (AssetCleanupPreview, error) {
+	var result AssetCleanupPreview
+	if userID <= 0 || teamID < 0 || !filters.Valid() || beforeID < 0 {
+		return result, ErrNotFound
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		cutoff := common.GetTimestamp() - cleanupIdleSeconds
+		q := filters.candidates(tx, userID, teamID, cutoff)
+		if beforeID > 0 {
+			q = q.Where("id<?", beforeID)
+		}
+		var rows []Asset
+		if err := q.Order("id DESC").Limit(AssetRemovalLimit + 1).Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) > AssetRemovalLimit {
+			rows = rows[:AssetRemovalLimit]
+			// 即使这一页全部受保护，也按已检查的最后一行继续。
+			result.NextBeforeID = rows[len(rows)-1].Id
+		}
+		items, err := filters.check(tx, rows, cutoff, false)
+		result.Items = items
+		return err
+	}, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	return result, err
+}
+
+// 仅接受用户逐项选定的 ID。在成员、资产及文件锁内复核来源，变化项与无权
+// 访问项统一列入 missing。旧客户端未确认清理原件，仍保留原保护期。
+func ConfirmAssetCleanup(ctx context.Context, userID, teamID int, filters AssetCleanupFilters, ids []int) (*AssetRemoval, error) {
+	return ConfirmAssetCleanupWithFiles(ctx, userID, teamID, filters, ids, nil)
+}
+
+func ConfirmAssetCleanupWithFiles(ctx context.Context, userID, teamID int, filters AssetCleanupFilters, ids []int, canRemove func(StorageFile) bool) (*AssetRemoval, error) {
+	if userID <= 0 || teamID < 0 || !filters.Valid() || len(ids) == 0 || len(ids) > AssetRemovalLimit {
+		return nil, ErrNotFound
+	}
+	for i, id := range ids {
+		if id <= 0 || slices.Contains(ids[:i], id) {
+			return nil, ErrNotFound
+		}
+	}
+	result := &AssetRemoval{Removed: []int{}, Missing: []int{}}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockAssetEditor(tx, userID, teamID); err != nil {
+			return err
+		}
+		policy, err := readPolicy(tx.Clauses(clause.Locking{Strength: "SHARE"}))
+		if err != nil {
+			return err
+		}
+		now := common.GetTimestamp()
+		cutoff := now - cleanupIdleSeconds
+		q := filters.candidates(tx, userID, teamID, cutoff).Session(&gorm.Session{})
+		var rows []Asset
+		if err := q.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id IN ?", ids).Order("id").Find(&rows).Error; err != nil {
+			return err
+		}
+		items, err := filters.check(tx, rows, cutoff, true)
+		if err != nil {
+			return err
+		}
+		eligible := make(map[int]bool, len(items))
+		for _, item := range items {
+			eligible[item.Id] = true
+		}
+		for _, id := range ids {
+			if eligible[id] {
+				result.Removed = append(result.Removed, id)
+			} else {
+				result.Missing = append(result.Missing, id)
+			}
+		}
+		if len(result.Removed) == 0 {
+			return nil
+		}
+		update := q.Where("id IN ? AND NOT "+lifecycleUsed, result.Removed).Updates(map[string]any{
+			"source_removed_at":    now,
+			"source_remove_reason": "manual",
+			"retention_policy":     gorm.Expr("CASE WHEN retention_policy>0 THEN retention_policy ELSE ? END", policy.Revision+1),
+			"recycle_after":        gorm.Expr("GREATEST(COALESCE(recycle_after,0), ?)", now+int64(policy.GraceDays)*daySeconds),
+		})
+		if update.Error != nil {
+			return update.Error
+		}
+		if update.RowsAffected != int64(len(result.Removed)) {
+			return ErrAssetCheckIncomplete
+		}
+		return result.queueFiles(tx, userID, teamID, result.Removed, canRemove)
+	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	result.describeRemoval()
+	return result, nil
+}
