@@ -35,6 +35,13 @@ func publicTaskError(t *model.GenerationTask) string {
 	return t.ErrorMsg
 }
 
+func deliveryRefunded(t *model.GenerationTask) int {
+	if t.Status == model.TaskStatusFailed || (t.Status == model.TaskStatusSucceeded && t.DeliveryState != model.DeliveryAccounting) {
+		return max(0, t.DeliveryPoints-max(t.CostPoints, t.PointsFrozen))
+	}
+	return 0
+}
+
 func deliveryPhase(t *model.GenerationTask) string {
 	if t.Status == model.TaskStatusRunning {
 		switch t.DeliveryState {
@@ -85,6 +92,8 @@ func taskView(t *model.GenerationTask) map[string]any {
 		"result_text":     t.ResultText,
 		"error_msg":       publicTaskError(t),
 		"delivery_phase":  deliveryPhase(t),
+		"billing_pending": t.DeliveryState == model.DeliveryAccounting,
+		"refunded_points": deliveryRefunded(t),
 		"points_frozen":   t.PointsFrozen,
 		"cost_points":     t.CostPoints,
 		"created_at":      t.CreatedAt,

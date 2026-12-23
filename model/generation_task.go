@@ -46,6 +46,8 @@ type GenerationTask struct {
 	DeliveryObject    string  `json:"-" gorm:"type:text"`
 	ProviderRequestId string  `json:"-" gorm:"size:100;default:''"`
 	ProviderCostUSD   float64 `json:"-" gorm:"type:decimal(20,10);default:0"`
+	DeliveryUSDRate   float64 `json:"-" gorm:"type:decimal(18,8);default:0"`
+	ProviderPoints    int     `json:"-" gorm:"default:0"`
 	DeliveryPoints    int     `json:"-" gorm:"default:0"`
 	ImageRunner       string  `json:"-" gorm:"size:32;default:'';comment:同步图片生成进程标记"`
 	ResultExpired     bool    `json:"result_expired,omitempty" gorm:"default:false"`
@@ -319,7 +321,7 @@ func GetTaskSummary(userId, teamId int) (*TaskSummary, error) {
 	mine().Select("COALESCE(SUM(cost_points), 0)").
 		Where("status = ? AND finished_at >= ?", TaskStatusSucceeded, monthAgo).Scan(&s.Points30d)
 	mine().Select("COALESCE(SUM(points_frozen), 0)").
-		Where("status IN ?", []string{TaskStatusPending, TaskStatusRunning}).Scan(&s.PointsFrozen)
+		Where("status IN ? OR delivery_state = ?", []string{TaskStatusPending, TaskStatusRunning}, DeliveryAccounting).Scan(&s.PointsFrozen)
 	return s, nil
 }
 
@@ -468,7 +470,7 @@ func GetUnrefundedTasks(limit int) (list []*GenerationTask, err error) {
 func SumMemberReservedPoints(tx *gorm.DB, userId int) int {
 	var n int64
 	tx.Model(&GenerationTask{}).Select("COALESCE(SUM(points_frozen), 0)").
-		Where("user_id = ? AND payer_id <> user_id AND payer_id > 0 AND status IN ?", userId, []string{TaskStatusPending, TaskStatusRunning}).
+		Where("user_id = ? AND payer_id <> user_id AND payer_id > 0 AND (status IN ? OR delivery_state = ?)", userId, []string{TaskStatusPending, TaskStatusRunning}, DeliveryAccounting).
 		Scan(&n)
 	return int(n)
 }

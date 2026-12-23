@@ -296,6 +296,6 @@ func GetPointLogs(filter PointLogFilter, pageInfo *common.PageInfo) (list []*Poi
 func GetFrozenPoints(userId int) int {
 	var sum struct{ Total int }
 	DB.Model(&GenerationTask{}).Select("COALESCE(SUM(points_frozen),0) AS total").
-		Where("user_id = ? AND status IN ?", userId, []string{TaskStatusPending, TaskStatusRunning}).Scan(&sum)
+		Where("user_id = ? AND (status IN ? OR delivery_state = ?)", userId, []string{TaskStatusPending, TaskStatusRunning}, DeliveryAccounting).Scan(&sum)
 	return sum.Total
 }

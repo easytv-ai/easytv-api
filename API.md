@@ -447,7 +447,7 @@
 | GET | `/admin/asset/storage-activity` | 查询[核验与清理](docs/asset-protection.md#管理端核验与清理)。可选 `id` 匹配资产或文件编号，`user_id` 匹配用户，`status` 筛选明细，`page` 和 `page_size` 分页。返回 `counts`、`released_bytes`、`total`、`items`、`retry_enabled`。明细含 `retryable`、`retry_at`（Unix 秒，无请求为 0） |
 | POST | `/admin/asset/storage-activity/retry` | AdminAuth。提交 `{items:[{status,id,reason,occurred_at}]}`，1 至 20 条。核验未通过传 `unverified` 和资产编号，清理待复核传 `purge_hold` 和文件编号，原因和时间取自原记录。返回 `queued`、`skipped`，暂停时另含 `paused:true`。仅申请重新检查，原有保护期、引用核验和清理队列仍生效 |
 | GET | `/admin/asset/reconciliation` | 分页核对 `uploading`、`unverified`、完成 15 分钟仍未绑定的 `unbound`、文件映射待核的 `unresolved` 和 `items`。单列 `legacy_queue` 数量，不计入 `total`，无自动修复和删除操作 |
-| GET | `/admin/task` | 全站任务，`user_id?, status?, type?`。传 `delivery_review=1` 筛出已退分但上游费用待核实或已计费的任务。附全站 `review.{pending,billed,usd}`，仅汇总已核实的美元费用。管理端可见 `delivery_state,delivery_points,provider_task_id,provider_request_id,provider_cost_usd` |
+| GET | `/admin/task` | 全站任务，`user_id?, status?, type?`。传 `delivery_review=1` 查看退分后仍有网关消费记录、费用待核实、已交付待结算及超预扣任务。`review.{pending,billed,usd,over_quote}` 为全站汇总。`usd` 仅汇总已退分但存在消费记录的金额，不代表网关净扣款。管理端可见 `delivery_state,delivery_points,provider_task_id,provider_request_id,provider_cost_usd,delivery_usd_rate,provider_points`。 |
 | PUT | `/admin/project/:id/status` | `{ status: 1 \| 2 }` 恢复或回收整个项目及其全部画布 |
 | DELETE | `/admin/canvas/:id` | 保护期暂停彻底删除 |
 | GET | `/admin/work` | 全站作品（含所有状态），`user_id?, status?, keyword?, category?, featured?, review_status?`；`featured=1` 时按 sort_order 升序 |
@@ -565,6 +565,7 @@
 | `TASK_PENDING_TIMEOUT_MINUTES` / `TASK_RUNNING_TIMEOUT_MINUTES` | 任务超时阈值（默认 15 / 30 分钟），超时任务由后台标失败并退回预扣积分 |
 | `TASK_IMAGE_TIMEOUT_SECONDS` | 图片提交时限，含参考图读取，默认 180 秒，可设 1–180 秒。已受理的生成、转存另计。 |
 | `TASK_IMAGE_CONFIRM_MINUTES` / `TASK_VIDEO_CONFIRM_MINUTES` | 取得网关任务号后的确认时限，图片默认 40 分钟，视频默认 120 分钟，范围 5–4320。 |
+| `TASK_GATEWAY_ACTIVE_MINUTES` | 仅当超过本地确认期后网关仍明确返回排队中或生成中，按 5 分钟续期。自领取起最长 4320 分钟（默认与 EasyAPI 通用超时一致），设 0 关闭续期。查询错误和 404 不触发续期。 |
 | `TASK_SAVE_MINUTES` | 首次确认成功后的转存及核验时限，默认 30 分钟，范围 5–180。 |
 | `EASYAPI_KEY` | 网关令牌，**已迁移为 DB setting `EasyAPIGatewayKey`**（`/admin/gateway/config` 热更新）；env 仅作首次启动回退。缺省时 `GET /generation/models` 为空，所有生成返回"暂未接入" |
 | `EASYAPI_BASE_URL` | 网关地址，**已迁移为 setting `EasyAPIGatewayBaseUrl`**，默认 `https://api.easyapi.com` |
@@ -837,7 +838,9 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 - 积分：入账写批次 + `grant` 日志；任务创建 `freeze`（批次 remaining 不动，钱包 `frozen` 增）；成功 `settle`（真正从批次扣，`frozen` 减）；失败 `unfreeze`。
 - 后台任务（`service.RunBillingJobs`，每 10 分钟）：关闭超时订单、会员过期、会员月发积分、过期批次清零写 `expire` 日志。
 - 通用超时扫描（`service.ExpireStaleTasks`，每 2 分钟）处理未进入交付队列的任务，pending 超过 15 分钟或 running 超过 30 分钟后失败退分。已领取的图片和视频按专用时限处理。
-- 生成请求明确被拒时退回预扣。提交结果不明且无任务号时不重发，等待 5 分钟后退回（提交中崩溃为 10 分钟）。已取得任务号时持久化轮询，图片 3 分钟、视频 30 分钟后进入确认阶段。上游明确失败或最终仍无法确认时退回。成功后分步重试下载、上传和访问校验，保存期结束仍不能交付则退回。入库、任务成功、结算流水在同一事务内提交。
+- 生成请求明确被拒时退回预扣。提交结果不明且无任务号时不重发，等待 5 分钟后退回（提交中崩溃为 10 分钟）。已取得任务号时持久化轮询，图片 3 分钟、视频 30 分钟后进入确认阶段。上游明确失败或最终仍无法确认时退回。成功后分步重试下载、上传和访问校验，保存期结束仍不能交付则退回。有账单时入库、任务成功、差额退款、结算与作者分成同事务提交。
+- 图片和视频按提交时的美元汇率和网关原始请求号查询的消费记录结算，积分为 `min(实际预扣, ceil(total_cost × delivery_usd_rate / 0.04))`。已计入网关费用的倍率和折扣不重复计算。超过报价只记录 `over_quote`，不追加扣款。原付款人收回差额，任务响应的 `refunded_points` 为已退积分。
+- 结果可读但账单迟到时立即交付，任务状态为 `succeeded`，`billing_pending=true`，`cost_points=0`，仍占用预扣及团队额度。账单到达后单独原子结算，不重复创建资产或派发奖励。73 小时仍无有效账单，或未收到可查账的请求号时，按已交付的原预扣报价结算并标记 `unverified`。未交付不得走此兜底。部署前排空旧的交付执行器，完成 generation_task 自动迁移；已结算的历史任务不追扣或重算。
 - 退款后不再交付或扣回。对可追踪的异常按请求号查询 `GET /v1/generation?id=...`，约 73 小时内重查迟到账单。无账单时保留待核实状态，不能推断免费。
 
 ### 6.4 前端页面 ↔ 接口

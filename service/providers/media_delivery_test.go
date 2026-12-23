@@ -113,3 +113,48 @@ func TestDeliveryRejectsDamagedMedia(t *testing.T) {
 		}
 	}
 }
+
+func TestDeliveryChargeMatchesGatewayReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		points    int
+	}{
+		{"image", `{"id":"abc","model":"fixture","quota":2500,"total_cost":0.005}`, 1},
+		{"happywan", `{"id":"abc","quota":215892,"total_cost":0.431784}`, 79},
+		{"exact", `{"id":"abc","quota":200000,"total_cost":0.4}`, 73},
+		{"zero", `{"id":"abc","quota":0,"total_cost":0}`, 0},
+		{"missing", `{"id":"abc","quota":0}`, -1},
+		{"wrongID", `{"id":"another","total_cost":0.02}`, -1},
+		{"wrongModel", `{"id":"abc","model":"other","total_cost":0.02}`, -1},
+		{"negative", `{"id":"abc","total_cost":-0.01}`, -1},
+		{"noQuotaZero", `{"id":"abc","total_cost":0}`, -1},
+		{"badZero", `{"id":"abc","quota":999,"total_cost":0}`, -1},
+		{"badPositive", `{"id":"abc","quota":0,"total_cost":0.02}`, -1},
+		{"noReceipt", `null`, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewEasyAPIProvider("https://gateway.test", "fixture", nil)
+			p.client.Transport = streamTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method != "GET" || r.URL.RequestURI() != "/v1/generation?id=abc" || r.Header.Get("Authorization") != "Bearer fixture" {
+					t.Fatalf("wrong invoice endpoint %s", r.URL)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":` + tc.raw + `}`))}, nil
+			})
+			b := p.deliveryCharge(&model.GenerationTask{ProviderRequestId: "abc", Model: "fixture", DeliveryUSDRate: 7.3})
+			if tc.points < 0 && b != nil || tc.points >= 0 && (b == nil || b.Points != tc.points) {
+				t.Fatalf("bill=%+v, want %d", b, tc.points)
+			}
+		})
+	}
+}
+
+func TestActiveDeadlineIsBounded(t *testing.T) {
+	t.Setenv("TASK_GATEWAY_ACTIVE_MINUTES", "60")
+	if activeDeadline(100, 200) != 500 || activeDeadline(100, 3699) != 3700 || activeDeadline(100, 3800) > 3800 || activeDeadline(0, 200) != 200 {
+		t.Fatal("renewal exceeded absolute deadline")
+	}
+	t.Setenv("TASK_GATEWAY_ACTIVE_MINUTES", "0")
+	if activeDeadline(100, 200) != 200 {
+		t.Fatal("renewal disabled")
+	}
+}

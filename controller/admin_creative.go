@@ -323,6 +323,8 @@ func AdminGetTasks(c *gin.Context) {
 		view["provider_request_id"] = t.ProviderRequestId
 		view["delivery_state"] = t.DeliveryState
 		view["provider_cost_usd"] = t.ProviderCostUSD
+		view["provider_points"] = t.ProviderPoints
+		view["delivery_usd_rate"] = t.DeliveryUSDRate
 		view["delivery_points"] = t.DeliveryPoints
 		views = append(views, view)
 	}

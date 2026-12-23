@@ -981,7 +981,7 @@ func CompleteTask(taskId, assetId int, resultUrl, resultText string) error {
 }
 
 func logSettlement(tx *gorm.DB, t *model.GenerationTask) error {
-	if t.PointsFrozen <= 0 {
+	if t.PointsFrozen <= 0 && !(t.DeliveryState == model.DeliveryMatched && t.DeliveryPoints > 0) {
 		return nil
 	}
 	payer := t.PayerId
@@ -999,22 +999,6 @@ func logSettlement(tx *gorm.DB, t *model.GenerationTask) error {
 		Reason:       fmt.Sprintf("生成完成，结算 %d 积分", t.PointsFrozen),
 		CreatedAt:    common.GetTimestamp(),
 	}).Error
-}
-
-// CompleteDelivery 在原入库事务里校验租约并解除调度。无法确认提交结果时，按任务状态恢复。
-func CompleteDelivery(task *model.GenerationTask, asset *model.Asset) error {
-	if task.Status != model.TaskStatusRunning || task.DeliveryState != model.DeliveryStored {
-		return model.ErrTaskStatus
-	}
-	return completeTask(task.Id, func(tx *gorm.DB, t *model.GenerationTask) error {
-		if err := model.UpdateDelivery(tx, task, map[string]any{"delivery_state": "delivered", "delivery_next": 0, "delivery_object": ""}); err != nil {
-			return err
-		}
-		if err := asset.InsertTx(tx); err != nil {
-			return err
-		}
-		return model.SetTaskSucceededTx(tx, task.Id, asset.Id, asset.Url, "", t.PointsFrozen)
-	})
 }
 
 // CompleteTaskWithAsset 媒体任务成功：资产入库与任务置成功在同一事务里。
@@ -1047,22 +1031,12 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 		if err := succeed(tx, t); err != nil {
 			return err
 		}
-		if err := logSettlement(tx, t); err != nil {
-			return err
+		if t.DeliveryState == model.DeliveryAccounting {
+			return nil
 		}
-		if model.StorageTrackingEnabled(tx) {
-			var settleErr error
-			usage, settleErr = model.SettleUsage(tx, t)
-			if settleErr == nil && usage == nil && t.SkillId > 0 && t.PointsFrozen > 0 {
-				usage, settleErr = model.SettleLegacySkill(tx, t, setting.GetGrowthConfig().SkillAuthorShare)
-			}
-			return settleErr
-		}
-		// 团队成员月度已用额度（API.md 10.5）：和任务离开进行中同时生效，额度校验才不会有空窗
-		if t.PayerId > 0 && t.PayerId != t.UserId && t.PointsFrozen > 0 {
-			return model.AddMemberPointsUsedTx(tx, t.UserId, t.PointsFrozen)
-		}
-		return nil
+		var settleErr error
+		usage, settleErr = settleTaskUsage(tx, t)
+		return settleErr
 	})
 	if err != nil {
 		return err
@@ -1073,18 +1047,39 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 		// 首条视频：新手任务与邀请奖励的触发点（API.md 7.4）
 		TrackOnce(t.UserId, model.TrackEventFirstVideo, map[string]any{"task_no": t.TaskNo, "model": t.Model})
 	}
-	// 技能作者分成（API.md 8.3）：结算成功后按实际扣分记账
+	if t.DeliveryState != model.DeliveryAccounting {
+		recordSettlement(t, usage)
+	}
+	if _, ok := subjectNodePrefix(t.NodeId); ok {
+		ContinueSubjectViews(t.Id)
+	}
+	return nil
+}
+
+func settleTaskUsage(tx *gorm.DB, t *model.GenerationTask) (*model.TaskUsage, error) {
+	if err := logSettlement(tx, t); err != nil {
+		return nil, err
+	}
+	if model.StorageTrackingEnabled(tx) {
+		usage, err := model.SettleUsage(tx, t)
+		if err == nil && usage == nil && t.SkillId > 0 && t.PointsFrozen > 0 {
+			return model.SettleLegacySkill(tx, t, setting.GetGrowthConfig().SkillAuthorShare)
+		}
+		return usage, err
+	}
+	if t.PayerId > 0 && t.PayerId != t.UserId && t.PointsFrozen > 0 {
+		return nil, model.AddMemberPointsUsedTx(tx, t.UserId, t.PointsFrozen)
+	}
+	return nil, nil
+}
+
+func recordSettlement(t *model.GenerationTask, usage *model.TaskUsage) {
 	if usage != nil && usage.Share > 0 {
 		Track(usage.AuthorId, "skill_revenue", map[string]any{"skill_id": usage.SkillId, "task_id": usage.TaskId, "points": usage.Share})
 	} else if !model.StorageTrackingEnabled(model.DB) {
 		RecordSkillRevenue(t)
 	}
-	// 记录模型调用完成审计
 	recordTaskAudit(t, "model.api_call.complete", "生成任务完成", t.PointsFrozen, true)
-	if _, ok := subjectNodePrefix(t.NodeId); ok {
-		ContinueSubjectViews(t.Id)
-	}
-	return nil
 }
 
 // recordTaskAudit 记录任务相关的使用日志（service 层无 gin context）。
@@ -1132,9 +1127,13 @@ func failTask(taskId int, msg, interruptedRunner string) error {
 
 // RejectSubmission 只处理尚未确认受理的明确拒绝，不能覆盖已经拿到任务号的请求。
 func RejectSubmission(id int, requestID, msg string) error {
+	next := int64(0)
+	if requestID != "" {
+		next = common.GetTimestamp() + 60
+	}
 	return failGuarded(id, func(tx *gorm.DB) error {
 		res := tx.Model(&model.GenerationTask{}).Where("id = ? AND status = ? AND delivery_state = ?", id, model.TaskStatusRunning, model.DeliverySubmitting).
-			Updates(map[string]any{"status": model.TaskStatusFailed, "error_msg": msg, "finished_at": common.GetTimestamp(), "delivery_state": model.DeliveryRejected, "delivery_next": 0, "provider_request_id": requestID})
+			Updates(map[string]any{"status": model.TaskStatusFailed, "error_msg": msg, "finished_at": common.GetTimestamp(), "delivery_state": model.DeliveryRejected, "delivery_next": next, "provider_request_id": requestID})
 		if res.Error != nil {
 			return res.Error
 		}

@@ -164,7 +164,7 @@ func (p *EasyAPIProvider) Submit(task *model.GenerationTask) error {
 		return errors.New("存储未初始化")
 	}
 	if task.Type == model.TaskTypeImage || task.Type == model.TaskTypeVideo {
-		if err := model.StartMediaDelivery(task.Id); err != nil {
+		if err := model.StartMediaDelivery(task.Id, setting.GetPricingUsdRate()); err != nil {
 			return err
 		}
 	} else if err := model.SetTaskRunning(task.Id); err != nil {

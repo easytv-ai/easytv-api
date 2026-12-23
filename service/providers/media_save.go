@@ -146,7 +146,7 @@ func (p *EasyAPIProvider) saveMedia(t *model.GenerationTask, s mediaState, now i
 		return retryDelivery(t, common.GetTimestamp())
 	}
 	asset := &model.Asset{UserId: t.UserId, TeamId: t.TeamId, ProjectId: t.ProjectId, Type: t.Type, Name: t.TaskNo + o.Ext, Url: o.URL, StorageKey: o.Key, Mime: o.Mime, Size: o.Size, Source: model.AssetSourceGenerated, TaskId: t.Id}
-	if err := service.CompleteDelivery(t, asset); err != nil {
+	if err := service.CompleteDelivery(t, asset, p.deliveryCharge(t)); err != nil {
 		if errors.Is(err, model.ErrTaskStatus) {
 			return err
 		}

@@ -13,6 +13,7 @@ import (
 	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/service"
+	"easytv-api/setting"
 	"gorm.io/gorm"
 )
 
@@ -84,6 +85,15 @@ func mediaWindow(kind string) int64 {
 		minutes = common.GetEnvOrDefault("TASK_IMAGE_CONFIRM_MINUTES", 40)
 	}
 	return int64(min(max(minutes, 5), 4320)) * 60
+}
+
+// 匹配 EasyAPI 的任务清理上限。每次只续五分钟，按提交起点计时，不随重启重置。
+func activeDeadline(started, now int64) int64 {
+	minutes := common.GetEnvOrDefault("TASK_GATEWAY_ACTIVE_MINUTES", 4320)
+	if started <= 0 || started > now || minutes <= 0 {
+		return now
+	}
+	return min(now+300, started+int64(min(minutes, 4320))*60)
 }
 
 func (p *EasyAPIProvider) recordSubmission(task *model.GenerationTask, remote string, r *mediaReceipt, submitErr error) {
@@ -158,7 +168,7 @@ func serveDeliveries() {
 			continue
 		}
 		var tasks []*model.GenerationTask
-		err := model.DB.Where("delivery_tag = ? AND delivery_next > 0 AND delivery_next <= ? AND status IN ?", common.WorkerTag(), now, []string{model.TaskStatusRunning, model.TaskStatusFailed}).Order("delivery_next, id").Limit(count).Find(&tasks).Error
+		err := model.DB.Where("delivery_tag = ? AND delivery_next > 0 AND delivery_next <= ? AND status IN ?", common.WorkerTag(), now, []string{model.TaskStatusRunning, model.TaskStatusFailed, model.TaskStatusSucceeded}).Order("delivery_next, id").Limit(count).Find(&tasks).Error
 		if err != nil {
 			logDeliveryError(0, err)
 			continue
@@ -182,7 +192,7 @@ func (p *EasyAPIProvider) deliver(t *model.GenerationTask, now int64) error {
 		return err
 	}
 	t.DeliveryNext = lease
-	if t.Status == model.TaskStatusFailed {
+	if t.Status == model.TaskStatusFailed || t.Status == model.TaskStatusSucceeded {
 		return p.reconcile(t, now)
 	}
 	if t.Status != model.TaskStatusRunning {
@@ -214,6 +224,16 @@ func (p *EasyAPIProvider) deliver(t *model.GenerationTask, now int64) error {
 		return service.FailDelivery(t, model.DeliveryRejected, msg)
 	}
 	if now >= t.DeliveryUntil {
+		// 已过本地确认期，只有明确的活动状态才续期。断线和 404 不会无限延长占款。
+		if err == nil && t.ProviderTaskId != "" && (s.Status == videoStatusQueued || s.Status == videoStatusRunning) {
+			until := activeDeadline(t.StartedAt, now)
+			if until > now {
+				return model.UpdateDelivery(model.DB, t, map[string]any{
+					"delivery_state": model.DeliveryConfirming, "delivery_until": until,
+					"delivery_next": min(now+60, until), "progress": max(t.Progress, min(s.Progress, 95)),
+				})
+			}
+		}
 		return service.FailDelivery(t, model.DeliveryUnknown, "未能确认生成结果，预扣积分已退回，稍后可重新生成")
 	}
 	state := model.DeliveryWaiting
@@ -238,36 +258,72 @@ func (p *EasyAPIProvider) deliver(t *model.GenerationTask, now int64) error {
 	return model.UpdateDelivery(model.DB, t, fields)
 }
 
-// 只查消费日志，不再生成、不交付已退分任务，也不回扣用户。404 可能只是尚未出账。
+// /v1/generation 只提供消费日志。404、信息不完整或响应串单都不能当成零费用。
+func (p *EasyAPIProvider) deliveryCharge(t *model.GenerationTask) *service.DeliveryCharge {
+	if p == nil || t.ProviderRequestId == "" {
+		return nil
+	}
+	var invoice struct {
+		Data struct {
+			ID    string   `json:"id"`
+			Model string   `json:"model"`
+			Cost  *float64 `json:"total_cost"`
+			Quota *int64   `json:"quota"`
+		} `json:"data"`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := p.callContext(ctx, http.MethodGet, "/v1/generation?id="+url.QueryEscape(t.ProviderRequestId), nil, &invoice); err != nil {
+		return nil
+	}
+	d := invoice.Data
+	if d.ID != t.ProviderRequestId || d.Model != "" && d.Model != t.Model || d.Cost == nil || *d.Cost < 0 {
+		return nil
+	}
+	// EasyAPI 会返回 quota，包括免费请求。不可用缺失或矛盾的零值自动退款。
+	if (d.Quota != nil && (*d.Quota < 0 || (*d.Quota == 0) != (*d.Cost == 0))) || (*d.Cost == 0 && d.Quota == nil) {
+		return nil
+	}
+	rate := t.DeliveryUSDRate
+	if rate <= 0 {
+		// 兼容升级前已提交的任务。
+		rate = setting.GetPricingUsdRate()
+	}
+	points := SuggestPoints(*d.Cost * rate)
+	if points < 0 || *d.Cost > 0 && points == 0 {
+		return nil
+	}
+	return &service.DeliveryCharge{USD: *d.Cost, Points: points}
+}
+
+// 已交付的任务只结算一次；已退分的任务只记录网关消费，不再交付或回扣。
 func (p *EasyAPIProvider) reconcile(t *model.GenerationTask, now int64) error {
-	next := int64(0)
 	age := now - t.FinishedAt
-	if age < 73*3600 {
-		delay := int64(3600)
-		if age < 3600 {
-			delay = 300
+	bill := p.deliveryCharge(t)
+	if t.Status == model.TaskStatusSucceeded {
+		if t.DeliveryState != model.DeliveryAccounting {
+			return model.ErrTaskStatus
 		}
-		next = now + delay
+		if bill != nil || age >= 73*3600 {
+			return service.SettleDelivered(t, bill)
+		}
+	} else if bill != nil {
+		state := model.DeliveryFree
+		if bill.USD > 0 {
+			state = model.DeliveryBilled
+		}
+		return model.UpdateDelivery(model.DB, t, map[string]any{"provider_cost_usd": bill.USD, "provider_points": bill.Points, "delivery_state": state, "delivery_next": 0})
+	}
+	next := int64(0)
+	switch {
+	case age < 120 && t.Status == model.TaskStatusSucceeded:
+		next = now + 20
+	case age < 3600:
+		next = now + 300
+	case age < 73*3600:
+		next = min(now+3600, t.FinishedAt+73*3600)
 	}
 	fields := map[string]any{"delivery_next": next}
-	if p != nil && t.ProviderRequestId != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		var invoice struct {
-			Data struct {
-				ID   string   `json:"id"`
-				Cost *float64 `json:"total_cost"`
-			} `json:"data"`
-		}
-		if err := p.callContext(ctx, http.MethodGet, "/v1/generation?id="+url.QueryEscape(t.ProviderRequestId), nil, &invoice); err == nil && invoice.Data.ID == t.ProviderRequestId && invoice.Data.Cost != nil && *invoice.Data.Cost >= 0 {
-			cost := *invoice.Data.Cost
-			state := model.DeliveryFree
-			if cost > 0 {
-				state = model.DeliveryBilled
-			}
-			return model.UpdateDelivery(model.DB, t, map[string]any{"provider_cost_usd": cost, "delivery_state": state, "delivery_next": 0})
-		}
-	}
 	if p != nil && t.DeliveryState == model.DeliveryUnknown && t.ProviderTaskId != "" {
 		if s, err := p.checkMedia(t); err == nil {
 			switch s.Status {
@@ -275,7 +331,6 @@ func (p *EasyAPIProvider) reconcile(t *model.GenerationTask, now int64) error {
 				fields["delivery_state"] = model.DeliveryMissed
 			case videoStatusFailed:
 				fields["delivery_state"] = model.DeliveryRejected
-				fields["delivery_next"] = 0
 			}
 		}
 	}
