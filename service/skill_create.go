@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path"
 	"strings"
 	"time"
@@ -21,28 +20,18 @@ import (
 	"gorm.io/gorm"
 )
 
-// 从参考视频蒸馏技能、从 SKILL.md / ZIP 导入技能（给前端三种创建入口用）。
+// 从 SKILL.md / ZIP 导入技能。
 const (
-	SkillDistillMaxVideos     = 5
-	SkillDistillFramesPerClip = 2
-	SkillDistillMaxSeconds    = 300
-	SkillImportMaxBytes       = 50 << 20
-	skillDistillTimeout       = 2 * time.Minute
+	SkillImportMaxBytes = 50 << 20
 )
 
-const skillDistillPrompt = `你是短视频技能教练。下面按时间顺序给了若干参考视频的关键帧。
-请分析这些片子的题材、镜头语言、节奏、字幕/卖点和成片结构，提炼成一份可复用的 Agent 技能手册。
-只输出 JSON，不要解释、不要 Markdown 代码块。字段：
-{"title":"不超过20字的技能名","description":"一两句说明适用场景、输入和产出","category":"必须从给定分类里选一个，选不出就留空","guide":"给导演的 Markdown 手册：角色、何时使用、步骤、约束、最终交付。使用者看不到","howto":"使用者动手前要准备什么，一两句","output":"使用者会得到什么，一两句","example":"用户点试一试时预填的一句话，用用户口吻，可含 [[槽名:默认值]]，不要写成给导演的规则"}
-分类候选：%s
-guide 要具体到别人换一批同类素材也能做出同款。不要提这些参考片的品牌或人名。howto、output、example 能写就写，写不出可空。`
-
-// SkillDraft 蒸馏 / 导入得到的预填，还不落库；前端打开编辑器让用户改完再保存。
+// SkillDraft 导入得到的预填，还不落库；前端打开编辑器让用户改完再保存。
 type SkillDraft struct {
 	Title         string                    `json:"title"`
 	Description   string                    `json:"description"`
 	Category      string                    `json:"category"`
 	Guide         string                    `json:"guide"`
+	Scene         string                    `json:"scene,omitempty"`
 	Howto         string                    `json:"howto,omitempty"`
 	Output        string                    `json:"output,omitempty"`
 	Example       string                    `json:"example,omitempty"`
@@ -57,126 +46,9 @@ type skillVisionChatter interface {
 	ChatWithImages(modelName, prompt string, images []*model.Asset) (string, error)
 }
 
-const skillDistillMaxFrames = SkillDistillMaxVideos * SkillDistillFramesPerClip
-
-// DistillSkillFromVideos 用参考视频写成技能草稿。浏览器已抽帧时传 frameIds，服务端不再跑 ffmpeg。成功才扣文本模型积分。
-func DistillSkillFromVideos(ctx context.Context, userId, teamId int, assetIds, frameIds []int) (*SkillDraft, error) {
-	if len(assetIds) == 0 {
-		return nil, errors.New("请上传至少一个参考视频")
-	}
-	if len(assetIds) > SkillDistillMaxVideos {
-		return nil, fmt.Errorf("最多上传 %d 个参考视频", SkillDistillMaxVideos)
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(ctx, skillDistillTimeout)
-	defer cancel()
-
-	modelName := distillChatModel()
-	if modelName == "" {
-		return nil, errors.New("暂无可用的文本模型")
-	}
-	provider := FindProvider(model.TaskTypeText, modelName)
-	vision, ok := provider.(skillVisionChatter)
-	if !ok || provider == nil {
-		return nil, errors.New("当前网关不支持看图分析")
-	}
-	if err := CanUseTeamPool(userId, teamId); err != nil {
-		return nil, err
-	}
-	payer, err := PayerForTeam(userId, teamId)
-	if err != nil {
-		return nil, err
-	}
-	isMember := IsMemberForPricing(userId, teamId)
-	points, _, err := EstimateTaskPoints(model.TaskTypeText, modelName, "{}", isMember)
-	if err != nil {
-		return nil, errors.New("文本模型未定价")
-	}
-	if points > 0 && model.GetPointsBalance(nil, payer) < points {
-		return nil, fmt.Errorf("积分不足，蒸馏技能需要 %d 积分", points)
-	}
-
-	videos := make([]*model.Asset, 0, len(assetIds))
-	seen := map[int]bool{}
-	for _, id := range assetIds {
-		if id <= 0 || seen[id] {
-			continue
-		}
-		seen[id] = true
-		src, err := ResolveOwnedAsset(userId, teamId, id)
-		if err != nil {
-			return nil, err
-		}
-		if src.TeamId != teamId {
-			return nil, errors.New("请先将参考视频引入当前空间")
-		}
-		if src.Type != model.AssetTypeVideo {
-			return nil, fmt.Errorf("「%s」不是视频", src.Name)
-		}
-		if src.Duration > SkillDistillMaxSeconds+1 {
-			return nil, fmt.Errorf("「%s」超过 %d 秒，请裁短后再试", src.Name, SkillDistillMaxSeconds)
-		}
-		videos = append(videos, src)
-	}
-	if len(videos) == 0 {
-		return nil, errors.New("请上传至少一个参考视频")
-	}
-
-	frames, keepCover, err := distillFrames(ctx, userId, teamId, videos, frameIds)
-	if err != nil {
-		return nil, err
-	}
-	if len(frames) == 0 {
-		return nil, errors.New("这些视频抽不出画面")
-	}
-	// 外部传入的帧只能借用，不能把可读取等同于本任务有权清理。
-	defer func() {
-		if len(frameIds) != 0 {
-			return
-		}
-		var temporary []*model.Asset
-		for _, a := range frames {
-			if keepCover != nil && a.Id == keepCover.Id {
-				continue
-			}
-			temporary = append(temporary, a)
-		}
-		discardMediaAssets(temporary)
-	}()
-
-	cats := skillCategoryList()
-	raw, err := vision.ChatWithImages(modelName, fmt.Sprintf(skillDistillPrompt, cats), frames)
-	if err != nil {
-		return nil, fmt.Errorf("分析失败：%v", err)
-	}
-	draft, err := parseSkillDraftJSON(raw)
-	if err != nil {
-		return nil, err
-	}
-	draft.Category = matchSkillCategory(draft.Category, cats)
-	if keepCover != nil {
-		draft.CoverUrl = keepCover.Url
-		draft.CoverAssetId = keepCover.Id
-	}
-	draft.VideoUrl = videos[0].Url
-	draft.VideoAssetId = videos[0].Id
-	if points > 0 {
-		bizNo := fmt.Sprintf("skill-distill-%d-%d", userId, common.GetTimestamp())
-		if err := model.DB.Transaction(func(tx *gorm.DB) error {
-			return model.ConsumePoints(tx, payer, points, model.PointLogSettle, model.PointsBizTask, bizNo, "蒸馏技能 "+modelName, 0)
-		}); err != nil {
-			common.SysError(fmt.Sprintf("skill distill consume points failed user=%d: %v", userId, err))
-		}
-	}
-	Track(userId, "skill_distill", map[string]any{"videos": len(videos), "frames": len(frames), "points": points})
-	return draft, nil
-}
-
 const skillInferPrompt = `你是短视频技能教练。下面是一份给导演的技能手册（使用者看不到）。
 请抽出给使用者看的字段。只输出 JSON，不要解释、不要 Markdown 代码块。
-{"description":"一两句说明适用场景、输入和产出","howto":"使用者动手前要准备什么，一两句","output":"使用者会得到什么，一两句","example":"用户点试一试时预填的一句话，用用户口吻，可含 [[槽名:默认值]]，不要写成给导演的规则"}
+{"description":"一两句说明适用场景、输入和产出","scene":"何时该用这个技能，一两句","howto":"使用者动手前要准备什么，一两句","output":"使用者会得到什么，一两句","example":"用户点试一试时预填的一句话，用用户口吻，可含 [[槽名:默认值]]，不要写成给导演的规则"}
 example 必须是用户会说的那一句，不要步骤列表、不要导演规则。槽位只标使用者需要替换的部分。已有字段合理可沿用。`
 
 const skillInferTimeout = 90 * time.Second
@@ -186,7 +58,7 @@ func skillNeedsUserFacing(d *SkillDraft) bool {
 	if d == nil {
 		return false
 	}
-	return strings.TrimSpace(d.Description) == "" || strings.TrimSpace(d.Howto) == "" || strings.TrimSpace(d.Output) == "" || strings.TrimSpace(d.Example) == ""
+	return strings.TrimSpace(d.Description) == "" || strings.TrimSpace(d.Scene) == "" || strings.TrimSpace(d.Howto) == "" || strings.TrimSpace(d.Output) == "" || strings.TrimSpace(d.Example) == ""
 }
 
 func mergeInferredSkillFields(dst *SkillDraft, got SkillDraft, overwrite bool) {
@@ -204,6 +76,7 @@ func mergeInferredSkillFields(dst *SkillDraft, got SkillDraft, overwrite bool) {
 		return clipRunes(next, max)
 	}
 	dst.Description = apply(dst.Description, got.Description, 500)
+	dst.Scene = apply(dst.Scene, got.Scene, 200)
 	dst.Howto = apply(dst.Howto, got.Howto, 500)
 	dst.Output = apply(dst.Output, got.Output, 500)
 	example := apply(dst.Example, got.Example, SkillExampleMaxChars)
@@ -223,6 +96,7 @@ func parseSkillInferJSON(raw string) (SkillDraft, error) {
 		return SkillDraft{}, errors.New("模型输出无法解析，请再试一次")
 	}
 	got.Description = clipRunes(strings.TrimSpace(got.Description), 500)
+	got.Scene = clipFacing(strings.TrimSpace(got.Scene), 200)
 	got.Howto = clipRunes(strings.TrimSpace(got.Howto), 500)
 	got.Output = clipRunes(strings.TrimSpace(got.Output), 500)
 	got.Example = strings.TrimSpace(got.Example)
@@ -247,6 +121,10 @@ func skillInferPromptBody(d *SkillDraft) string {
 	if desc := strings.TrimSpace(d.Description); desc != "" {
 		b.WriteString("\n已有简介：")
 		b.WriteString(desc)
+	}
+	if scene := strings.TrimSpace(d.Scene); scene != "" {
+		b.WriteString("\n已有使用场景：")
+		b.WriteString(scene)
 	}
 	if howto := strings.TrimSpace(d.Howto); howto != "" {
 		b.WriteString("\n已有准备：")
@@ -288,6 +166,7 @@ func FillSkillUserFacing(ctx context.Context, userId, teamId int, draft *SkillDr
 	if strings.TrimSpace(draft.Guide) == "" {
 		return errors.New("请先填写技能指令")
 	}
+	FillSkillFacingFromGuide(draft, overwrite)
 	if !overwrite && !skillNeedsUserFacing(draft) {
 		return nil
 	}
@@ -334,30 +213,66 @@ type SkillAuthorTurn struct {
 
 // SkillAuthorResult 教练回复；markdown 有值时前端整份替换 SKILL.md。
 type SkillAuthorResult struct {
-	Reply    string `json:"reply"`
-	Markdown string `json:"markdown,omitempty"`
+	Reply    string    `json:"reply"`
+	Markdown string    `json:"markdown,omitempty"`
+	Ask      *AgentAsk `json:"ask,omitempty"`
 }
 
-var skillAuthorPrompt = `你是 EasyTV 技能教练。作者通过对话编写或修改 SKILL.md。
+var skillAuthorPrompt = `你是 EasyTV 技能教练。作者通过点选项（也可自己打字）把一个 Skill 聊清楚，再写成 SKILL.md。
 
 SKILL.md 必须是：
 ---
 name: 技能名
-description: 一两句给使用者看的简介
-category: 从给定分类里选一个，选不出就留空
+description: 一句话给使用者看的简介
+scene: 何时用这个技能，一两句
+howto: 使用者动手前要准备什么，一两句
+output: 使用者会得到什么，一两句
 ---
 
-正文是给导演（工作流 Agent）看的手册，使用者看不到。写清：角色、何时使用、步骤、约束、交付。不要写试一试例句或封面要求——保存时会从正文抽出给使用者看的字段。
+正文给导演（工作流 Agent）看，使用者看不到。不要写成「一口气自动跑完」的步骤清单。按下面结构写完整手册，用具体规则，不要空模板：
+
+# 技能名
+开篇一两句说清用途，并把最硬的规矩加粗（例如每段必须停下来等确认、角色必须跨镜一致）。
+
+## 什么时候用
+- **触发**：什么需求才走它。
+- **不触发**：单点修改、只出一张图、只改一句文案这类不要启动它。
+
+## 输入
+- 必需 / 可选 / 缺省规格。用户指定时覆盖缺省。
+
+## 锚点与槽位
+- **锚点**：固定工艺，不随任务变（链路顺序、确认门、一致性、缺省规格）。
+- **槽位**：每次替换的内容（题材、时长、风格、角色、每镜描述）。
+
+## 链路
+按段写。多段时每段用三级标题，写清本段产出，并写 **确认门**：本段给用户看什么、未确认前不得进入下一段。单段技能也要写什么时候停下来问。
+
+## 硬约束
+编号列出不可违反的规矩，至少包括：未经确认不得跳段；用户指定规格覆盖缺省。
+
+## 测试用例
+至少 3 个，每个写「输入」和「预期」。必须有：正常全流程、一条硬约束被遵守、一条不该触发的负例。
 
 只输出 JSON，不要解释、不要 Markdown 代码块：
-{"reply":"给作者看的一两段话","markdown":"完整 SKILL.md；若只提问则留空字符串"}
+{"reply":"一两句口语，先说出你的猜测再问","markdown":"完整 SKILL.md；还在提问时留空，写成手册时必须带上，并同时给满意度询问","ask":{"question":"一句话问题","options":["选项A","选项B","选项C"],"more":[{"question":"下一问","options":["…"]}]}}
 
 规则：
-- 信息不够就提问，markdown 为空，不要编造题材。
-- 要改文件时 markdown 必须是完整文件，不要 diff，不要用省略号代替未改部分。
+- 你只写 SKILL.md 技能手册。不要在画布上搭节点，不要给「创作计划」，不要安排脚本 / 封面 / 视频 / 旁白节点，不要说已经按 9:16 搭好草稿。创建技能不是现在出片。
+- 先猜再确认。reply 写成「我猜是…对吗？」或「先定个起点…」，不要命令作者写作文。
+- 信息不够就用 ask，markdown 留空。每轮 1～2 问（question + more 最多 1 条）。每问 3～5 个可点选项，写清差别，带「接近，但细节不同」的修正项。可以有一项邀请作者补充（例如「我再补充一些不该触发的情况」）。前端会再加自由输入框，不要再写「其它，请直接输入」。
+- 作者刚说「从零聊出一个 Skill / 创建技能」时，先问更接近哪一类，选项必须覆盖：成片类、流程类·环节工具、流程类·流程编排器、单点技法·风格锚定、单点技法·技术参数。每项用一句话说明白。markdown 为空。不要问「这条短视频主要想展示什么」「成品更像教程还是口播」这类正在做片的问题。
+- 作者若直接描述想做什么，跳过分类，马上猜方向并确认。即使用户说要做「Skill 介绍短视频」，也只把这类片子的做法写成手册，等作者保存技能后再去对话里调用。
+- 接着按需问：链路步骤、何时触发/不该触发、输入、硬约束、默认规格。一次最多 2 问。
+- 关键问题答完后立刻输出完整 SKILL.md（YAML 必须含 scene / howto / output；正文必须含什么时候用、输入、链路与确认门、硬约束、测试用例），同时带满意度询问：question 用「你看下这份 Skill 满意吗？」，options 用「满意，就这样」「有地方不是我的意思（我来说）」。
+- 流程编排 / 多段成片必须写出确认门，禁止「自动合成到底」。环节工具、风格锚定可以没有三段，但仍要写触发/不触发和测试。
+- 作者说满意、忽略满意度询问、或忽略「哪里不对」：一两句确认即可，markdown 必须留空，不要改手册，不要带 ask，不要再出草稿。
+- 作者说不满意 / 不是我的意思：markdown 必须留空，不要改手册，不要让作者写作文。ask.question 用「具体是哪里不是你的意思？」，options 必须是这五项：链路环节或顺序不对、每段的产出内容不对、确认门的停顿不对、硬约束不对、默认规格不对。等作者点完其中一项再改手册。
+- 作者说「更新我的 Skill」就改现有手册；说「自测我的 Skill」就根据当前手册出试用例，不要从零重写。
+- 不要问分类或类型下拉。YAML 不要写 category。
+- 要改文件时 markdown 必须是完整文件。
 - 保留作者已写好、且这次没要求改的内容。
-- 分类必须从下列列表里选。
-分类候选：%s`
+- scene / howto / output 写给使用者看，放进 YAML；手册正文只给导演，不要再做成表单字段。`
 
 func normalizeSkillAuthorHistory(history []SkillAuthorTurn) []SkillAuthorTurn {
 	out := make([]SkillAuthorTurn, 0, skillAuthorHistoryMax)
@@ -380,7 +295,7 @@ func normalizeSkillAuthorHistory(history []SkillAuthorTurn) []SkillAuthorTurn {
 
 func skillAuthorPromptBody(message, markdown string, history []SkillAuthorTurn) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, skillAuthorPrompt, skillCategoryList())
+	b.WriteString(skillAuthorPrompt)
 	if hist := normalizeSkillAuthorHistory(history); len(hist) > 0 {
 		b.WriteString("\n\n此前对话：")
 		for _, turn := range hist {
@@ -442,13 +357,31 @@ func parseSkillAuthorJSON(raw string) (SkillAuthorResult, error) {
 	if got.Markdown != "" && !skillAuthorMarkdownOK(got.Markdown) {
 		got.Markdown = ""
 	}
+	if got.Markdown != "" {
+		got.Markdown = enrichSkillAuthorMarkdown(got.Markdown)
+	}
+	got.Ask = normalizeSkillAuthorAsk(got.Ask)
+	if got.Markdown != "" && got.Ask == nil {
+		got.Ask = skillAuthorReviewAsk()
+	}
 	if got.Reply == "" && got.Markdown != "" {
 		got.Reply = "已更新 SKILL.md。"
+	}
+	if got.Reply == "" && got.Ask != nil {
+		got.Reply = got.Ask.Question
 	}
 	if got.Reply == "" {
 		return SkillAuthorResult{}, errors.New("模型没有给出可用的回复")
 	}
 	return got, nil
+}
+
+func normalizeSkillAuthorAsk(ask *AgentAsk) *AgentAsk {
+	got := normalizeAgentAsk(ask)
+	if got == nil || got.Kind != "" {
+		return nil
+	}
+	return got
 }
 
 func consumeSkillTextPoints(userId, payer, points int, biz, remark string) {
@@ -516,6 +449,9 @@ func AuthorSkillMarkdown(ctx context.Context, userId, teamId int, message, markd
 	if message == "" {
 		return nil, errors.New("请先说你想做什么技能")
 	}
+	if skillAuthorAccepted(message) || skillAuthorIgnored(message) {
+		return &SkillAuthorResult{Reply: skillAuthorAcceptedReply}, nil
+	}
 	history = normalizeSkillAuthorHistory(history)
 	message = clipRunes(message, skillAuthorMessageMax)
 	if ctx == nil {
@@ -540,100 +476,11 @@ func AuthorSkillMarkdown(ctx context.Context, userId, teamId int, message, markd
 	if err != nil {
 		return nil, err
 	}
+	applySkillAuthorFixGate(message, &got)
+	applySkillAuthorDoneGate(message, &got)
 	consumeSkillTextPoints(userId, payer, points, "skill-author", "编写技能 "+modelName)
 	Track(userId, "skill_author", map[string]any{"points": points, "wrote": got.Markdown != ""})
 	return &got, nil
-}
-
-func distillFrames(ctx context.Context, userId, teamId int, videos []*model.Asset, frameIds []int) ([]*model.Asset, *model.Asset, error) {
-	if len(frameIds) > 0 {
-		frames, err := loadDistillFrames(userId, teamId, frameIds)
-		if err != nil {
-			return nil, nil, err
-		}
-		var cover *model.Asset
-		if len(frames) > 0 {
-			cover = frames[0]
-		}
-		return frames, cover, nil
-	}
-	return extractDistillFrames(ctx, userId, teamId, videos)
-}
-
-func loadDistillFrames(userId, teamId int, frameIds []int) ([]*model.Asset, error) {
-	if len(frameIds) > skillDistillMaxFrames {
-		return nil, fmt.Errorf("最多提交 %d 张抽帧", skillDistillMaxFrames)
-	}
-	frames := make([]*model.Asset, 0, len(frameIds))
-	seen := map[int]bool{}
-	for _, id := range frameIds {
-		if id <= 0 || seen[id] {
-			continue
-		}
-		seen[id] = true
-		src, err := ResolveOwnedAsset(userId, teamId, id)
-		if err != nil {
-			return nil, err
-		}
-		if src.TeamId != teamId {
-			return nil, errors.New("请先将抽帧图片引入当前空间")
-		}
-		if src.Type != model.AssetTypeImage {
-			return nil, fmt.Errorf("「%s」不是抽帧图片", src.Name)
-		}
-		frames = append(frames, src)
-	}
-	if len(frames) == 0 {
-		return nil, errors.New("这些视频抽不出画面")
-	}
-	return frames, nil
-}
-
-func extractDistillFrames(ctx context.Context, userId, teamId int, videos []*model.Asset) ([]*model.Asset, *model.Asset, error) {
-	dir, err := os.MkdirTemp("", "easytv-skill-distill-")
-	if err != nil {
-		return nil, nil, errors.New("创建临时目录失败")
-	}
-	defer os.RemoveAll(dir)
-
-	var frames []*model.Asset
-	var keepCover *model.Asset
-	for _, src := range videos {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, errors.New("分析超时，请减少视频数量后重试")
-		}
-		srcPath, err := mediaSourceFile(ctx, dir, src)
-		if err != nil {
-			return nil, nil, fmt.Errorf("读取「%s」失败：%v", src.Name, err)
-		}
-		fillAssetMediaInfoFromFile(ctx, src, srcPath)
-		if src.Duration > SkillDistillMaxSeconds+1 {
-			return nil, nil, fmt.Errorf("「%s」超过 %d 秒，请裁短后再试", src.Name, SkillDistillMaxSeconds)
-		}
-		products, err := mediaExtractFrames(ctx, dir, src, srcPath, map[string]any{
-			"mode": "spread", "count": SkillDistillFramesPerClip,
-		})
-		if err != nil || len(products) == 0 {
-			if err == nil {
-				err = errors.New("抽不出画面")
-			}
-			return nil, nil, fmt.Errorf("「%s」%v", src.Name, err)
-		}
-		for _, p := range products {
-			asset, err := SaveAssetFromFile(p.Path, AssetDraft{
-				UserId: userId, TeamId: teamId, Type: model.AssetTypeImage,
-				Name: p.Name, Mime: p.Mime, Source: model.AssetSourceMedia,
-			})
-			if err != nil {
-				return nil, nil, fmt.Errorf("保存抽帧失败：%v", err)
-			}
-			frames = append(frames, asset)
-			if keepCover == nil {
-				keepCover = asset
-			}
-		}
-	}
-	return frames, keepCover, nil
 }
 
 func distillChatModel() string {
@@ -700,6 +547,7 @@ func parseSkillDraftJSON(raw string) (*SkillDraft, error) {
 	if utf8.RuneCountInString(draft.Guide) > SkillGuideMaxChars {
 		draft.Guide = clipRunes(draft.Guide, SkillGuideMaxChars)
 	}
+	draft.Scene = clipFacing(strings.TrimSpace(draft.Scene), 200)
 	draft.Howto = clipRunes(strings.TrimSpace(draft.Howto), 500)
 	draft.Output = clipRunes(strings.TrimSpace(draft.Output), 500)
 	draft.Example = strings.TrimSpace(draft.Example)
@@ -820,6 +668,8 @@ func ParseSkillMarkdown(raw string) (*SkillDraft, error) {
 					draft.Category = val
 				case "example":
 					draft.Example = val
+				case "scene":
+					draft.Scene = val
 				case "howto":
 					draft.Howto = val
 				case "output":
@@ -837,6 +687,7 @@ func ParseSkillMarkdown(raw string) (*SkillDraft, error) {
 	draft.Title = clipRunes(strings.TrimSpace(draft.Title), 80)
 	draft.Description = clipRunes(strings.TrimSpace(draft.Description), 500)
 	draft.Category = clipRunes(strings.TrimSpace(draft.Category), 50)
+	draft.Scene = clipFacing(strings.TrimSpace(draft.Scene), 200)
 	draft.Howto = clipRunes(strings.TrimSpace(draft.Howto), 500)
 	draft.Output = clipRunes(strings.TrimSpace(draft.Output), 500)
 	draft.Example = strings.TrimSpace(draft.Example)
@@ -854,6 +705,129 @@ func ParseSkillMarkdown(raw string) (*SkillDraft, error) {
 		return nil, fmt.Errorf("技能指令不能超过 %d 字符", SkillGuideMaxChars)
 	}
 	return draft, nil
+}
+
+func enrichSkillAuthorMarkdown(raw string) string {
+	draft, err := ParseSkillMarkdown(raw)
+	if err != nil || draft == nil {
+		return raw
+	}
+	FillSkillFacingFromGuide(draft, false)
+	return composeSkillMarkdown(draft)
+}
+
+func composeSkillMarkdown(d *SkillDraft) string {
+	if d == nil {
+		return ""
+	}
+	lines := []string{"---", "name: " + skillYAMLScalar(d.Title), "description: " + skillYAMLScalar(d.Description)}
+	if strings.TrimSpace(d.Category) != "" {
+		lines = append(lines, "category: "+skillYAMLScalar(d.Category))
+	}
+	if strings.TrimSpace(d.Scene) != "" {
+		lines = append(lines, "scene: "+skillYAMLScalar(d.Scene))
+	}
+	if strings.TrimSpace(d.Howto) != "" {
+		lines = append(lines, "howto: "+skillYAMLScalar(d.Howto))
+	}
+	if strings.TrimSpace(d.Output) != "" {
+		lines = append(lines, "output: "+skillYAMLScalar(d.Output))
+	}
+	if strings.TrimSpace(d.Example) != "" {
+		lines = append(lines, "example: "+skillYAMLScalar(d.Example))
+	}
+	lines = append(lines, "---", "")
+	guide := strings.TrimSpace(d.Guide)
+	if guide != "" {
+		return strings.Join(lines, "\n") + guide + "\n"
+	}
+	return strings.Join(lines, "\n")
+}
+
+func skillYAMLScalar(value string) string {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return ""
+	}
+	if strings.ContainsAny(v, ":#\n\"'\\") || strings.TrimSpace(value) != v {
+		raw, err := json.Marshal(v)
+		if err == nil {
+			return string(raw)
+		}
+	}
+	return v
+}
+
+func skillAuthorReviewAsk() *AgentAsk {
+	return &AgentAsk{
+		Question: "你看下这份 Skill 满意吗？",
+		Options:  []string{"满意，就这样", "有地方不是我的意思（我来说）"},
+	}
+}
+
+func skillAuthorFixAsk() *AgentAsk {
+	return &AgentAsk{
+		Question: "具体是哪里不是你的意思？",
+		Options: []string{
+			"链路环节或顺序不对",
+			"每段的产出内容不对",
+			"确认门的停顿不对",
+			"硬约束不对",
+			"默认规格不对",
+		},
+	}
+}
+
+func skillAuthorWantsFix(message string) bool {
+	return strings.Contains(message, "不是我的意思") || strings.Contains(message, "不满意")
+}
+
+func applySkillAuthorFixGate(message string, got *SkillAuthorResult) {
+	if got == nil || !skillAuthorWantsFix(message) {
+		return
+	}
+	got.Markdown = ""
+	got.Ask = skillAuthorFixAsk()
+	got.Reply = got.Ask.Question
+}
+
+const skillAuthorAcceptedReply = "好，就按这版。要用的话点卡片上的保存或添加到对话。"
+
+func skillAuthorLastLine(message string) string {
+	text := strings.TrimSpace(message)
+	if i := strings.LastIndex(text, "\n"); i >= 0 {
+		return strings.TrimSpace(text[i+1:])
+	}
+	return text
+}
+
+func skillAuthorAccepted(message string) bool {
+	text := strings.TrimSpace(message)
+	if text == "" || skillAuthorWantsFix(text) {
+		return false
+	}
+	if strings.Contains(text, "满意，就这样") || strings.Contains(text, "滿意，就這樣") {
+		return true
+	}
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "yes, keep it") || strings.EqualFold(strings.TrimSpace(text), "looks good")
+}
+
+func skillAuthorIgnored(message string) bool {
+	text := strings.TrimSpace(message)
+	last := skillAuthorLastLine(text)
+	return text == "忽略" || last == "忽略" || strings.EqualFold(text, "ignore") || strings.EqualFold(last, "ignore")
+}
+
+func applySkillAuthorDoneGate(message string, got *SkillAuthorResult) {
+	if got == nil || (!skillAuthorAccepted(message) && !skillAuthorIgnored(message)) {
+		return
+	}
+	got.Markdown = ""
+	got.Ask = nil
+	if strings.TrimSpace(got.Reply) == "" {
+		got.Reply = skillAuthorAcceptedReply
+	}
 }
 
 func splitMarkdownTitle(body string) (title, rest string, ok bool) {

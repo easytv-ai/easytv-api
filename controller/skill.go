@@ -403,23 +403,6 @@ func CreateMySkill(c *gin.Context) {
 	common.ApiSuccess(c, s)
 }
 
-// DistillMySkill 从参考视频蒸馏技能草稿（POST /user/skill/distill）。
-// 不落库；前端拿到预填后再走 POST /user/skill 保存。
-func DistillMySkill(c *gin.Context) {
-	var req struct {
-		AssetIds []int `json:"asset_ids"`
-		FrameIds []int `json:"frame_ids"`
-	}
-	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
-		common.ApiErrorMsg(c, "无效的参数")
-		return
-	}
-	userId, teamId := c.GetInt("id"), teamIdOf(c)
-	runAI(c, req, func(ctx context.Context) (any, error) {
-		return service.DistillSkillFromVideos(ctx, userId, teamId, req.AssetIds, req.FrameIds)
-	})
-}
-
 // ImportMySkill 从 SKILL.md / ZIP 导入技能草稿（POST /user/skill/import，multipart 字段 file）。
 func ImportMySkill(c *gin.Context) {
 	limit := int64(service.SkillImportMaxBytes + uploadFormOverhead)
@@ -463,7 +446,7 @@ func skillDraftFromFields(f map[string]any, cur *model.Skill) *service.SkillDraf
 	d := &service.SkillDraft{}
 	if cur != nil {
 		d.Title, d.Description, d.Category = cur.Title, cur.Description, cur.Category
-		d.Guide, d.Howto, d.Output, d.Example = cur.Guide, cur.Howto, cur.Output, cur.Example
+		d.Guide, d.Scene, d.Howto, d.Output, d.Example = cur.Guide, cur.Scene, cur.Howto, cur.Output, cur.Example
 	}
 	overlay := func(k string, dst *string) {
 		if v, ok := f[k].(string); ok {
@@ -474,6 +457,7 @@ func skillDraftFromFields(f map[string]any, cur *model.Skill) *service.SkillDraf
 	overlay("description", &d.Description)
 	overlay("category", &d.Category)
 	overlay("guide", &d.Guide)
+	overlay("scene", &d.Scene)
 	overlay("howto", &d.Howto)
 	overlay("output", &d.Output)
 	overlay("example", &d.Example)
@@ -484,9 +468,9 @@ func writeInferredUserFacing(f map[string]any, cur *model.Skill, d *service.Skil
 	if d == nil {
 		return
 	}
-	curDesc, curHowto, curOut, curEx := "", "", "", ""
+	curDesc, curScene, curHowto, curOut, curEx := "", "", "", "", ""
 	if cur != nil {
-		curDesc, curHowto, curOut, curEx = cur.Description, cur.Howto, cur.Output, cur.Example
+		curDesc, curScene, curHowto, curOut, curEx = cur.Description, cur.Scene, cur.Howto, cur.Output, cur.Example
 	}
 	setIfEmpty := func(key, got, current string) {
 		if strings.TrimSpace(got) == "" {
@@ -501,6 +485,7 @@ func writeInferredUserFacing(f map[string]any, cur *model.Skill, d *service.Skil
 		f[key] = got
 	}
 	setIfEmpty("description", d.Description, curDesc)
+	setIfEmpty("scene", d.Scene, curScene)
 	setIfEmpty("howto", d.Howto, curHowto)
 	setIfEmpty("output", d.Output, curOut)
 	setIfEmpty("example", d.Example, curEx)
@@ -508,9 +493,9 @@ func writeInferredUserFacing(f map[string]any, cur *model.Skill, d *service.Skil
 
 func applyInferredUserFacing(c *gin.Context, f map[string]any, current *model.Skill) {
 	draft := skillDraftFromFields(f, current)
+	service.FillSkillFacingFromGuide(draft, false)
 	if err := service.FillSkillUserFacing(c.Request.Context(), c.GetInt("id"), teamIdOf(c), draft, false); err != nil {
 		common.SysError("skill save infer: " + err.Error())
-		return
 	}
 	writeInferredUserFacing(f, current, draft)
 }
@@ -522,6 +507,7 @@ func InferMySkill(c *gin.Context) {
 		Description string `json:"description"`
 		Category    string `json:"category"`
 		Guide       string `json:"guide"`
+		Scene       string `json:"scene"`
 		Howto       string `json:"howto"`
 		Output      string `json:"output"`
 		Example     string `json:"example"`
@@ -538,7 +524,7 @@ func InferMySkill(c *gin.Context) {
 	userId, teamId := c.GetInt("id"), teamIdOf(c)
 	draft := &service.SkillDraft{
 		Title: req.Title, Description: req.Description, Category: req.Category,
-		Guide: req.Guide, Howto: req.Howto, Output: req.Output, Example: req.Example,
+		Guide: req.Guide, Scene: req.Scene, Howto: req.Howto, Output: req.Output, Example: req.Example,
 	}
 	runAI(c, req, func(ctx context.Context) (any, error) {
 		if err := service.FillSkillUserFacing(ctx, userId, teamId, draft, overwrite); err != nil {

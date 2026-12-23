@@ -235,17 +235,17 @@ func normalizeAgentAsk(ask *AgentAsk) *AgentAsk {
 	if ask == nil {
 		return nil
 	}
-	q := clipRunes(strings.TrimSpace(ask.Question), 80)
+	q := clipRunes(strings.TrimSpace(ask.Question), 160)
 	if q == "" {
 		return nil
 	}
 	if ask.Kind == "image" || ask.Kind == "video" {
 		return &AgentAsk{Kind: ask.Kind, Question: q, Options: []string{}}
 	}
-	opts := make([]string, 0, 4)
+	opts := make([]string, 0, 6)
 	seen := map[string]struct{}{}
 	for _, item := range ask.Options {
-		text := clipRunes(strings.TrimSpace(item), 80)
+		text := clipRunes(strings.TrimSpace(item), 100)
 		if text == "" || strings.HasPrefix(text, "其它") || strings.HasPrefix(text, "其他") {
 			continue
 		}
@@ -254,7 +254,7 @@ func normalizeAgentAsk(ask *AgentAsk) *AgentAsk {
 		}
 		seen[text] = struct{}{}
 		opts = append(opts, text)
-		if len(opts) == 4 {
+		if len(opts) == 6 {
 			break
 		}
 	}

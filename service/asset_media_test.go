@@ -116,6 +116,16 @@ func TestSkillReviewRetainsSubmittedCover(t *testing.T) {
 	}
 }
 
+func TestValidateSkillSubmissionVideoCover(t *testing.T) {
+	m := mediaMockDB(t)
+	s := model.Skill{Id: 1, UserId: 7, VideoAssetId: 10, VideoUrl: "/upload/v.mp4"}
+	m.ExpectQuery("SELECT .*FROM .asset. WHERE .*BINARY url = .*id = .*LIMIT").WithArgs("video", s.VideoUrl, 10).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id"}).AddRow(10, 7))
+	if err := ValidateSkillSubmission(&s, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSkillReviewReusesOnlyPublishedMedia(t *testing.T) {
 	m := mediaMockDB(t)
 	live := model.Skill{Id: 3, UserId: 7, CoverAssetId: 9, CoverUrl: "/upload/c.png", VideoUrl: "/upload/v.mp4", Status: 1, ReviewStatus: 2}

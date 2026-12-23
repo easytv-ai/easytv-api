@@ -42,7 +42,7 @@ func SubmitMySkill(c *gin.Context) {
 		common.ApiErrorMsg(c, "上架前请填写标题和技能指令")
 		return
 	}
-	if strings.TrimSpace(s.CoverUrl) == "" {
+	if strings.TrimSpace(s.CoverUrl) == "" && strings.TrimSpace(s.VideoUrl) == "" {
 		common.ApiErrorMsg(c, "上架前请上传封面")
 		return
 	}
@@ -205,7 +205,7 @@ func AdminReviewSkill(c *gin.Context) {
 	title, content := "", ""
 	switch req.Action {
 	case "approve":
-		if strings.TrimSpace(s.Title) == "" || strings.TrimSpace(s.CoverUrl) == "" ||
+		if strings.TrimSpace(s.Title) == "" || (strings.TrimSpace(s.CoverUrl) == "" && strings.TrimSpace(s.VideoUrl) == "") ||
 			(strings.TrimSpace(s.Guide) == "" && strings.TrimSpace(s.Prompt) == "") {
 			common.ApiErrorMsg(c, "技能内容不完整，请驳回并请作者重新提交")
 			return

@@ -52,7 +52,7 @@ func ValidateSkillMedia(s *model.Skill) error {
 
 // 送审时只允许复用同一技能当前线上版的原绑定，不能借旧版本引入新的回收站素材。
 func ValidateSkillSubmission(s, live *model.Skill) error {
-	if s == nil || strings.TrimSpace(s.CoverUrl) == "" {
+	if s == nil || (strings.TrimSpace(s.CoverUrl) == "" && strings.TrimSpace(s.VideoUrl) == "") {
 		return errors.New("上架前请上传封面")
 	}
 	type media struct {

@@ -194,6 +194,113 @@ var sceneByTag = map[string]string{
 	"发现":    "从一张图扩写成短片",
 }
 
+type skillFacing struct {
+	scene, howto, output string
+}
+
+// 官方技能给使用者看的三栏：使用场景 / 如何使用 / 输出结果。
+var skillFacingBySlug = map[string]skillFacing{
+	"/viral-remake": {
+		"看到一条爆款视频，想按同样节奏和结构复刻成自己的片子",
+		"准备一条参考视频，或口述它的钩子、段落和结尾；说明要换成的主体、产品和投放平台",
+		"原片结构拆解，以及按同样节奏写好的新分镜表（时间、景别、画面、口播）",
+	},
+	"/cinema-lens": {
+		"只有一句场景描述，需要拆成可拍摄的专业电影镜头",
+		"用一句话描述场景；可选片长、画幅和情绪基调（默认 15 秒、16:9、电影感）",
+		"4 到 8 条镜头表（景别、机位、运动、光线），以及可直接生成的画面提示词",
+	},
+	"/storyboard-script": {
+		"要做剧情片、预告片或概念片的专业分镜，而不是单张海报或带货口播",
+		"说明时长、画幅，以及故事的一句话梗概",
+		"导演意图书 + 分镜表（镜号、景别、画面、运镜、台词或旁白、声音、时长）",
+	},
+	"/female-short-drama": {
+		"做情感、逆袭、甜宠或豪门类竖屏短剧",
+		"定好总集数、单集秒数、人物关系，以及第几秒抛第一个钩子",
+		"人物小传、分集钩子，以及每集「镜号 | 画面 | 台词 | 时长」分镜",
+	},
+	"/cinematic-still": {
+		"用一句话出一张或一组电影感静帧",
+		"说清主体和大白话描述；可选画幅和风格倾向（默认 16:9）",
+		"一条电影级画面提示词（光、色彩、镜头、材质）+ 负向约束，必要时附 2 个可替换风格",
+	},
+	"/story-tvc": {
+		"为商品、品牌或服务做一条有情节的广告片，而不是功能罗列或转台",
+		"准备品牌、一个核心卖点、时长、投放画幅，以及必须露出的包装或口号",
+		"两个故事方向供选择，以及「时间轴 | 画面 | 声音 | 品牌元素」脚本",
+	},
+	"/casting": {
+		"已经有角色或剧本，要定人脸和造型",
+		"给出角色年龄、气质、身份和不能出现的特征；没有剧本就用三句话描述这个人",
+		"3 个候选人说明，以及选定后可全片复用的定妆外形提示词",
+	},
+	"/micro-expression": {
+		"人物脸僵、情绪不准，需要把情绪落到脸上能拍到的细节",
+		"说明这个镜头要的情绪，以及它在全片里的位置（压抑、爆发、余韵）",
+		"表演说明（眉眼嘴角、呼吸、视线、停顿）+ 可直接生成的画面提示词",
+	},
+	"/pop-mv": {
+		"做流行、电子、R&B 或嘻哈的音乐视频",
+		"提供歌曲时长或 BPM、有没有歌词，以及要表演向还是叙事向",
+		"按前奏/主歌/副歌/间奏/尾奏分段的 MV 分镜，副歌带记忆点画面和卡点秒数",
+	},
+	"/commerce-drama": {
+		"有商品图或商品名，要一条能看完的带货小剧情",
+		"确认商品、一个卖点、单条时长（默认 15 秒）和要几条",
+		"「镜号 | 画面 | 台词 | 时长」分镜，按矛盾出现→商品解决→结果反转结构",
+	},
+	"/ad-styles": {
+		"已有产品卖点，要多条风格不同的短广告",
+		"说明产品、一个卖点、时长（默认 15 秒、9:16）",
+		"先给 3 个最贴的营销风格供挑选，选定后写出「钩子→证明→行动」分镜",
+	},
+	"/product-flight": {
+		"有一张产品图，希望产品出现在有运动感的电影镜头里",
+		"上传产品图，并说明要飞、要跟车还是要漂浮（默认平稳前推）",
+		"一条 5 到 8 秒镜头（起幅、运动、入画、落幅）及与参考图外观一致的画面提示词",
+	},
+	"/beauty-still": {
+		"护肤品、彩妆或瓶身需要高级棚拍静物",
+		"说明品类、瓶身材质，以及要冷调棚拍还是暖调皮肤场景",
+		"一条主画面 + 两个备选光线（背景、光位、反射、质感、构图留白）",
+	},
+	"/film-within-film": {
+		"想先用电影镜头展示商品，再拉开揭示真实使用场景",
+		"上传商品或穿搭图，确认商品和画幅（默认 15 秒、9:16）",
+		"前 8 秒电影感 + 后 7 秒揭晓的两段提示词，并写明切点秒数",
+	},
+	"/selling-point-video": {
+		"要把一个功能或卖点讲成可拍摄的电商视频",
+		"只准备一个卖点；给了一串时会先帮你选出镜头最能证明的那个",
+		"15 秒结构（问题 3 秒 / 卖点被看见 8 秒 / 结果 4 秒），口播与画面逐句对齐",
+	},
+	"/daily-outfit": {
+		"有服装、鞋或整套穿搭图，要做约 15 秒的博主穿搭视频",
+		"提供穿搭图，说明是街拍还是室内试穿（默认街拍、9:16、15 秒）",
+		"全身入镜→单件特写→走动→结尾定格的方案，口播只讲版型、场合和搭配",
+	},
+}
+
+func facingFor(s skill) (scene, howto, output string) {
+	f := skillFacingBySlug[s.slug]
+	scene, howto, output = f.scene, f.howto, f.output
+	if scene == "" {
+		scene = sceneByTag[s.tag]
+	}
+	ds, dh, do := service.DeriveSkillFacing(s.title, s.desc, s.tag, s.guide)
+	if scene == "" {
+		scene = ds
+	}
+	if howto == "" {
+		howto = dh
+	}
+	if output == "" {
+		output = do
+	}
+	return
+}
+
 func main() {
 	envFile := flag.String("env-file", "", "环境变量文件路径（默认 .env）")
 	flag.Parse()
@@ -325,6 +432,7 @@ func seedSkills() {
 		fmt.Printf("skills: cleared %d official\n", len(officialIds))
 	}
 	created := 0
+	refreshed := 0
 	for i, s := range skills {
 		cover := skillCovers[s.slug]
 		if cover == "" {
@@ -334,11 +442,30 @@ func seedSkills() {
 			model.DB.Model(&model.Skill{}).Where("user_id = 0 AND slug = ?", s.slug).
 				Updates(map[string]any{"cover_url": cover, "video_url": ""})
 		}
-		var count int64
-		// 只看官方技能：用户自建了同名技能不该挡住官方这条
-		model.DB.Unscoped().Model(&model.Skill{}).Where("user_id = 0 AND title = ?", s.title).Count(&count)
-		if count > 0 {
+		scene, howto, output := facingFor(s)
+		var existing model.Skill
+		err := model.DB.Unscoped().Where("user_id = 0 AND title = ?", s.title).First(&existing).Error
+		if err == nil {
+			updates := map[string]any{}
+			if scene != "" && existing.Scene != scene {
+				updates["scene"] = scene
+			}
+			if howto != "" && existing.Howto != howto {
+				updates["howto"] = howto
+			}
+			if output != "" && existing.Output != output {
+				updates["output"] = output
+			}
+			if len(updates) > 0 {
+				if err := model.DB.Model(&existing).Updates(updates).Error; err != nil {
+					panic(err)
+				}
+				refreshed++
+			}
 			continue
+		}
+		if err != gorm.ErrRecordNotFound {
+			panic(err)
 		}
 		uses := parseUses(s.uses)
 		sk := &model.Skill{
@@ -349,7 +476,9 @@ func seedSkills() {
 			Category:     s.tag,
 			CoverUrl:     cover,
 			VideoUrl:     "",
-			Scene:        sceneByTag[s.tag],
+			Scene:        scene,
+			Howto:        howto,
+			Output:       output,
 			Prompt:       "",
 			Guide:        s.guide,
 			Uses:         uses,
@@ -363,7 +492,47 @@ func seedSkills() {
 		}
 		created++
 	}
-	fmt.Printf("skills: +%d (total %d)\n", created, len(skills))
+	fmt.Printf("skills: +%d refreshed %d (catalog %d)\n", created, refreshed, len(skills))
+	backfillSkillFacing()
+}
+
+func backfillSkillFacing() {
+	catalog := map[string]bool{}
+	for _, s := range skills {
+		if s.slug != "" {
+			catalog[s.slug] = true
+		}
+		catalog[s.title] = true
+	}
+	var list []*model.Skill
+	if err := model.DB.Find(&list).Error; err != nil {
+		panic(err)
+	}
+	n := 0
+	for _, s := range list {
+		if catalog[s.Slug] || catalog[s.Title] {
+			continue
+		}
+		scene, howto, output := service.DeriveSkillFacing(s.Title, s.Description, s.Category, s.Guide)
+		updates := map[string]any{}
+		if scene != "" && s.Scene != scene {
+			updates["scene"] = scene
+		}
+		if howto != "" && s.Howto != howto {
+			updates["howto"] = howto
+		}
+		if output != "" && s.Output != output {
+			updates["output"] = output
+		}
+		if len(updates) == 0 {
+			continue
+		}
+		if err := model.DB.Model(s).Updates(updates).Error; err != nil {
+			panic(err)
+		}
+		n++
+	}
+	fmt.Printf("skills facing backfill: %d / %d\n", n, len(list))
 }
 
 func seedProject(userId int) {

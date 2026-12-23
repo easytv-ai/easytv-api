@@ -9,7 +9,7 @@ import (
 )
 
 func TestParseSkillMarkdownFrontmatter(t *testing.T) {
-	raw := "---\nname: 商品开箱\ndescription: 根据商品图做开箱短片\ncategory: 电商\nexample: 帮我把 [[商品:这件外套]] 做成开箱\nhowto: 准备一张商品图\noutput: 15 秒开箱片\n---\n\n先确认商品再分镜。"
+	raw := "---\nname: 商品开箱\ndescription: 根据商品图做开箱短片\ncategory: 电商\nexample: 帮我把 [[商品:这件外套]] 做成开箱\nscene: 有商品图要做开箱短片时\nhowto: 准备一张商品图\noutput: 15 秒开箱片\n---\n\n先确认商品再分镜。"
 	draft, err := ParseSkillMarkdown(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -26,8 +26,8 @@ func TestParseSkillMarkdownFrontmatter(t *testing.T) {
 	if draft.Example != "帮我把 [[商品:这件外套]] 做成开箱" {
 		t.Fatalf("example=%q", draft.Example)
 	}
-	if draft.Howto != "准备一张商品图" || draft.Output != "15 秒开箱片" {
-		t.Fatalf("howto/output=%q/%q", draft.Howto, draft.Output)
+	if draft.Scene != "有商品图要做开箱短片时" || draft.Howto != "准备一张商品图" || draft.Output != "15 秒开箱片" {
+		t.Fatalf("scene/howto/output=%q/%q/%q", draft.Scene, draft.Howto, draft.Output)
 	}
 }
 
@@ -110,7 +110,7 @@ func TestParseSkillDraftJSONExample(t *testing.T) {
 }
 
 func TestSkillNeedsUserFacing(t *testing.T) {
-	full := &SkillDraft{Description: "拆封", Howto: "商品图", Output: "短片", Example: "帮我开箱"}
+	full := &SkillDraft{Description: "拆封", Scene: "开箱", Howto: "商品图", Output: "短片", Example: "帮我开箱"}
 	if skillNeedsUserFacing(full) {
 		t.Fatal("齐了就不用抽")
 	}
@@ -164,6 +164,12 @@ func TestParseSkillAuthorJSONWritesMarkdown(t *testing.T) {
 	if draft.Title != "商品开箱" || !strings.Contains(draft.Guide, "分镜") {
 		t.Fatalf("markdown draft=%+v", draft)
 	}
+	if draft.Scene == "" || draft.Howto == "" || draft.Output == "" {
+		t.Fatalf("使用场景应已补上：%+v", draft)
+	}
+	if got.Ask == nil || !strings.Contains(got.Ask.Question, "满意") {
+		t.Fatalf("写成手册后应询问是否满意：%+v", got.Ask)
+	}
 }
 
 func TestParseSkillAuthorJSONDropsBrokenMarkdown(t *testing.T) {
@@ -209,6 +215,92 @@ func TestParseSkillAuthorJSONEmptyReplyWithMarkdown(t *testing.T) {
 	}
 	if got.Reply != "已更新 SKILL.md。" {
 		t.Fatalf("reply=%q", got.Reply)
+	}
+}
+
+func TestParseSkillAuthorJSONKeepsClickableAsk(t *testing.T) {
+	got, err := parseSkillAuthorJSON(`{"reply":"先选一项","markdown":"","ask":{"question":"给谁用？","options":["电商卖家","短剧创作者","自媒体"],"more":[{"question":"产出什么？","options":["成片视频","分镜脚本"]}]}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Ask == nil || got.Ask.Question != "给谁用？" || len(got.Ask.Options) != 3 || len(got.Ask.More) != 1 {
+		t.Fatalf("ask=%+v", got.Ask)
+	}
+}
+
+func TestParseSkillAuthorJSONKeepsAskWhenWritingMarkdown(t *testing.T) {
+	got, err := parseSkillAuthorJSON(`{"reply":"写好了","markdown":"---\nname: 开箱\n---\n\n先拍手。","ask":{"question":"你看下这份 Skill 满意吗？","options":["满意，就这样","有地方不是我的意思"]}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Markdown == "" || got.Ask == nil || got.Ask.Question != "你看下这份 Skill 满意吗？" {
+		t.Fatalf("markdown 写好后仍应带满意度询问：%+v", got)
+	}
+}
+
+func TestApplySkillAuthorDoneGate(t *testing.T) {
+	got := SkillAuthorResult{
+		Reply:    "又写了一版",
+		Markdown: "---\nname: 开箱\n---\n\n先拍手。",
+		Ask:      &AgentAsk{Question: "你看下这份 Skill 满意吗？", Options: []string{"满意，就这样", "有地方不是我的意思（我来说）"}},
+	}
+	applySkillAuthorDoneGate("满意，就这样", &got)
+	if got.Markdown != "" || got.Ask != nil {
+		t.Fatalf("满意后不应再改手册或追问：%+v", got)
+	}
+	again := SkillAuthorResult{Markdown: "---\nname: 开箱\n---\n\n先拍手。", Ask: skillAuthorReviewAsk()}
+	applySkillAuthorDoneGate("忽略", &again)
+	if again.Markdown != "" || again.Ask != nil {
+		t.Fatalf("忽略确认后不应再出卡片：%+v", again)
+	}
+	prefixed := SkillAuthorResult{Markdown: "---\nname: 开箱\n---\n\n先拍手。", Ask: skillAuthorReviewAsk()}
+	applySkillAuthorDoneGate("你看下这份 Skill 满意吗？ 满意，就这样", &prefixed)
+	if prefixed.Markdown != "" || prefixed.Ask != nil {
+		t.Fatalf("带问题前缀的满意也不应再出卡片：%+v", prefixed)
+	}
+}
+
+func TestAuthorSkillMarkdownSettledSkipsModel(t *testing.T) {
+	got, err := AuthorSkillMarkdown(nil, 1, 0, "满意，就这样", "---\nname: 开箱\n---\n", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Markdown != "" || got.Ask != nil || got.Reply == "" {
+		t.Fatalf("满意应直接收口，不写手册：%+v", got)
+	}
+	again, err := AuthorSkillMarkdown(nil, 1, 0, "忽略", "---\nname: 开箱\n---\n", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Markdown != "" || again.Ask != nil {
+		t.Fatalf("忽略应直接收口：%+v", again)
+	}
+}
+
+func TestApplySkillAuthorFixGate(t *testing.T) {
+	got := SkillAuthorResult{
+		Reply:     "你直接说说要改哪部分",
+		Markdown:  "---\nname: 开箱\n---\n\n先拍手。",
+		Ask:       &AgentAsk{Question: "随便说", Options: []string{"画面", "时长"}},
+	}
+	applySkillAuthorFixGate("有地方不是我的意思（我来说）", &got)
+	if got.Markdown != "" || got.Ask == nil || got.Ask.Question != "具体是哪里不是你的意思？" || len(got.Ask.Options) != 5 {
+		t.Fatalf("不满意时应改成可点选项：%+v", got)
+	}
+	keep := SkillAuthorResult{Reply: "写好了", Markdown: "---\nname: 开箱\n---\n\n先拍手。"}
+	applySkillAuthorFixGate("满意，就这样", &keep)
+	if keep.Markdown == "" {
+		t.Fatal("满意时不该清掉手册")
+	}
+}
+
+func TestSkillAuthorPromptAsksWithOptions(t *testing.T) {
+	body := skillAuthorPromptBody("从零聊出一个skill", "", nil)
+	if !strings.Contains(body, `"ask"`) || !strings.Contains(body, "先猜再确认") || !strings.Contains(body, "成片类") || !strings.Contains(body, "scene:") || !strings.Contains(body, "具体是哪里不是你的意思") || !strings.Contains(body, "确认门") || !strings.Contains(body, "测试用例") || !strings.Contains(body, "不要给「创作计划」") || !strings.Contains(body, "不要问「这条短视频主要想展示什么」") {
+		t.Fatalf("prompt missing interview rules:\n%s", body)
+	}
+	if strings.Contains(body, "给谁用、产出什么、时长画幅") {
+		t.Fatalf("prompt still forces old starter quizzes:\n%s", body)
 	}
 }
 

@@ -21,7 +21,7 @@
 
 ### 0.1 耗时 AI 操作（可选异步模式）
 
-以下 POST 支持查询参数 `operation_id`（16～64 位英文字母、数字、下划线或连字符）。不传时仍同步返回。支持的路径为 `/user/screenplay`、`/user/screenplay/:id/localize`、`/user/screenplay/:id/record`、`/user/subtitle/translate`、`/user/subject/describe`、`/user/subject/extract` 和 `/user/skill/distill`。
+以下 POST 支持查询参数 `operation_id`（16～64 位英文字母、数字、下划线或连字符）。不传时仍同步返回。支持的路径为 `/user/screenplay`、`/user/screenplay/:id/localize`、`/user/screenplay/:id/record`、`/user/subtitle/translate`、`/user/subject/describe` 和 `/user/subject/extract`。
 
 - 客户端为一次操作生成唯一编号。提交已受理或还在执行时返回 `{"success":true,"operation_id":"原编号"}`，不能据此当作已完成。校验失败时直接返回错误。
 - 通过 `GET /user/ai-operation/:key` 用原编号查询，沿用原账号、空间和鉴权。完成后返回与同步请求相同的响应包。未找到或已过期时返回 `success:false, code:ai_operation_missing`，查询暂不可用时返回 `code:ai_operation_unavailable`。
@@ -369,10 +369,9 @@
 | POST | `/user/comment/:id/report` | 举报评论 | `{ reason, content? }` |
 | GET | `/user/skill` | 我的私有 Skill | `keyword?` |
 | POST / PUT / DELETE | `/user/skill`、`/user/skill/:id` | 新建 / 修改 / 删除私有 Skill | `{ title, guide?, prompt?, description?, category?, cover_asset_id?, cover_url?, video_asset_id?, video_url?, scene?, howto?, output?, example?, example_assets?, canvas_id? }`。`example` 为试一试预填例句（可含 `[[槽名:默认值]]`），`example_assets` 为最多 5 张示例图。创建需填写 guide 或 prompt。简介 / 准备 / 产出 / 例句留空时，保存会按文本模型从 `guide` 抽出（已有内容不覆盖；抽不出仍保存）。`canvas_id` 把该画布（去敏后的 graph）存为模板，传 0 清除。待审或有线上版本时，编辑须明确传 `save_as_draft:true`，只保存为草稿。删除前须下架并撤销待审 |
-| POST | `/user/skill/distill` | 从 1–5 个参考视频蒸馏技能草稿（不落库） | `{ asset_ids, frame_ids? }`。`frame_ids` 为浏览器 ffmpeg 抽出的关键帧图片资产；有则服务端不再跑 ffmpeg。走看图模型，返回 `{ title, description, category, guide, howto?, output?, example?, cover_url?, video_url? }`，成功按文本模型扣积分 |
 | POST | `/user/skill/import` | 从 SKILL.md / ZIP 导入技能草稿（不落库） | multipart `file`，≤50MB；ZIP 须含 `SKILL.md`，返回 `{ title, description, category, guide, howto?, output?, example? }`（无封面 / 示例视频）；YAML 头可带 `example` / `howto` / `output`。缺省时按文本模型从 `guide` 抽出，成功扣积分；抽不出仍返回解析结果 |
 | POST | `/user/skill/infer` | 从技能指令抽出简介 / 准备 / 产出 / 试一试例句（不落库） | `{ title?, description?, category?, guide, howto?, output?, example?, overwrite? }`。`guide` 必填。默认 `overwrite=true`（覆盖已有例句）。走文本模型，返回与导入相同的草稿字段，成功扣积分 |
-| POST | `/user/skill/author` | 技能教练对话：写或改 SKILL.md（不落库） | `{ message, markdown?, history? }`。`message` 必填。`history` 为最近若干轮 `{ role, content }`（user / assistant）。走文本模型，返回 `{ reply, markdown? }`：`markdown` 有值时前端整份替换 SKILL.md，只提问时为空。成功扣积分 |
+| POST | `/user/skill/author` | 技能教练对话：写或改 SKILL.md（不落库） | `{ message, markdown?, history? }`。`message` 必填。`history` 为最近若干轮 `{ role, content }`（user / assistant）。走文本模型，返回 `{ reply, markdown?, ask? }`：`markdown` 有值时前端整份替换 SKILL.md；信息不够时 `ask` 为可点选项（`question` + `options` + 可选 `more`），此时 `markdown` 为空。成功扣积分 |
 | GET | `/user/skill/:id` | 我的 Skill 详情（含 `graph`），官方已上架技能也可读 | |
 | GET | `/user/skill/favorites` | 我的收藏 | `keyword? / category?` |
 | POST | `/user/skill/:id/favorite` | 收藏 / 取消收藏（切换） | 返回 `{ favorited, stars }` |
@@ -387,7 +386,7 @@
 - 清理筛选 `unassigned` 包含未关联项目及原项目已删除的素材，`archived` 只包含原项目已删除的素材，`unused` 限于 `unassigned` 范围，`unused_project` 限于活跃项目。后两项要求创建、最后解绑及取消收录距今均满 90 天。多个筛选取并集，按记录 ID 去重。预览字段包括 `id,name,type,source,size,created_at,filters,project_id,origin_project_name,project_state`，图片和视频另有 `url` 和可选的 `cover_url`。仍可恢复项目、已收录、有引用或无法核验的素材不进入候选列表。大小为记录字节数，文件释放须另行核验。
 - 默认或传 `source=library` 时只取主动收录的记录。可选 `category` 为 `character`、`scene`、`prop`、`style`、`video`、`audio`、`other`。团队共享同一团队空间中的收录结果。普通分类更新在行锁内校验旧值，重复提交相同结果幂等。取消收录并确认清理文件时必须仍匹配原分类，否则返回 `reason=library_changed`。
 - `source=generated` 含生成产物和成片导出，`source=upload` 含普通上传和普通跨空间副本。两个列表过滤已移除的来源记录，即使资产仍在库中。跨空间新副本不继承来源空间的收录状态。
-- 上传用途：普通创作原件省略 `source` 或传 `upload`。浏览器导出成片传 `compose`，列在生成历史。创作加工文件传 `media`。头像传 `avatar`（强制个人空间），导演预览图传 `auxiliary`，两者只接受不超过 4 MiB 的图片。技能、作品和风格封面传 `cover`，技能示例及蒸馏视频传 `skill_video`。这些附件不传项目 ID，存为隐藏的 `media/auxiliary`。已有素材按原 ID 选择，不改分类。特殊用途核对媒体文件头，仍遵守统一的单文件上限。
+- 上传用途：普通创作原件省略 `source` 或传 `upload`。浏览器导出成片传 `compose`，列在生成历史。创作加工文件传 `media`。头像传 `avatar`（强制个人空间），导演预览图传 `auxiliary`，两者只接受不超过 4 MiB 的图片。技能、作品和风格封面传 `cover`，技能示例视频传 `skill_video`。这些附件不传项目 ID，存为隐藏的 `media/auxiliary`。已有素材按原 ID 选择，不改分类。特殊用途核对媒体文件头，仍遵守统一的单文件上限。
 - 来源管理支持 `project_state=active|trashed|deleted|unassigned`、`retention=library|in_use|unused|expiring|expired`。已过期来源仅在显式选择已过期时返回，媒体地址留空。`GET /user/asset/expiring` 默认查询即将到期的生成记录，可指定 `source=upload`。
 - 启用自动过期后，`expiring` 展示所有已登记有效期限、未收录、无引用且不受项目保护的来源。未关联项目与原项目已彻删的素材统一按实际的 `source_expires_at` 倒计时，`notice_days` 仅用于到期提醒和启用等待期。
 - 即将过期的列表响应在 `items`、`total` 之外提供 `retention_policy`，包括 `enabled`、`generated_days`、`compose_days`、`upload_days`、`notice_days`。天数用于说明当前新素材的规则。已有素材的实际期限以 `source_expires_at` 为准，未启用时不展示到期提示。
