@@ -32,14 +32,23 @@ var (
 	UploadDir = "./upload"
 	// UploadBaseUrl 上传文件对外前缀；为空表示由本服务 /upload/ 提供。
 	UploadBaseUrl = ""
-	// UploadMaxBytes 单文件上限。
+	// UploadMaxBytes 单文件上限（走 API 中转的整文件上传）。
 	UploadMaxBytes int64 = 200 * 1024 * 1024
+	// UploadDirectMaxBytes 浏览器直传 OSS 的单文件上限（分片不经 API 请求体）。
+	UploadDirectMaxBytes int64 = 2048 * 1024 * 1024
 )
+
+// DirectPartSize 浏览器直传每片大小。除最后一片外须 ≥ 100 KiB，这里用 8 MiB。
+const DirectPartSize int64 = 8 << 20
 
 // InitStorage 初始化存储（在 common.InitEnv 之后、setting 加载之后调用）。
 func InitStorage() error {
 	UploadDir = common.GetEnvOrDefaultString("UPLOAD_DIR", UploadDir)
 	UploadMaxBytes = int64(common.GetEnvOrDefault("UPLOAD_MAX_MB", 200)) * 1024 * 1024
+	UploadDirectMaxBytes = int64(common.GetEnvOrDefault("UPLOAD_DIRECT_MAX_MB", 2048)) * 1024 * 1024
+	if UploadDirectMaxBytes < UploadMaxBytes {
+		UploadDirectMaxBytes = UploadMaxBytes
+	}
 	if err := os.MkdirAll(UploadDir, 0o755); err != nil {
 		return fmt.Errorf("create upload dir failed: %w", err)
 	}

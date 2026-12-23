@@ -50,6 +50,26 @@ func storageTarget(store Storage, key string) (model.StorageFile, error) {
 	return model.NewStorageFile(provider, instance, bucket, objKey), nil
 }
 
+// RegisterRemoteObject 直传完成后登记已在对象存储中的文件（不经过本机中转）。
+func RegisterRemoteObject(key, url, checksum string, size int64) error {
+	store := configuredStorage()
+	if store == nil || !isSafeKey(key) || strings.TrimSpace(url) == "" || size <= 0 {
+		return errors.New("存储未初始化或文件路径无效")
+	}
+	if !model.StorageTrackingEnabled(model.DB) {
+		return nil
+	}
+	target, err := storageTarget(store, key)
+	if err != nil {
+		return err
+	}
+	file, err := model.BeginStorageFile(model.DB, target.Provider, target.Instance, target.Bucket, target.StorageKey)
+	if err != nil {
+		return err
+	}
+	return model.FinishStorageFile(model.DB, file.Id, url, checksum, size, true)
+}
+
 func uploadTrackedObject(store Storage, key string, r io.Reader, target model.StorageFile) (string, error) {
 	file, err := model.BeginStorageFile(model.DB, target.Provider, target.Instance, target.Bucket, target.StorageKey)
 	if err != nil {

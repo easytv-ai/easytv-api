@@ -41,20 +41,25 @@ func uploadReservationRow(asset *model.Asset, key string, source io.ReadSeeker) 
 	row := &model.StorageReservation{UserId: asset.UserId, TeamId: asset.TeamId, ProjectId: asset.ProjectId, Bytes: asset.Size, Internal: asset.InternalStorage(), State: model.ReservationHeld, Attempt: uploadDigest(asset.StorageKey)}
 	row.RequestHash = uploadDigest("attempt:" + asset.StorageKey)
 	if key != "" {
-		hash := sha256.New()
-		n, err := io.Copy(hash, source)
-		if err != nil || n != asset.Size {
-			return nil, errors.New("文件内容不完整，请重新上传")
-		}
-		if _, err := source.Seek(0, io.SeekStart); err != nil {
-			return nil, errors.New("读取文件失败")
+		n := asset.Size
+		sum := "direct"
+		if source != nil {
+			hash := sha256.New()
+			copied, err := io.Copy(hash, source)
+			if err != nil || copied != asset.Size {
+				return nil, errors.New("文件内容不完整，请重新上传")
+			}
+			if _, err := source.Seek(0, io.SeekStart); err != nil {
+				return nil, errors.New("读取文件失败")
+			}
+			n, sum = copied, fmt.Sprintf("%x", hash.Sum(nil))
 		}
 		row.RequestHash = uploadDigest(fmt.Sprintf("client:%d:%d:%s", asset.UserId, asset.TeamId, key))
 		if asset.ProjectId > 0 {
 			// 以项目定位原请求。如果项目已换空间，用同一个键重试会被下方的空间比对拒绝。
 			row.RequestHash = uploadDigest(fmt.Sprintf("project:%d:%d:%s", asset.UserId, asset.ProjectId, key))
 		}
-		row.PayloadHash = uploadDigest(fmt.Sprintf("%d:%d:%q:%q:%q:%x", asset.ProjectId, n, asset.Name, asset.Mime, asset.Source, hash.Sum(nil)))
+		row.PayloadHash = uploadDigest(fmt.Sprintf("%d:%d:%q:%q:%q:%s", asset.ProjectId, n, asset.Name, asset.Mime, asset.Source, sum))
 		if asset.LibraryCategory != "" {
 			row.PayloadHash = uploadDigest(row.PayloadHash + ":library:" + asset.LibraryCategory)
 		}
@@ -65,8 +70,52 @@ func uploadReservationRow(asset *model.Asset, key string, source io.ReadSeeker) 
 	return row, nil
 }
 
-// ReserveUpload 在文件传输前预占，重复请求命中已提交的资产时直接返回该记录。
-func ReserveUpload(asset *model.Asset, key string, source io.ReadSeeker) (*UploadReservation, *model.Asset, error) {
+// ReserveDirectUpload 直传不读文件内容：按声明的大小、名字和用途预占。
+func ReserveDirectUpload(asset *model.Asset, key string) (*UploadReservation, *model.Asset, error) {
+	return reserveUpload(asset, key, nil)
+}
+
+func resumeDirectReservation(t *directTicket) (*UploadReservation, *model.Asset, error) {
+	if t == nil {
+		return nil, nil, errDirectExpired
+	}
+	if !model.StorageTrackingEnabled(model.DB) {
+		return &UploadReservation{}, nil, nil
+	}
+	if t.ReqHash == "" {
+		return nil, nil, errDirectExpired
+	}
+	var row model.StorageReservation
+	if err := model.DB.Where("request_hash = ?", t.ReqHash).Take(&row).Error; err != nil {
+		return nil, nil, errDirectExpired
+	}
+	if row.UserId != t.UserId || row.TeamId != t.TeamId || row.ProjectId != t.ProjectId || row.Bytes != t.Size {
+		return nil, nil, errDirectExpired
+	}
+	if row.State == model.ReservationCommitted {
+		var asset model.Asset
+		if err := model.DB.Where("id = ? AND user_id = ? AND team_id = ?", row.AssetId, t.UserId, t.TeamId).Take(&asset).Error; err != nil {
+			return nil, nil, errors.New("本次上传已完成，原素材当前不可用")
+		}
+		return nil, &asset, nil
+	}
+	if row.State != model.ReservationHeld || row.ExpiresAt <= common.GetTimestamp() {
+		return nil, nil, errDirectExpired
+	}
+	return &UploadReservation{row: &row}, nil, nil
+}
+
+// ReleaseDirectReservation 直传失败或取消时释放仍处于 held 的预占。
+func ReleaseDirectReservation(requestHash, storageKey string) {
+	if requestHash == "" || storageKey == "" || !model.StorageTrackingEnabled(model.DB) {
+		return
+	}
+	_ = model.DB.Model(&model.StorageReservation{}).
+		Where("request_hash = ? AND attempt = ? AND state = ?", requestHash, uploadDigest(storageKey), model.ReservationHeld).
+		Update("state", model.ReservationReleased).Error
+}
+
+func reserveUpload(asset *model.Asset, key string, source io.ReadSeeker) (*UploadReservation, *model.Asset, error) {
 	if asset.UserId <= 0 || asset.TeamId < 0 || asset.ProjectId < 0 || asset.Size <= 0 || asset.StorageKey == "" {
 		return nil, nil, errStorageCheck
 	}
@@ -91,6 +140,11 @@ func ReserveUpload(asset *model.Asset, key string, source io.ReadSeeker) (*Uploa
 		return nil, existing, nil
 	}
 	return &UploadReservation{row: row}, nil, nil
+}
+
+// ReserveUpload 在文件传输前预占，重复请求命中已提交的资产时直接返回该记录。
+func ReserveUpload(asset *model.Asset, key string, source io.ReadSeeker) (*UploadReservation, *model.Asset, error) {
+	return reserveUpload(asset, key, source)
 }
 
 // CanUploadToProject 与项目编辑接口共用作者、管理员和编辑者权限。

@@ -3,6 +3,8 @@ package controller
 import (
 	"strings"
 	"testing"
+
+	"easytv-api/service"
 )
 
 func TestUploadMatchesMedia(t *testing.T) {
@@ -18,7 +20,7 @@ func TestUploadMatchesMedia(t *testing.T) {
 		{"random bytes", "video/mp4", false},
 	} {
 		r := strings.NewReader(tc.raw)
-		if uploadMatchesMedia(r, tc.mime) != tc.valid || r.Len() != len(tc.raw) {
+		if service.UploadMatchesMedia(r, tc.mime) != tc.valid || r.Len() != len(tc.raw) {
 			t.Fatalf("type validation or stream rewind failed for %s", tc.mime)
 		}
 	}

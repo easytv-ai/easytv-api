@@ -138,6 +138,10 @@ func (s *OSSStorage) Remove(key string) error { return model.ErrPurgePaused }
 // sign 按 OSS 签名 V1：Authorization: OSS <KeyId>:<base64(hmac-sha1(secret, StringToSign))>
 // StringToSign = VERB\nContent-MD5\nContent-Type\nDate\nCanonicalizedOSSHeaders + CanonicalizedResource
 func (s *OSSStorage) sign(req *http.Request, ossHeaders map[string]string, key string) {
+	s.signResource(req, ossHeaders, key, "")
+}
+
+func (s *OSSStorage) signResource(req *http.Request, ossHeaders map[string]string, key, subResource string) {
 	date := time.Now().UTC().Format(http.TimeFormat)
 	req.Header.Set("Date", date)
 	canonicalHeaders := ""
@@ -152,7 +156,7 @@ func (s *OSSStorage) sign(req *http.Request, ossHeaders map[string]string, key s
 		req.Header.Set(k, v)
 		canonicalHeaders += k + ":" + v + "\n"
 	}
-	resource := "/" + s.Bucket + "/" + s.objectKey(key)
+	resource := s.canonicalResource(key, subResource)
 	stringToSign := req.Method + "\n" +
 		req.Header.Get("Content-MD5") + "\n" +
 		req.Header.Get("Content-Type") + "\n" +
@@ -161,6 +165,20 @@ func (s *OSSStorage) sign(req *http.Request, ossHeaders map[string]string, key s
 	mac := hmac.New(sha1.New, []byte(s.KeySecret))
 	mac.Write([]byte(stringToSign))
 	req.Header.Set("Authorization", "OSS "+s.KeyId+":"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+}
+
+func (s *OSSStorage) canonicalResource(key, subResource string) string {
+	resource := "/" + s.Bucket + "/" + s.objectKey(key)
+	if subResource != "" {
+		resource += "?" + subResource
+	}
+	return resource
+}
+
+func (s *OSSStorage) hmacSign(stringToSign string) string {
+	mac := hmac.New(sha1.New, []byte(s.KeySecret))
+	mac.Write([]byte(stringToSign))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
 // StringToSignForTest 暴露签名串给测试核对。

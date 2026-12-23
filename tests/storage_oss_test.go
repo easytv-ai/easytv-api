@@ -91,3 +91,73 @@ func TestOSSStorageSignAndUpload(t *testing.T) {
 		t.Fatal("unsafe key must be rejected")
 	}
 }
+
+func TestOSSMultipartFlow(t *testing.T) {
+	const secret = "test-secret"
+	var methods []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.Method+" "+r.URL.RawQuery)
+		switch {
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+			w.Write([]byte(`<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>`))
+		case r.Method == http.MethodGet && r.URL.Query().Get("uploadId") == "up-1":
+			w.Write([]byte(`<ListPartsResult><Part><PartNumber>1</PartNumber><ETag>"etag-1"</ETag><Size>5</Size></Part></ListPartsResult>`))
+		case r.Method == http.MethodPost && r.URL.Query().Get("uploadId") == "up-1":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead:
+			w.Header().Set("ETag", `"etag-1"`)
+			w.Header().Set("Content-Length", "5")
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	s := service.NewOSSStorageFromEnv(func(k, def string) string {
+		return map[string]string{
+			"OSS_BUCKET": "easytv-media", "OSS_ENDPOINT": "oss-cn-hangzhou.aliyuncs.com",
+			"OSS_ACCESS_KEY_ID": "AKID", "OSS_ACCESS_KEY_SECRET": secret,
+			"OSS_BASE_URL": "https://cdn.easytv.ai", "OSS_PREFIX": "easytv",
+		}[k]
+	}, func(string, bool) bool { return true })
+	s.WithAPIBase(srv.URL)
+
+	id, err := s.BeginMultipart("2026/12/23/a.mp4", "video/mp4")
+	if err != nil || id != "up-1" {
+		t.Fatalf("initiate: id=%s err=%v", id, err)
+	}
+	parts, err := s.ListParts("2026/12/23/a.mp4", id)
+	if err != nil || len(parts) != 1 || parts[0].ETag != `"etag-1"` {
+		t.Fatalf("list: %+v %v", parts, err)
+	}
+	url, err := s.CompleteMultipart("2026/12/23/a.mp4", id, parts)
+	if err != nil || url != "https://cdn.easytv.ai/easytv/2026/12/23/a.mp4" {
+		t.Fatalf("complete: %s %v", url, err)
+	}
+	size, etag, ok, err := s.HeadObject("2026/12/23/a.mp4")
+	if err != nil || !ok || size != 5 || etag != "etag-1" {
+		t.Fatalf("head: size=%d etag=%s ok=%v err=%v", size, etag, ok, err)
+	}
+	partURL, err := s.PresignPart("2026/12/23/a.mp4", id, 1, 0)
+	if err != nil || !strings.Contains(partURL, "partNumber=1") || !strings.Contains(partURL, "Signature=") {
+		t.Fatalf("presign: %s %v", partURL, err)
+	}
+	if err := s.AbortMultipart("2026/12/23/a.mp4", id); err != nil {
+		t.Fatal(err)
+	}
+	if len(methods) < 5 {
+		t.Fatalf("methods = %v", methods)
+	}
+}
+
+func TestDirectPartCount(t *testing.T) {
+	if n := service.DirectPartCount(8<<20, service.DirectPartSize); n != 1 {
+		t.Fatalf("8MiB -> %d", n)
+	}
+	if n := service.DirectPartCount(8<<20+1, service.DirectPartSize); n != 2 {
+		t.Fatalf("8MiB+1 -> %d", n)
+	}
+}

@@ -3,7 +3,6 @@ package controller
 import (
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"path"
@@ -165,6 +164,93 @@ func uploadTooLargeMsg() string {
 	return fmt.Sprintf("文件超过大小限制（单个文件最大 %d MB）", service.UploadMaxBytes>>20)
 }
 
+func resolveUploadTarget(c *gin.Context, projectRaw, canvasRaw string) (teamId, projectId int, ok bool) {
+	userId := c.GetInt("id")
+	teamId = teamIdOf(c)
+	projectRaw, canvasRaw = strings.TrimSpace(projectRaw), strings.TrimSpace(canvasRaw)
+	if projectRaw != "" {
+		projectId = queryIntFromString(projectRaw)
+		if projectId == 0 && projectRaw != "0" {
+			common.ApiErrorMsg(c, "无效的项目 ID")
+			return 0, 0, false
+		}
+		if projectId > 0 {
+			p, can := service.CanUploadToProject(userId, projectId)
+			if !can {
+				respondModelError(c, model.ErrNotFound, "查询项目失败")
+				return 0, 0, false
+			}
+			teamId = p.TeamId
+		}
+	}
+	if canvasRaw != "" && canvasRaw != "0" {
+		id := queryIntFromString(canvasRaw)
+		cv, perm, err := service.CanvasAccess(userId, id)
+		if id <= 0 || err != nil || !service.CanvasWritable(perm) || (projectId != 0 && projectId != cv.ProjectId) {
+			common.ApiErrorMsg(c, "画布不存在或无权编辑")
+			return 0, 0, false
+		}
+		projectId = cv.ProjectId
+		if projectId > 0 {
+			p, can := service.CanUploadToProject(userId, projectId)
+			if !can || p.TeamId != teamIdOf(c) {
+				common.ApiErrorMsg(c, "画布所属空间已变化")
+				return 0, 0, false
+			}
+			teamId = p.TeamId
+		} else if teamId != 0 {
+			common.ApiErrorMsg(c, "画布所属空间已变化")
+			return 0, 0, false
+		}
+	}
+	return teamId, projectId, true
+}
+
+func applyUploadIntent(intent, mimeType string, size int64, projectId, teamId int) (source, purpose string, nextTeam int, errMsg string) {
+	nextTeam = teamId
+	source = model.AssetSourceUpload
+	switch intent {
+	case "", model.AssetSourceUpload:
+	case model.AssetSourceCompose:
+		if !strings.HasPrefix(mimeType, "video/") {
+			return "", "", teamId, "合成成片须为视频"
+		}
+		source = model.AssetSourceCompose
+	case model.AssetSourceMedia:
+		if !strings.HasPrefix(mimeType, "image/") && !strings.HasPrefix(mimeType, "audio/") && !strings.HasPrefix(mimeType, "video/") {
+			return "", "", teamId, "加工素材须为图片、音频或视频"
+		}
+		source = model.AssetSourceMedia
+	case "cover", "skill_video":
+		cover := intent == "cover"
+		if projectId != 0 || (cover && !strings.HasPrefix(mimeType, "image/")) || (!cover && !strings.HasPrefix(mimeType, "video/")) {
+			return "", "", teamId, "附件类型不匹配"
+		}
+		source, purpose = model.AssetSourceMedia, model.AssetPurposeAuxiliary
+	case model.AssetPurposeAuxiliary, "avatar":
+		if !strings.HasPrefix(mimeType, "image/") || size > 4<<20 || projectId != 0 {
+			return "", "", teamId, "辅助图片须小于或等于 4 MB"
+		}
+		if intent == "avatar" {
+			nextTeam = 0
+		}
+		source, purpose = model.AssetSourceMedia, model.AssetPurposeAuxiliary
+	default:
+		return "", "", teamId, "无效的上传用途"
+	}
+	return source, purpose, nextTeam, ""
+}
+
+func guessUploadMime(filename, mimeType string) string {
+	mimeType = strings.TrimSpace(mimeType)
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		if byExt := mime.TypeByExtension(strings.ToLower(path.Ext(filename))); byExt != "" {
+			mimeType = byExt
+		}
+	}
+	return trimLimit(mimeType, 100)
+}
+
 // UploadAsset 上传资产（POST /user/asset/upload，multipart 字段 file，可选 project_id）。
 func UploadAsset(c *gin.Context) {
 	userId := c.GetInt("id")
@@ -195,52 +281,12 @@ func UploadAsset(c *gin.Context) {
 		common.ApiErrorMsg(c, uploadTooLargeMsg())
 		return
 	}
-	// 资产空间（API.md 20）：传了项目就跟项目走（自己的项目，或自己所在团队的团队项目），否则用请求空间
-	teamId := teamIdOf(c)
-	projectId := 0
-	if raw := strings.TrimSpace(c.PostForm("project_id")); raw != "" {
-		projectId = queryIntFromString(raw)
-		if projectId == 0 && raw != "0" {
-			common.ApiErrorMsg(c, "无效的项目 ID")
-			return
-		}
-		if projectId > 0 {
-			p, ok := service.CanUploadToProject(userId, projectId)
-			if !ok {
-				respondModelError(c, model.ErrNotFound, "查询项目失败")
-				return
-			}
-			teamId = p.TeamId
-		}
-	}
-	if raw := strings.TrimSpace(c.PostForm("canvas_id")); raw != "" && raw != "0" {
-		id := queryIntFromString(raw)
-		cv, perm, err := service.CanvasAccess(userId, id)
-		if id <= 0 || err != nil || !service.CanvasWritable(perm) || (projectId != 0 && projectId != cv.ProjectId) {
-			common.ApiErrorMsg(c, "画布不存在或无权编辑")
-			return
-		}
-		projectId = cv.ProjectId
-		if projectId > 0 {
-			p, ok := service.CanUploadToProject(userId, projectId)
-			if !ok || p.TeamId != teamIdOf(c) {
-				common.ApiErrorMsg(c, "画布所属空间已变化")
-				return
-			}
-			teamId = p.TeamId
-		} else if teamId != 0 {
-			common.ApiErrorMsg(c, "画布所属空间已变化")
-			return
-		}
+	teamId, projectId, ok := resolveUploadTarget(c, c.PostForm("project_id"), c.PostForm("canvas_id"))
+	if !ok {
+		return
 	}
 	filename := trimLimit(path.Base(header.Filename), 200)
-	mimeType := header.Header.Get("Content-Type")
-	if mimeType == "" || mimeType == "application/octet-stream" {
-		if byExt := mime.TypeByExtension(strings.ToLower(path.Ext(filename))); byExt != "" {
-			mimeType = byExt
-		}
-	}
-	mimeType = trimLimit(mimeType, 100)
+	mimeType := guessUploadMime(filename, header.Header.Get("Content-Type"))
 
 	src, err := header.Open()
 	if err != nil {
@@ -250,46 +296,13 @@ func UploadAsset(c *gin.Context) {
 	defer src.Close()
 
 	key := service.NewStorageKey(filename)
-	source := model.AssetSourceUpload
-	purpose := ""
-	intent := strings.TrimSpace(c.PostForm("source"))
-	switch intent {
-	case "", model.AssetSourceUpload:
-	case model.AssetSourceCompose:
-		if !strings.HasPrefix(mimeType, "video/") {
-			common.ApiErrorMsg(c, "合成成片须为视频")
-			return
-		}
-		source = model.AssetSourceCompose
-	case model.AssetSourceMedia:
-		if !strings.HasPrefix(mimeType, "image/") && !strings.HasPrefix(mimeType, "audio/") && !strings.HasPrefix(mimeType, "video/") {
-			common.ApiErrorMsg(c, "加工素材须为图片、音频或视频")
-			return
-		}
-		source = model.AssetSourceMedia
-	case "cover", "skill_video":
-		cover := intent == "cover"
-		if projectId != 0 || (cover && !strings.HasPrefix(mimeType, "image/")) || (!cover && !strings.HasPrefix(mimeType, "video/")) {
-			common.ApiErrorMsg(c, "附件类型不匹配")
-			return
-		}
-		source, purpose = model.AssetSourceMedia, model.AssetPurposeAuxiliary
-	case model.AssetPurposeAuxiliary, "avatar":
-		// 仅允许小型图片。头像永远属于个人，不能落入当前团队。
-		if !strings.HasPrefix(mimeType, "image/") || header.Size > 4<<20 || projectId != 0 {
-			common.ApiErrorMsg(c, "辅助图片须小于或等于 4 MB")
-			return
-		}
-		if intent == "avatar" {
-			teamId = 0
-		}
-		source, purpose = model.AssetSourceMedia, model.AssetPurposeAuxiliary
-	default:
-		common.ApiErrorMsg(c, "无效的上传用途")
+	source, purpose, teamId, intentErr := applyUploadIntent(strings.TrimSpace(c.PostForm("source")), mimeType, header.Size, projectId, teamId)
+	if intentErr != "" {
+		common.ApiErrorMsg(c, intentErr)
 		return
 	}
 	if source == model.AssetSourceMedia || source == model.AssetSourceCompose {
-		if !uploadMatchesMedia(src, mimeType) {
+		if !service.UploadMatchesMedia(src, mimeType) {
 			common.ApiErrorMsg(c, "无法识别文件或内容与媒体类型不符")
 			return
 		}
@@ -342,41 +355,6 @@ func UploadAsset(c *gin.Context) {
 	if asset.Type == model.AssetTypeVideo {
 		go service.EnsureAssetCover(asset)
 	}
-}
-
-// 特殊用途不能只信任表单声明。仅检查允许的媒体容器，不把文件名当作内容凭据。
-func uploadMatchesMedia(src io.ReadSeeker, declared string) bool {
-	var header [512]byte
-	n, err := io.ReadFull(src, header[:])
-	if err != nil && err != io.ErrUnexpectedEOF {
-		return false
-	}
-	if _, err := src.Seek(0, io.SeekStart); err != nil {
-		return false
-	}
-	data := header[:n]
-	kind := model.AssetTypeFromMime(declared)
-	actual := model.AssetTypeFromMime(http.DetectContentType(data))
-	if n >= 12 && string(data[4:8]) == "ftyp" {
-		switch string(data[8:12]) {
-		case "avif", "avis", "heic", "heix", "mif1":
-			return kind == model.AssetTypeImage
-		case "M4A ", "M4B ":
-			return kind == model.AssetTypeAudio
-		default:
-			// 浏览器导出的 MP4 音频和视频共用容器。
-			return kind == model.AssetTypeVideo || kind == model.AssetTypeAudio
-		}
-	}
-	if kind == model.AssetTypeAudio && n >= 4 {
-		if string(data[:4]) == "fLaC" || data[0] == 0xff && data[1]&0xe0 == 0xe0 && actual != model.AssetTypeImage {
-			return true
-		}
-		if actual == model.AssetTypeVideo && http.DetectContentType(data) == "video/webm" {
-			return true
-		}
-	}
-	return (kind == model.AssetTypeImage || kind == model.AssetTypeVideo || kind == model.AssetTypeAudio) && actual == kind
 }
 
 // RenameMyAsset 只修改展示名，不移动存储文件。
