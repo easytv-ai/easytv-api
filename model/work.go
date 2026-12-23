@@ -47,6 +47,12 @@ type Work struct {
 	UpdatedAt    int64          `json:"updated_at" gorm:"bigint;comment:更新时间（Unix 秒）"`
 	DeletedAt    gorm.DeletedAt `json:"deleted_at" gorm:"index;comment:删除时间"`
 
+	// 播放版本与冻结的 VideoUrl 分开，旧作品的播放状态为空。
+	PlaybackKey    string `json:"-" gorm:"type:char(64);index"`
+	PlaybackStatus string `json:"playback_status,omitempty" gorm:"type:varchar(16)"`
+	PreviewUrl     string `json:"preview_url,omitempty" gorm:"type:varchar(1000)"`
+	HLSUrl         string `json:"hls_url,omitempty" gorm:"column:hls_url;type:varchar(1000)"`
+
 	// Author 列表附带作者信息（非表字段）
 	Author *WorkAuthor `json:"author,omitempty" gorm:"-"`
 	// Liked 当前登录用户是否已点赞（非表字段）
@@ -421,6 +427,7 @@ func UpdateWorkFields(userId, id int, fields map[string]any) error {
 	if _, changingStatus := fields["status"]; changingStatus {
 		q = q.Where("status <> ?", WorkStatusRejected)
 		if fields["status"] == WorkStatusPublished {
+			q = q.Where("COALESCE(playback_status,'') IN ('','ready')")
 			// 重新上架无快照的作品不能直接开放现有画布，作者确认后走快照事务。
 			q = q.Where("(status = ? OR COALESCE(snapshot_id,0)>0 OR ((COALESCE(show_process,0)=0 OR COALESCE(canvas_id,0)=0) AND (COALESCE(open_source,0)<>1 OR COALESCE(source_canvas_id,0)=0)))", WorkStatusPublished)
 		}
@@ -443,7 +450,7 @@ func UpdateWorkFields(userId, id int, fields map[string]any) error {
 
 // 作品 ID 已被活动、推广与收藏引用。普通编辑不得把同一 ID 换成另一成片。
 func immutableWorkMedia(fields map[string]any) error {
-	for _, key := range []string{"asset_id", "video_url", "snapshot_id"} {
+	for _, key := range []string{"asset_id", "video_url", "snapshot_id", "playback_status", "playback_key", "preview_url", "hls_url"} {
 		if _, ok := fields[key]; ok {
 			return ErrPublicationChanged
 		}

@@ -6,7 +6,36 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
 )
+
+func TestRetentionPreviewIncludesCountdownOutsideNotice(t *testing.T) {
+	m := cleanupDB(t)
+	defer currentRetention.Store(currentRetention.Load())
+	expectEnrollmentPolicy(m, true)
+	m.ExpectBegin()
+	a, f, ref := purgeFixture()
+	deadline := time.Now().Unix() + 30*daySeconds
+	// 试算不带提醒截止时间参数，清理时仍需按到期时间单独筛选。
+	m.ExpectQuery("SELECT .* FROM .asset. WHERE .*source_expires_at>0.*ORDER BY source_expires_at, id LIMIT 501$").
+		WithArgs("generated", "compose", "upload", "import").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "file_id", "storage_key", "url", "size", "source", "retention_policy", "source_expires_at"}).
+			AddRow(a.Id, a.FileId, a.StorageKey, a.Url, a.Size, a.Source, 2, deadline))
+	m.ExpectQuery("SELECT id,.* AS released FROM .asset.").WillReturnRows(sqlmock.NewRows([]string{"id", "used"}).AddRow(a.Id, false))
+	for _, table := range legacyProtectionTables {
+		m.ExpectQuery("SELECT .* FROM ." + table + ". WHERE ").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	}
+	m.ExpectQuery("SELECT .* FROM .storage_file. ").WillReturnRows(mediaFileRows(f, FileReady, 0))
+	m.ExpectQuery("SELECT .* FROM .storage_file_ref. ").WillReturnRows(sqlmock.NewRows([]string{"owner_type", "owner_id", "file_id", "slot", "url_hash", "active"}).
+		AddRow(ref.OwnerType, ref.OwnerId, ref.FileId, ref.Slot, ref.URLHash, ref.Active))
+	m.ExpectQuery("SELECT id, .* AS pinned FROM .asset.").WillReturnRows(sqlmock.NewRows([]string{"id", "pinned"}).AddRow(a.Id, false))
+	m.ExpectCommit()
+	got, err := PreviewRetention(context.Background())
+	if err != nil || got != (RetentionPreview{Scanned: 1, Expiring: 1}) {
+		t.Fatalf("preview %+v, err=%v", got, err)
+	}
+}
 
 func TestRetentionDeadlines(t *testing.T) {
 	p := DefaultRetentionPolicy()

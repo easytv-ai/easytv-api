@@ -373,13 +373,52 @@ func CreateWork(c *gin.Context) {
 		OpenSource:     openSource,
 		Lang:           service.NormalizeWorkLang(req.Lang),
 	}
-	if err := publishWork(w, nil, true); err != nil {
+	job, err := service.PreparePlayback(asset)
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	if err := publishWorkWithPlayback(w, nil, true, job); err != nil {
 		respondModelError(c, err, "发布失败")
 		return
 	}
+	if w.Status == model.WorkStatusPublished {
+		NotifyWorkPublished(w)
+	}
+	common.ApiSuccess(c, w)
+}
+
+func NotifyWorkPublished(w *model.Work) {
 	service.TrackOnce(w.UserId, model.TrackEventFirstWork, map[string]any{"work_id": w.Id})
 	// 关注的作者发新作品：给粉丝发站内信
-	go NotifyFollowersNewWork(w, authorDisplayName(userId))
+	go NotifyFollowersNewWork(w, authorDisplayName(w.UserId))
+}
+
+func RetryWorkPlayback(c *gin.Context) {
+	userId := c.GetInt("id")
+	w, err := model.GetUserWork(userId, paramInt(c, "id"))
+	if err != nil {
+		respondModelError(c, err, "查询作品失败")
+		return
+	}
+	if w.Status != model.WorkStatusDraft || w.PlaybackStatus != model.PlaybackFailed || w.PlaybackKey == "" {
+		common.ApiErrorMsg(c, "只能重试转码失败且未撤回的作品")
+		return
+	}
+	a, err := model.GetUserAsset(userId, w.AssetId)
+	if err != nil || a.TeamId != teamIdOf(c) {
+		common.ApiErrorMsg(c, "请在原视频所属空间重试")
+		return
+	}
+	job, err := service.PreparePlayback(a)
+	if err != nil || job == nil || job.PlaybackKey != w.PlaybackKey {
+		common.ApiErrorMsg(c, "转码暂不可用或原视频已变更")
+		return
+	}
+	if err := model.RetryPlayback(w); err != nil {
+		respondModelError(c, err, "无法重试，请刷新作品列表")
+		return
+	}
 	common.ApiSuccess(c, w)
 }
 
@@ -426,7 +465,7 @@ func UpdateMyWork(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
-	if req.AssetId != nil && *req.AssetId != w.AssetId || req.VideoUrl != nil && *req.VideoUrl != w.VideoUrl {
+	if req.AssetId != nil && *req.AssetId != w.AssetId || req.VideoUrl != nil && *req.VideoUrl != w.VideoUrl && *req.VideoUrl != w.PlaybackVideoURL() {
 		common.ApiErrorMsg(c, "已发布作品不能直接替换成片，请另发作品")
 		return
 	}
@@ -531,6 +570,10 @@ func UpdateMyWork(c *gin.Context) {
 		return
 	}
 	if err := publishWork(w, fields, req.RefreshSnapshot); err != nil {
+		if err == model.ErrPlaybackPending {
+			common.ApiErrorMsg(c, err.Error())
+			return
+		}
 		respondModelError(c, err, "更新失败")
 		return
 	}

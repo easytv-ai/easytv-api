@@ -48,6 +48,70 @@ func cleanupDB(t *testing.T) sqlmock.Sqlmock {
 	return m
 }
 
+func TestAssetCleanupIdleBoundary(t *testing.T) {
+	w := cleanupWindow{policy: RetentionPolicy{GeneratedDays: 6, UploadDays: 18, ComposeDays: 103}, now: 200 * daySeconds}
+	for source, days := range map[string]int64{AssetSourceGenerated: 6, AssetSourceUpload: 18, AssetSourceImport: 18, AssetSourceCompose: 103} {
+		cutoff := w.cutoff(source)
+		if cutoff != w.now-days*daySeconds {
+			t.Fatalf("%s cutoff = %d", source, cutoff)
+		}
+		for _, key := range []string{"unused", "unused_project"} {
+			f := AssetCleanupFilters{key}
+			a := Asset{Source: source, CreatedAt: cutoff, LastUnreferencedAt: cutoff}
+			flag := lifecycleFlags{ProjectRetained: key == "unused_project", Released: cutoff}
+			if !slices.Contains(f.matches(a, flag, cutoff), key) {
+				t.Fatalf("%s/%s excluded at boundary", key, source)
+			}
+			flag.Released++
+			if f.matches(a, flag, cutoff) != nil {
+				t.Fatalf("%s/%s included too early", key, source)
+			}
+		}
+	}
+}
+
+func TestAssetLabCleanupCurrentPolicy(t *testing.T) {
+	l := newCleanupMatrixLab(t, false)
+	ctx := context.Background()
+	p := Project{UserId: l.user, Name: NewTaskNo()}
+	l.must(l.tx.Create(&p).Error)
+	policy := l.policy
+	policy.Revision++
+	policy.GeneratedDays, policy.UploadDays, policy.ComposeDays = 5, 11, 31
+	l.must(l.tx.Create(&policy).Error)
+	var generated, uploads []int
+	for _, project := range []int{0, p.Id} {
+		var ids []int
+		for _, source := range []string{AssetSourceGenerated, AssetSourceUpload, AssetSourceCompose} {
+			a := l.asset(l.object(), source, project, nil)
+			l.must(l.tx.Model(&a).UpdateColumn("created_at", time.Now().Unix()-14*daySeconds).Error)
+			ids = append(ids, a.Id)
+		}
+		generated = append(generated, ids[0])
+		uploads = append(uploads, ids[1])
+		key := "unused"
+		if project != 0 {
+			key = "unused_project"
+		}
+		page, err := PreviewAssetCleanup(ctx, l.user, 0, AssetCleanupFilters{key}, 0)
+		l.must(err)
+		d := page.RetentionPolicy
+		if d.GeneratedDays != 5 || d.UploadDays != 11 || d.ComposeDays != 31 ||
+			len(page.Items) != 2 || page.Items[0].Id != ids[1] || page.Items[1].Id != ids[0] {
+			t.Fatalf("%s preview: %+v", key, page)
+		}
+	}
+	// 预览后延长生成素材期限，确认时只允许移除上传项。
+	policy.Revision++
+	policy.GeneratedDays = 25
+	l.must(l.tx.Create(&policy).Error)
+	result, err := ConfirmAssetCleanup(ctx, l.user, 0, AssetCleanupFilters{"unused", "unused_project"}, slices.Concat(generated, uploads))
+	l.must(err)
+	if !slices.Equal(result.Removed, uploads) || !slices.Equal(result.Missing, generated) {
+		t.Fatalf("stale policy at confirmation: %+v", result)
+	}
+}
+
 func TestAssetCleanupInvalidRequestOrViewer(t *testing.T) {
 	m := cleanupDB(t)
 	ctx := context.Background()
@@ -71,6 +135,7 @@ const cleanupCandidateSQL = "SELECT .* FROM .asset. WHERE .*user_id=.*team_id=.*
 func TestAssetCleanupPreviewAdvancesPastProtectedPage(t *testing.T) {
 	m := cleanupDB(t)
 	m.ExpectBegin()
+	m.ExpectQuery("SELECT .* FROM .asset_retention_policy.").WillReturnRows(sqlmock.NewRows([]string{"revision"}))
 	rows := sqlmock.NewRows([]string{"id", "file_id"})
 	flags := sqlmock.NewRows([]string{"id", "used"})
 	for id := 101; id > 0; id-- {
@@ -124,7 +189,7 @@ func TestAssetCleanupRechecksAndOnlyRemovesSources(t *testing.T) {
 		m.ExpectQuery("SELECT id,.* AS released FROM .asset. .*").WithArgs(8, 9).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "used", "released"}).AddRow(8, false, 0).AddRow(9, false, time.Now().Unix()))
 		m.ExpectExec("UPDATE .asset. SET .recycle_after.=GREATEST.*retention_policy.=CASE .*source_remove_reason.*source_removed_at.*WHERE .*user_id=.*team_id=.*source_removed_at IS NULL.*library_category.*p.deleted_at IS NOT NULL.*id IN .*NOT EXISTS.*storage_file_ref").
-			WithArgs(sqlmock.AnyArg(), 1, "manual", sqlmock.AnyArg(), 1, 0, "generated", "compose", "upload", "import", -1, sqlmock.AnyArg(), sqlmock.AnyArg(), 8).
+			WithArgs(sqlmock.AnyArg(), 1, "manual", sqlmock.AnyArg(), 1, 0, "generated", "compose", "upload", "import", -1, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), 8).
 			WillReturnResult(sqlmock.NewResult(0, affected))
 		if affected == 0 {
 			m.ExpectRollback()

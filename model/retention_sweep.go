@@ -21,10 +21,14 @@ type RetentionPreview struct {
 
 // Only explicitly versioned, normal sources can expire. Legacy records and
 // project-only/auxiliary files stay in their respective recovery programs.
-func lifecycleCandidates(tx *gorm.DB, until int64) *gorm.DB {
-	return tx.Model(&Asset{}).Where("retention_policy>0 AND source_expires_at>0 AND source_expires_at<=? AND source_removed_at IS NULL", until).
+func registeredSources(tx *gorm.DB) *gorm.DB {
+	return tx.Model(&Asset{}).Where("retention_policy>0 AND source_expires_at>0 AND source_removed_at IS NULL").
 		Where("COALESCE(purpose,'')='' AND source IN ?", []string{AssetSourceGenerated, AssetSourceCompose, AssetSourceUpload, AssetSourceImport}).
 		Where("COALESCE(project_id,0)=0 AND NOT " + projectRetainsSource)
+}
+
+func lifecycleCandidates(tx *gorm.DB, until int64) *gorm.DB {
+	return registeredSources(tx).Where("source_expires_at<=?", until)
 }
 
 func PreviewRetention(ctx context.Context) (RetentionPreview, error) {
@@ -39,8 +43,8 @@ func PreviewRetention(ctx context.Context) (RetentionPreview, error) {
 	// Bound the dry run. It neither writes reservations nor advances the scanner.
 	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var rows []Asset
-		until := now + int64(p.NoticeDays)*daySeconds
-		if err := lifecycleCandidates(tx, until).Order("source_expires_at, id").Limit(501).Find(&rows).Error; err != nil {
+		// 试算包含完整倒计时。站内提醒和实际清理仍各自限制截止时间。
+		if err := registeredSources(tx).Order("source_expires_at, id").Limit(501).Find(&rows).Error; err != nil {
 			return err
 		}
 		if len(rows) > 500 {
@@ -141,9 +145,7 @@ func checkLifecyclePage(tx *gorm.DB, p RetentionPolicy, now int64, rows []Asset,
 			}
 		case deadline > now:
 			if preview != nil {
-				if deadline <= now+int64(p.NoticeDays)*daySeconds {
-					preview.Expiring++
-				}
+				preview.Expiring++
 			} else if deadline > a.SourceExpiresAt {
 				if err := tx.Model(&a).Updates(map[string]any{"last_unreferenced_at": max(a.LastUnreferencedAt, flag.Released), "source_expires_at": deadline}).Error; err != nil {
 					return err

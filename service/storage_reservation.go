@@ -343,6 +343,10 @@ func restoreAsset(userID, teamID, id int, admin, temporaryOnly bool) error {
 // Commit 资产、文件关联和占用结转必须一起提交。过期后即使文件已传完，
 // 也不能用失效的预占写入资产；调用方仍会按原流程将文件标为待核对。
 func (r *UploadReservation) Commit(asset *model.Asset) error {
+	return r.commitUpload(asset, nil)
+}
+
+func (r *UploadReservation) commitUpload(asset *model.Asset, finish func(*gorm.DB) error) error {
 	row := r.row
 	if row == nil {
 		return model.DB.Transaction(func(tx *gorm.DB) error {
@@ -361,6 +365,11 @@ func (r *UploadReservation) Commit(asset *model.Asset) error {
 		}
 		if row.ExpiresAt <= common.GetTimestamp() {
 			return errUploadExpired
+		}
+		if finish != nil {
+			if err := finish(tx); err != nil {
+				return err
+			}
 		}
 		if err := asset.InsertTx(tx); err != nil {
 			return err

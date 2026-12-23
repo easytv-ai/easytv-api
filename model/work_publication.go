@@ -107,7 +107,7 @@ func (b *Banner) insertPublication(tx *gorm.DB) error {
 func updateLinkedBanner(id int, fields map[string]any, link string) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var b Banner
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,link_url,link_work_id").Where("id = ?", id).First(&b).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,link_url,link_work_id").Where("id = ? AND placement = ?", id, BannerHome).First(&b).Error; err != nil {
 			return wrapNotFound(err)
 		}
 		next := bannerLinkWork(link)
@@ -123,7 +123,7 @@ func updateLinkedBanner(id int, fields map[string]any, link string) error {
 				fields["link_work_snapshot_id"], fields["link_work_media_hash"] = *p.WorkSnapshotId, p.WorkMediaHash
 			}
 		}
-		return updateOne(tx.Model(&Banner{}).Where("id = ?", id), fields)
+		return updateOne(tx.Model(&Banner{}).Where("id = ? AND placement = ?", id, BannerHome), fields)
 	})
 }
 
@@ -145,7 +145,7 @@ func ApproveUgcWithBanner(u *UgcSubmission, fields map[string]any) error {
 			return err
 		}
 		now := common.GetTimestamp()
-		b := Banner{SourceWorkId: w.Id, WorkPublication: PublicationOf(&w), Title: w.Title, Subtitle: "来自创作伙伴计划", Tag: "创作伙伴", CoverUrl: w.CoverUrl, VideoUrl: w.VideoUrl,
+		b := Banner{SourceWorkId: w.Id, WorkPublication: PublicationOf(&w), Title: w.Title, Subtitle: "来自创作伙伴计划", Tag: "创作伙伴", CoverUrl: w.CoverUrl, VideoUrl: w.PlaybackVideoURL(),
 			LinkUrl: "/watch/" + strconv.Itoa(w.Id), Cta: "立即观看", Status: ContentStatusOn, CreatedAt: now, UpdatedAt: now}
 		b.LinkWorkId, b.LinkWorkSnapshotId, b.LinkWorkMediaHash = w.Id, b.WorkSnapshotId, b.WorkMediaHash
 		return tx.Create(&b).Error

@@ -120,7 +120,7 @@ func TestPublicDiscoveryChecksSourceState(t *testing.T) {
 	}
 	// 新轮播的来源 ID 和历史 /watch/{id} 都要过滤已下架及已删除作品。
 	mock.ExpectQuery("SELECT .* FROM .banner. WHERE .*source_work_id IN .*FROM .work. WHERE status = .*deleted_at.*link_url.*REGEXP.*FROM .work. WHERE status = .*deleted_at").
-		WithArgs(model.ContentStatusOn, sqlmock.AnyArg(), sqlmock.AnyArg(), model.WorkStatusPublished, model.WorkStatusPublished).
+		WithArgs(model.BannerHome, model.ContentStatusOn, sqlmock.AnyArg(), sqlmock.AnyArg(), model.WorkStatusPublished, model.WorkStatusPublished).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	if _, err := model.GetActiveBanners(); err != nil {
 		t.Fatal(err)

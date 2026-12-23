@@ -350,6 +350,10 @@
 | POST | `/user/asset/upload/init` | 大文件 OSS 分片直传：预占并签发分片 PUT 地址 | JSON：`filename`、`size`、`mime`，可选 `source`、`project_id`、`canvas_id`、`library_category`、`header`（文件头 Base64，加工/成片用途必填）。需已配置阿里云 OSS。单文件上限 `UPLOAD_DIRECT_MAX_MB`（默认 2048）。成功返回 `{ ticket, key, upload_id, part_size, part_count, parts:[{number,url}], expires_at }`；幂等命中已完成上传时返回 `{ asset }`。未配置 OSS 时 `reason=direct_unavailable`，前端回退到 `/user/asset/upload` |
 | POST | `/user/asset/upload/complete` | 合并分片并登记资产 | JSON `{ ticket }`。服务端 ListParts → CompleteMultipartUpload → HEAD 核对大小，再写入资产，返回与 `/user/asset/upload` 相同的 asset |
 | POST | `/user/asset/upload/abort` | 取消未完成的直传 | JSON `{ ticket }`。中止 OSS 分片并释放预占 |
+| POST | `/user/asset/multipart/init` | 大视频上传会话 | `{upload_key, name, mime, size, project_id?, canvas_id?, library_category?, source?}`。仅 MP4/MOV，最大 2 GiB。`enabled=false` 时走原上传。相同上传键返回已有 `asset` 或 `session_id, part_size, parts, processing?, expired?`。详见[部署与验收](docs/community-playback.md) |
+| POST | `/user/asset/multipart/part` | 签发分片 PUT 地址 | `{session_id, part_number, part_numbers?}`，编号从 1 起，每批最多 6 片，返回 `url` 和可选的 `urls`。向 OSS 上传时使用 `application/octet-stream` |
+| POST | `/user/asset/multipart/complete` | 合并并登记视频 | `{session_id}`，返回资产。丢失响应后用相同的上传键查询 init |
+| POST | `/user/asset/multipart/abort` | 取消未完成上传 | `{session_id}`，仅对当前空间有权限的会话生效 |
 | POST | `/user/asset/remove` | 从指定列表移除一条或多条记录 | 必传 `{ids, scope}`，`ids` 为 1 到 100 个互不重复的正整数，`scope` 取 `library`、`upload` 或 `generated`。确认清理文件时同时传 `purge_files:true` 和 `purge_ids`。返回 `removed` 和 `missing`，见 14.1 |
 | GET | `/user/asset/storage-summary` | 当前空间用量核对 | `legacy_bytes` 为有效行大小之和，`tracked_bytes` 按有效文件 ID 去重。兼容字段 `trash_bytes` 仅含该空间内只关联软删行的已确认文件。`unresolved_count` 含软删行，`protected_count` 只统计已知强依赖 |
 | POST | `/user/self/mobile` | 绑定 / 换绑手机号 | `{ mobile, code }`，验证码走 `GET /sms/verification`；短信注册账号的 username 同步改为新号 |
@@ -360,7 +364,8 @@
 | GET | `/user/task/:id` | 任务详情（前端轮询） | |
 | POST | `/user/task/:id/cancel` | 取消（仅 pending/running）。图片 / 视频 / 音频一旦进入生成（`running`，或已有网关任务号）不能取消、不退积分；还在本地排队的 `pending` 可以取消并退回。文本任务两种状态都可以取消 | |
 | GET | `/user/work` | 我的作品 | `status?, keyword?, page, page_size`（keyword 按标题模糊搜，与公开 `GET /work` 相同） |
-| POST | `/user/work` | 从资产发布作品 | `{ title, description, asset_id, project_id?, canvas_id?, cover_asset_id?, cover_url?, category?, show_process?, open_source?, source_canvas_id?, source_skill_id? }` → status 1 |
+| POST | `/user/work` | 从资产发布作品 | `{ title, description, asset_id, project_id?, canvas_id?, cover_asset_id?, cover_url?, category?, show_process?, open_source?, source_canvas_id?, source_skill_id? }` → 未开启或复用已有播放版本时 status 1。异步处理时 status 0，playback_status 为 queued、processing 或 failed。就绪后为 ready 并返回 preview_url 和 hls_url |
+| POST | `/user/work/:id/retry-playback` | 重试处理失败的作品 | 仅原空间的作者可重试未撤回的失败作品，返回更新后的作品 |
 | PUT | `/user/work/:id` | 修改 / 上下架 | `{ title?, description?, cover_asset_id?, cover_url?, category?, status? (1/2), show_process?, open_source?, source_canvas_id?, source_skill_id?, refresh_snapshot? }` |
 | DELETE | `/user/work/:id` | 删除 | |
 | POST | `/user/work/:id/like` | 点赞 / 取消点赞（切换） | 返回 `{ liked, like_count }` |
@@ -387,17 +392,18 @@
 `GET /user/asset` 的筛选与排序
 
 - 不传 `project_id` 时不限项目，传正数查询活跃项目。传 0 合并未关联和原项目已删除的来源。回收站组用 `project_state=trashed` 查询。列表对非活跃关联返回 `project_id=0`，通过 `origin_project_id` 和 `origin_project_name` 展示可见来源。`deleted` 对应「原项目已删除」，若 `project_recovering=true` 则优先提示项目仍在回收站。
-- 清理筛选 `unassigned` 包含未关联项目及原项目已删除的素材，`archived` 只包含原项目已删除的素材，`unused` 限于 `unassigned` 范围，`unused_project` 限于活跃项目。后两项要求创建、最后解绑及取消收录距今均满 90 天。多个筛选取并集，按记录 ID 去重。预览字段包括 `id,name,type,source,size,created_at,filters,project_id,origin_project_name,project_state`，图片和视频另有 `url` 和可选的 `cover_url`。仍可恢复项目、已收录、有引用或无法核验的素材不进入候选列表。大小为记录字节数，文件释放须另行核验。
+- 清理筛选 `unassigned` 包含未关联项目及原项目已删除的素材，`archived` 只包含原项目已删除的素材，`unused` 限于 `unassigned` 范围，`unused_project` 限于活跃项目。后两项从创建、最后解绑及取消收录中最晚的时间起算，须满当前后台配置的对应来源天数。预览的 `retention_policy` 返回 `generated_days`（生成）、`upload_days`（上传和引入）、`compose_days`（成片）。确认时按最新配置重新核验，不改变已登记的自动过期期限。多个筛选取并集，按记录 ID 去重。预览字段包括 `id,name,type,source,size,created_at,filters,project_id,origin_project_name,project_state`，图片和视频另有 `url` 和可选的 `cover_url`。仍可恢复项目、已收录、有引用或无法核验的素材不进入候选列表。大小为记录字节数，文件释放须另行核验。
 - 默认或传 `source=library` 时只取主动收录的记录。可选 `category` 为 `character`、`scene`、`prop`、`style`、`video`、`audio`、`other`。团队共享同一团队空间中的收录结果。普通分类更新在行锁内校验旧值，重复提交相同结果幂等。取消收录并确认清理文件时必须仍匹配原分类，否则返回 `reason=library_changed`。
 - `source=generated` 含生成产物和成片导出，`source=upload` 含普通上传和普通跨空间副本。两个列表过滤已移除的来源记录，即使资产仍在库中。跨空间新副本不继承来源空间的收录状态。
 - 上传用途：普通创作原件省略 `source` 或传 `upload`。浏览器导出成片传 `compose`，列在生成历史。创作加工文件传 `media`。头像传 `avatar`（强制个人空间），导演预览图传 `auxiliary`，两者只接受不超过 4 MiB 的图片。技能、作品和风格封面传 `cover`，技能示例视频传 `skill_video`。这些附件不传项目 ID，存为隐藏的 `media/auxiliary`。已有素材按原 ID 选择，不改分类。特殊用途核对媒体文件头，仍遵守统一的单文件上限。
 - 来源管理支持 `project_state=active|trashed|deleted|unassigned`、`retention=library|in_use|unused|expiring|expired`。已过期来源仅在显式选择已过期时返回，媒体地址留空。`GET /user/asset/expiring` 默认查询即将到期的生成记录，可指定 `source=upload`。
 - 启用自动过期后，`expiring` 展示所有已登记有效期限、未收录、无引用且不受项目保护的来源。未关联项目与原项目已彻删的素材统一按实际的 `source_expires_at` 倒计时，`notice_days` 仅用于到期提醒和启用等待期。
+- 正式实例按巡检间隔分批核验未登记的历史来源。除原项目已彻删的记录外，无来源项目且有正式解绑或取消收录记录的生成、成片、上传和引入素材也参与核验。通过后从补登记时按当前规则计算完整期限，不追溯创建日期，不重置已有期限。
 - 即将过期的列表响应在 `items`、`total` 之外提供 `retention_policy`，包括 `enabled`、`generated_days`、`compose_days`、`upload_days`、`notice_days`。天数用于说明当前新素材的规则。已有素材的实际期限以 `source_expires_at` 为准，未启用时不展示到期提示。
 - 自动巡检按 `notice_days` 提前发送 `system` 站内消息，遵守平台及用户的系统消息开关。每轮按素材本人、空间和来源页合并，已提醒的素材不重复发送，解除引用后重新获得保护期的除外。跳转地址为 `/assets?source=generated|upload&retention=expiring&team_id=空间编号`，个人空间编号为 0。
 - 来源项目仍存在或可恢复的普通生成、合成、上传和引入记录不自动过期，不参与到期提醒和试算。活跃项目下未收录且无引用的记录返回 `retention_status=project`，省略 `source_expires_at`，仍可通过 `retention=unused` 查找和主动清理。管理端资产列表用 `project_retained` 表示已核实来源项目仍在。来源项目彻删后，保留的已登记记录至少再享有一个保护期。
 - 资产页确认清理最后入口时，来源项目仍活跃也允许立即核验并清理独占且无引用的文件。项目回收站、其他引用、收录和文件身份核验仍生效。已在旧规则下过期的项目记录不会自动恢复，仍有来源项目的原文件不会继续自动清理。
-- 上传可附 `canvas_id` 由服务端核对所属项目与编辑权限。普通上传可附 `library_category` 同时收录。单文件限制之外，按上传者限制请求频率与最近 5 分钟上传量（`UPLOAD_BURST_MB` 默认 2048 MiB）。保留幂等预占和媒体格式检查。超过约 64 MB 的文件由创作端走 OSS 分片直传（`/user/asset/upload/init` → 浏览器 PUT 分片 → `/complete`），不经过 API 请求体；未配置 OSS 时回退中转上传并仍受 `UPLOAD_MAX_MB` 限制。
+- 上传可附 `canvas_id` 由服务端核对所属项目与编辑权限。普通上传可附 `library_category` 同时收录。单文件限制之外，按上传者限制请求频率与最近 5 分钟上传量（`UPLOAD_BURST_MB` 默认 2048 MiB）。保留幂等预占和媒体格式检查。文件达到 64 MiB 时，创作端使用 OSS 分片直传。MP4/MOV 素材和成片优先走 `/user/asset/multipart/init` 断点续传。未启用续传、旧版缺少该接口或其他类型文件走 `/user/asset/upload/init`。存储不支持直传时回退中转上传，仍受 `UPLOAD_MAX_MB` 限制。
 - 旧 `storage-summary` 只做兼容统计。`source_expires_at` 为预计过期的 Unix 秒，受保护或未启用的来源不显示倒计时。`source_remove_reason` 区分 `manual`、`expired` 和 `project`。项目来源与实际使用位置独立。
 - 加工文件和明确标记的辅助附件满 7 天且无引用后可自动软删除，再保留 30 天。历史记录缺少文件登记时，后台先[核验源文件并补登](docs/asset-reconcile.md#源站自动核验)，无法核实则保留。历史软删的加工文件和附件从独立引用复核通过起另保留 30 天。到期重新检查原件与封面，确认无引用才进入彻底删除队列。普通上传不因当过头像或封面而自动清理。详见[上传与回收](docs/asset-protection.md#上传用途与自动回收)。
 - 收录不改文件、ID、来源或空间，不触发额外上传。取消收录保留现有来源和引用。原来源已移除的有效资产可从画布重新收录，上传记录或生成历史不会重新出现。已收录加工文件免于自动回收。
@@ -409,6 +415,7 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/banner` | 首页轮播（上架且在生效期内，按 sort_order 倒序，最多 10 条） |
+| GET | `/login-showcase?locale=ja` | 登录页展示，只返回 id / cover_url / video_url。仅包含有效期内上架的通用素材和指定语言素材，按 sort_order、id 倒序，最多 10 条。未传语言仅返回通用素材。 |
 | GET | `/notice`、`/notice/:id` | 已发布公告（置顶优先），分页 |
 | GET | `/work` | 作品信息流（已发布，精选优先），`keyword, category, featured=1, user_id, page, page_size` |
 | GET | `/author/:id` | 作者主页：`{ id, nickname, joined_at, work_count, like_total, view_total, mine }` |
@@ -455,6 +462,7 @@
 | GET / POST / PUT / DELETE | `/admin/category`、`/admin/category/:id` | 分类：name / scope / sort_order / status；列表 `scope?, keyword?, status?`，不分页 |
 | DELETE | `/admin/work/:id` | 删除作品 |
 | GET / POST / PUT / DELETE | `/admin/banner`、`/admin/banner/:id` | 轮播 Banner：title / subtitle / tag / cover_url / video_url / link_url / cta / sort_order / status / starts_at / ends_at |
+| GET / POST / PUT / DELETE | `/admin/login-showcase`、`/admin/login-showcase/:id` | 登录页展示，列表同 Banner 分页、keyword、status。title 仅后台可见，locale 为空表示全部语言，支持 zh / zh-tw / en / fr / ja / ru / vi。cover_url、video_url 至少一项，替换素材时两项一起提交。sort_order / status / starts_at / ends_at 同 Banner。旧数据和作品推荐归首页，展示位置由路由固定。 |
 | GET / POST / PUT / DELETE | `/admin/notice`、`/admin/notice/:id` | 公告：title / content / type(system\|activity) / pinned / status |
 | GET | `/admin/notification/types` | 通知类型候选（配置全局开关的下拉来源）：`{ types: [{ type, label, desc, enabled, globally_off }] }`；全局开关写入 `PUT /admin/setting/:key`（key=`NotificationTypesEnabled`，逗号分隔） |
 | GET | `/admin/skill` | 技能模板列表，`category?, keyword?, status?, source?(official\|user)` |
@@ -814,7 +822,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | GET | `/admin/asset/legacy-migration` | 返回自动清理开关、等待启用的素材及回收站项目数、最近一次手动登记的结果。auto_project_enrollment 表示支持旧项目自动补登记，legacy_projects 是尚未登记的旧项目总数。非超级管理员不返回操作人编号 |
 | POST | `/admin/asset/legacy-migration/preview` | 只读试算，提交 `after_asset` 和 `after_project`。初值为 0，每批最多 100 条旧来源与 10 个旧项目，`has_more` 为真时将 `next_asset`、`next_project` 原样作为下一批游标，-1 表示该类已结束 |
 | POST | `/admin/asset/legacy-migration/confirm` | 仅超级管理员，且要求自动清理未开启。提交本批原始游标、试算返回的 `revision` 和 `confirm:true`。服务端锁定并重新核验，校验不通过时整批回滚。只登记本批合格项，待之后开启策略时起算 |
-| POST | `/admin/asset/cleanup-preview` | 只读扫描最多 500 条新版来源，`limited` 表示还有更多。`bytes` 是候选独占原件的估算值，实际释放以对象存储确认结果为准 |
+| POST | `/admin/asset/cleanup-preview` | 按登记到期时间从早到晚只读扫描最多 500 条来源，`limited` 表示还有更多。`expiring` 统计本批通过核验且仍在倒计时的来源，不受 `notice_days` 限制。到期候选单列为 `eligible`，`bytes` 只估算其独占原件，实际释放以对象存储确认结果为准 |
 
 资产上传默认按用户每分钟限制 30 次请求，5 分钟预占量上限由 `UPLOAD_BURST_MB` 配置，默认 2048 MiB。新增来源自动过期与项目自动清理默认关闭。首次开启或重新开启后，先等待一个提醒期。启用前先核对 [生命周期与保护条件](docs/asset-protection.md)。升级时先发布支持无容量字段的客户端，再切换 API。任务结果主动移除时返回 `result_removed=true`，自动到期或无法区分原因的早期失效结果仍返回 `result_expired=true`，任务状态、消耗与账务记录保留。
 
@@ -1454,7 +1462,7 @@ worker 每轮：
 例如提交 `{"scope":"generated","ids":[42,51]}`。若 42 是本人的生成记录，51 不在该列表，成功响应的 `data` 为 `{"removed":[42],"missing":[51],"queued_ids":[],"kept_ids":[42]}`。`missing` 也包括已从该范围移除、其他用户、其他空间或不存在的 ID。回收中项目的素材即使显示在未关联分组，也跳过移除并计入 `missing`。
 
 - 列表和详情的 `project_recovering` 表示项目仍可恢复，此时不允许移除来源记录或取消收录。`in_use` 表示已登记的引用或草稿保护，可与收录同时成立。
-- 资产清理默认不选中任何记录。`unused` 匹配未关联项目或原项目已删除的来源，且要求 90 天未使用。活跃项目中 90 天未使用的来源单独使用 `unused_project`，预览附带 `project_id`、`origin_project_name`、`project_state`。创建、取消收录和最近解绑时间均参与判断。
+- 资产清理默认不选中任何记录。`unused` 匹配未关联项目或原项目已删除的来源，且要求闲置时间达到当前来源保留天数。活跃项目中达到同一来源闲置标准的素材单独使用 `unused_project`，预览附带 `project_id`、`origin_project_name`、`project_state`。创建、取消收录和最近解绑时间均参与判断。
 - 其他画布或任务仍在用的素材也能从指定列表移除。移除记录不写 `deleted_at`，已有画布、历史版本和生成任务保留，按原授权继续使用受保护的素材。资产没有单独的回收站或恢复接口。
 - 新版客户端在用户确认清理文件后，按下表传入本次授权范围。服务端只对本次移除后既无来源记录也未收录的普通素材立即复核。已收录、仍有引用、项目仍可恢复、文件共享或无法核验时保留文件。
 

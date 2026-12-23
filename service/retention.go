@@ -49,13 +49,13 @@ func runRetention(ctx context.Context) {
 					enrollment = time.Now().Add(time.Duration(p.ScanMinutes) * time.Minute)
 				}
 			}
-			// 只补未来期限，启用等待期内也能处理已彻删项目的旧来源。
+			// 只补未来期限，启用等待期内也可核验项目彻删或引用解除后的旧来源。
 			if !time.Now().Before(sourceEnrollment) {
 				scan, cancel := context.WithTimeout(ctx, time.Minute)
-				sourceCursor, err = model.EnrollRetiredProjectSources(scan, sourceCursor)
+				sourceCursor, err = model.EnrollLegacySources(scan, sourceCursor)
 				cancel()
 				if err != nil {
-					common.SysError("已清理项目的历史来源补登记未完成，将重新核验")
+					common.SysError("生成和上传历史补登记未完成，将重新核验")
 				} else if sourceCursor == 0 {
 					sourceEnrollment = time.Now().Add(time.Duration(p.ScanMinutes) * time.Minute)
 				}

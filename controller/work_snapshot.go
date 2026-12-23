@@ -34,8 +34,15 @@ func nextWorkSnapshot(w *model.Work, fields map[string]any) (model.Work, bool) {
 // publishWork 创建时 fields 为 nil。作品行、快照和文件绑定同一事务提交。
 // 旧记录仅在作者更改授权或主动刷新时升级，编辑标题、上下架不会读取最新画布。
 func publishWork(w *model.Work, fields map[string]any, refresh bool) error {
+	return publishWorkWithPlayback(w, fields, refresh, nil)
+}
+
+func publishWorkWithPlayback(w *model.Work, fields map[string]any, refresh bool, job *model.PlaybackJob) error {
 	create := fields == nil
 	next, changed := nextWorkSnapshot(w, fields)
+	if !create && !w.PlaybackPublishable() && (fields["status"] == model.WorkStatusPublished || changed || refresh) {
+		return model.ErrPlaybackPending
+	}
 	if !create && !refresh && fields["status"] == model.WorkStatusPublished && w.NeedsPublishConsent() && next.NeedsPublishConsent() {
 		return model.ErrWorkPublishConsent
 	}
@@ -56,6 +63,9 @@ func publishWork(w *model.Work, fields map[string]any, refresh bool) error {
 		now := common.GetTimestamp()
 		if create {
 			next.CreatedAt, next.UpdatedAt, next.PublishedAt = now, now, now
+			if err := model.BindPlayback(tx, &next, job); err != nil {
+				return err
+			}
 			if err := tx.Create(&next).Error; err != nil {
 				return err
 			}

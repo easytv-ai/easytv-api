@@ -39,11 +39,16 @@ func EnrollLegacyTrash(ctx context.Context, after int) (int, error) {
 	})
 }
 
-// 只复核原项目已清理的旧来源。之前可能受项目画布或历史版本保护；
-// 收录或被其他内容使用的素材维持原状，后续巡检再次核验。
-func EnrollRetiredProjectSources(ctx context.Context, after int) (int, error) {
+const retiredProjectOrigin = "origin_project_id>0 AND NOT EXISTS (SELECT 1 FROM project p WHERE p.id=asset.origin_project_id)"
+
+// 保留原项目已彻删的范围。无来源项目的旧记录还需有取消收录或正式解绑的证据，
+// 不能仅因当前无人使用就追溯计时。登记前仍核验文件、项目和全部剩余引用。
+func EnrollLegacySources(ctx context.Context, after int) (int, error) {
 	return enrollLegacyPage(ctx, func(tx *gorm.DB, policy RetentionPolicy) (int, error) {
-		page, err := retiredSourcePage(tx, retiredSourceRows(tx), policy, after, true)
+		scope := unregisteredSourceRows(tx).Where("(" + retiredProjectOrigin + ") OR " +
+			"(COALESCE(origin_project_id,0)=0 AND (last_unreferenced_at>0 OR " +
+			"EXISTS (SELECT 1 FROM storage_file_ref r WHERE r.updated_at>0 AND " + lifecycleReleasedRef + ")))")
+		page, err := retiredSourcePage(tx, scope, policy, after, true)
 		return page.Next, err
 	})
 }
@@ -54,8 +59,7 @@ func unregisteredSourceRows(tx *gorm.DB) *gorm.DB {
 }
 
 func retiredSourceRows(tx *gorm.DB) *gorm.DB {
-	return unregisteredSourceRows(tx).Where("origin_project_id>0").
-		Where("NOT EXISTS (SELECT 1 FROM project p WHERE p.id=asset.origin_project_id)")
+	return unregisteredSourceRows(tx).Where(retiredProjectOrigin)
 }
 
 const retiredPageSize = 50
@@ -104,7 +108,7 @@ func BackfillRetiredSources(db *gorm.DB, user, team, after int, revision int64, 
 	return backfillSources(db, user, team, after, revision, ids, retiredSourceRows)
 }
 
-// 仅供显式补登记。自动巡检仍只扫描原项目已彻删的历史素材。
+// 手动核验允许选择从未使用过的无项目记录，不要求曾经解绑。
 func BackfillUnassignedSources(db *gorm.DB, user, team, after int, revision int64, ids []int) (RetiredSourceReport, error) {
 	return backfillSources(db, user, team, after, revision, ids, func(tx *gorm.DB) *gorm.DB {
 		return unregisteredSourceRows(tx).Where("COALESCE(origin_project_id,0)=0")

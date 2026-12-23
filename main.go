@@ -10,6 +10,7 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/constant"
+	"easytv-api/controller"
 	"easytv-api/logger"
 	"easytv-api/middleware"
 	"easytv-api/model"
@@ -119,6 +120,9 @@ func main() {
 			go service.ServeMediaQueue(context.Background(), concurrency)
 		}
 		go startBackgroundTasks()
+		if service.PlaybackWorkerEnabled() {
+			go service.ServePlaybackQueue(context.Background(), controller.NotifyWorkPublished)
+		}
 		go monitorAssetStorage()
 	}
 
@@ -210,6 +214,12 @@ func startBackgroundTasks() {
 			time.Sleep(60 * time.Second)
 			if err := model.SyncSettings(); err != nil {
 				common.SysError("sync settings failed: " + err.Error())
+			}
+			// 联调实例不运行过期巡检，仍要同步其他实例保存的素材期限。
+			if dev {
+				if _, err := model.ReadRetentionPolicy(); err != nil {
+					common.SysError("同步素材保留规则失败，继续使用上次读取的规则")
+				}
 			}
 			setting.LoadSmsConfigFromDB()
 			providers.RefreshProviderFromSettings()

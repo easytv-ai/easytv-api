@@ -140,16 +140,26 @@ func ProbeMedia(ctx context.Context, path string) (float64, bool) {
 // ProbeMediaInfo 取时长、首条视频流宽高与是否有音轨。src 可以是本地路径或 ffprobe 能读的地址。
 func ProbeMediaInfo(ctx context.Context, src string) (dur float64, width, height int, hasAudio bool) {
 	cmd := exec.CommandContext(ctx, FFprobeBin(), "-v", "error",
-		"-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", src)
+		"-show_entries", "format=duration:stream=codec_type,width,height:stream_tags=rotate:stream_side_data=rotation", "-of", "json", src)
 	out, err := cmd.Output()
 	if err != nil {
 		return 0, 0, 0, false
 	}
+	return parseMediaInfo(out)
+}
+
+func parseMediaInfo(out []byte) (dur float64, width, height int, hasAudio bool) {
 	var r struct {
 		Streams []struct {
 			CodecType string `json:"codec_type"`
 			Width     int    `json:"width"`
 			Height    int    `json:"height"`
+			Tags      struct {
+				Rotate string `json:"rotate"`
+			} `json:"tags"`
+			SideData []struct {
+				Rotation *int `json:"rotation"`
+			} `json:"side_data_list"`
 		} `json:"streams"`
 		Format struct {
 			Duration string `json:"duration"`
@@ -164,6 +174,17 @@ func ProbeMediaInfo(ctx context.Context, src string) (dur float64, width, height
 		case "video":
 			if width == 0 {
 				width, height = s.Width, s.Height
+				// 手机竖拍常保留横向编码尺寸，用 display matrix 标明播放方向。
+				rotation, _ := strconv.Atoi(s.Tags.Rotate)
+				for _, item := range s.SideData {
+					if item.Rotation != nil {
+						rotation = *item.Rotation
+						break
+					}
+				}
+				if rotation%180 == 90 || rotation%180 == -90 {
+					width, height = height, width
+				}
 			}
 		case "audio":
 			hasAudio = true

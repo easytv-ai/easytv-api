@@ -16,7 +16,8 @@ const lifecycleMatch = `(r.asset_id=asset.id OR (COALESCE(r.asset_id,0)=0 AND
 const draftRefActive = "(r.owner_type='canvas_draft' AND r.updated_at>UNIX_TIMESTAMP()-600)"
 const lifecycleLive = "(r.active=1 OR " + draftRefActive + ")"
 const lifecycleUsed = "EXISTS(SELECT 1 FROM storage_file_ref r WHERE " + lifecycleLive + " AND " + lifecycleMatch + " AND " + lifecycleRef + ")"
-const lifecycleLast = "COALESCE((SELECT MAX(r.updated_at) FROM storage_file_ref r WHERE r.active=0 AND r.owner_type<>'canvas_draft' AND " + lifecycleMatch + " AND " + lifecycleRef + "),0)"
+const lifecycleReleasedRef = "r.active=0 AND r.owner_type<>'canvas_draft' AND " + lifecycleMatch + " AND " + lifecycleRef
+const lifecycleLast = "COALESCE((SELECT MAX(r.updated_at) FROM storage_file_ref r WHERE " + lifecycleReleasedRef + "),0)"
 
 // 来源项目仍在（含可恢复项目）时暂停自动过期。活跃项目本身不算引用，不阻止主动删除。
 const sourceProjectQuery = "SELECT 1 FROM project p WHERE p.id=" + assetOriginID + " AND p.team_id=asset.team_id AND (p.team_id>0 OR p.user_id=asset.user_id)"

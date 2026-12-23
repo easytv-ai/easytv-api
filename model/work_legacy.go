@@ -17,10 +17,13 @@ func (w *Work) NeedsPublishConsent() bool {
 func adminPublishWork(id int, fields map[string]any, review bool) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var w Work
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,status,snapshot_id,canvas_id,show_process,open_source,source_canvas_id").Where("id = ?", id).First(&w).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,status,snapshot_id,canvas_id,show_process,open_source,source_canvas_id,playback_status").Where("id = ?", id).First(&w).Error; err != nil {
 			return wrapNotFound(err)
 		}
 		if !review || w.Status == WorkStatusRejected {
+			if !w.PlaybackPublishable() {
+				return ErrPlaybackPending
+			}
 			if w.NeedsPublishConsent() {
 				return ErrWorkPublishConsent
 			}

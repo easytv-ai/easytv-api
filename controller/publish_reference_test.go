@@ -163,7 +163,7 @@ func TestPublishedVersionBannerLinkAndUGC(t *testing.T) {
 	m.ExpectQuery("SELECT .* FROM .banner. .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id", "link_url", "link_work_id"}).AddRow(88, b.LinkUrl, 9))
 	m.ExpectExec("UPDATE .banner. SET .link_url.=.,.updated_at.=. WHERE").WillReturnResult(sqlmock.NewResult(0, 1))
 	m.ExpectCommit()
-	if err := model.UpdateBannerFields(88, map[string]any{"link_url": "/watch/9"}); err != nil {
+	if err := model.UpdateBannerFields(model.BannerHome, 88, map[string]any{"link_url": "/watch/9"}); err != nil {
 		t.Fatal(err)
 	}
 	m.ExpectQuery("SELECT .* FROM .banner. .*banner.work_snapshot_id.*banner.work_media_hash.*deleted_at.*link_work_id.*banner.link_work_snapshot_id.*banner.link_work_media_hash.*deleted_at").WillReturnRows(sqlmock.NewRows([]string{"id"}))

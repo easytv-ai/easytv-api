@@ -10,8 +10,16 @@ import (
 
 // ===== 内容运营：轮播 Banner / 公告 =====
 
-// Banner 创作台首页轮播（运营维护）。
+// 旧数据及作品推荐默认归首页。展示位置由服务端路由决定，管理接口不可更改。
+const (
+	BannerHome  = "home"
+	BannerLogin = "login"
+)
+
+// Banner 首页轮播与登录页展示共用素材和排期字段。
 type Banner struct {
+	Placement string `json:"placement" gorm:"type:varchar(16);not null;default:home;index"`
+	Locale    string `json:"locale" gorm:"type:varchar(12);not null;default:''"`
 	WorkPublication
 	LinkWorkId         int            `json:"-" gorm:"default:null"`
 	LinkWorkSnapshotId *int           `json:"link_work_snapshot_id,omitempty" gorm:"default:null"`
@@ -74,22 +82,41 @@ func (b *Banner) Insert() error {
 	return DB.Create(b).Error
 }
 
+func activeBanners(placement string) *gorm.DB {
+	now := common.GetTimestamp()
+	return DB.Model(&Banner{}).Where("placement = ?", placement).
+		Where("status = ? AND (starts_at = 0 OR starts_at <= ?) AND (ends_at = 0 OR ends_at > ?)", ContentStatusOn, now, now).
+		Order("sort_order desc, id desc").Limit(10)
+}
+
+// 登录页名称仅供后台检索，公开响应只包含素材。
+type LoginShowcaseItem struct {
+	Id       int    `json:"id"`
+	CoverUrl string `json:"cover_url"`
+	VideoUrl string `json:"video_url"`
+}
+
+func GetLoginShowcase(locale string) (list []LoginShowcaseItem, err error) {
+	err = activeBanners(BannerLogin).Select("id, cover_url, video_url").
+		Where("(locale = '' OR locale = ?)", locale).
+		Where("(cover_url <> '' OR video_url <> '')").Find(&list).Error
+	return list, err
+}
+
 // GetActiveBanners 上架且在生效时间窗内，按 sort_order 倒序。
 func GetActiveBanners() (list []*Banner, err error) {
-	now := common.GetTimestamp()
 	// 历史创作伙伴推荐只保存了 /watch/{id}。新推荐即便运营改了链接，也保留原作品依赖。
 	published := publishedReferences(DB, "banner.")
 	linked := publishedReferences(DB, "banner.link_")
-	err = DB.Where("status = ? AND (starts_at = 0 OR starts_at <= ?) AND (ends_at = 0 OR ends_at > ?)", ContentStatusOn, now, now).
+	err = activeBanners(BannerHome).
 		Where("(COALESCE(source_work_id, 0) = 0 OR source_work_id IN (?))", published).
-		Where("((COALESCE(link_work_id,0)=0 AND SUBSTRING_INDEX(SUBSTRING_INDEX(COALESCE(link_url, ''),CHAR(63),1),'#',1) NOT REGEXP '^/watch/[0-9]+/{0,1}$') OR COALESCE(NULLIF(link_work_id,0),CAST(SUBSTRING(link_url, 8) AS UNSIGNED)) IN (?))", linked).
-		Order("sort_order desc, id desc").Limit(10).Find(&list).Error
+		Where("((COALESCE(link_work_id,0)=0 AND SUBSTRING_INDEX(SUBSTRING_INDEX(COALESCE(link_url, ''),CHAR(63),1),'#',1) NOT REGEXP '^/watch/[0-9]+/{0,1}$') OR COALESCE(NULLIF(link_work_id,0),CAST(SUBSTRING(link_url, 8) AS UNSIGNED)) IN (?))", linked).Find(&list).Error
 	return list, err
 }
 
 // GetBanners 管理端列表。
-func GetBanners(keyword string, status *int, pageInfo *common.PageInfo) (list []*Banner, total int64, err error) {
-	query := DB.Model(&Banner{})
+func GetBanners(placement, keyword string, status *int, pageInfo *common.PageInfo) (list []*Banner, total int64, err error) {
+	query := DB.Model(&Banner{}).Where("placement = ?", placement)
 	if keyword != "" {
 		query = query.Where("title LIKE ?", "%"+keyword+"%")
 	}
@@ -103,16 +130,16 @@ func GetBanners(keyword string, status *int, pageInfo *common.PageInfo) (list []
 	return list, total, err
 }
 
-func UpdateBannerFields(id int, fields map[string]any) error {
+func UpdateBannerFields(placement string, id int, fields map[string]any) error {
 	fields["updated_at"] = common.GetTimestamp()
-	if link, ok := fields["link_url"].(string); ok {
+	if link, ok := fields["link_url"].(string); ok && placement == BannerHome {
 		return updateLinkedBanner(id, fields, link)
 	}
-	return updateOne(DB.Model(&Banner{}).Where("id = ?", id), fields)
+	return updateOne(DB.Model(&Banner{}).Where("id = ? AND placement = ?", id, placement), fields)
 }
 
-func DeleteBanner(id int) error {
-	return deleteOne(DB.Where("id = ?", id), &Banner{})
+func DeleteBanner(placement string, id int) error {
+	return deleteOne(DB.Where("id = ? AND placement = ?", id, placement), &Banner{})
 }
 
 // ----- Notice -----

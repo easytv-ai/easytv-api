@@ -128,10 +128,14 @@ func SetAdminRouter(router *gin.Engine) {
 		// 内容运营：Banner / 公告
 		// 运营素材上传：只存文件、不建资产行
 		adminRouter.POST("/upload", controller.AdminUpload)
-		adminRouter.GET("/banner", controller.AdminGetBanners)
-		adminRouter.POST("/banner", controller.AdminCreateBanner)
-		adminRouter.PUT("/banner/:id", controller.AdminUpdateBanner)
-		adminRouter.DELETE("/banner/:id", controller.AdminDeleteBanner)
+		adminRouter.GET("/banner", controller.HomeBanners.List)
+		adminRouter.POST("/banner", controller.HomeBanners.Create)
+		adminRouter.PUT("/banner/:id", controller.HomeBanners.Update)
+		adminRouter.DELETE("/banner/:id", controller.HomeBanners.Delete)
+		adminRouter.GET("/login-showcase", controller.LoginShowcase.List)
+		adminRouter.POST("/login-showcase", controller.LoginShowcase.Create)
+		adminRouter.PUT("/login-showcase/:id", controller.LoginShowcase.Update)
+		adminRouter.DELETE("/login-showcase/:id", controller.LoginShowcase.Delete)
 		adminRouter.GET("/notice", controller.AdminGetNotices)
 		adminRouter.POST("/notice", controller.AdminCreateNotice)
 		adminRouter.PUT("/notice/:id", controller.AdminUpdateNotice)

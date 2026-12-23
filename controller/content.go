@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"net/url"
 	"strings"
 
 	"easytv-api/common"
@@ -59,9 +60,26 @@ func statusFilter(c *gin.Context) (*int, bool) {
 	return &s, true
 }
 
-// ----- Banner 管理 -----
+func GetPublicLoginShowcase(c *gin.Context) {
+	locale := strings.ToLower(strings.TrimSpace(c.Query("locale")))
+	list, err := model.GetLoginShowcase(locale)
+	if err != nil {
+		respondModelError(c, err, "查询失败")
+		return
+	}
+	common.ApiSuccess(c, list)
+}
+
+// 由路由绑定位置，不能通过提交 placement 移动素材或操作其他位置的记录。
+type bannerAdmin string
+
+const (
+	HomeBanners   bannerAdmin = model.BannerHome
+	LoginShowcase bannerAdmin = model.BannerLogin
+)
 
 type bannerPayload struct {
+	Locale    *string `json:"locale"`
 	Title     *string `json:"title"`
 	Subtitle  *string `json:"subtitle"`
 	Tag       *string `json:"tag"`
@@ -75,7 +93,7 @@ type bannerPayload struct {
 	EndsAt    *int64  `json:"ends_at"`
 }
 
-func (p *bannerPayload) fields() (map[string]any, string) {
+func (p *bannerPayload) fields(placement bannerAdmin, creating bool) (map[string]any, string) {
 	f := map[string]any{}
 	if p.Title != nil {
 		t := trimLimit(*p.Title, 100)
@@ -117,16 +135,52 @@ func (p *bannerPayload) fields() (map[string]any, string) {
 	if p.EndsAt != nil {
 		f["ends_at"] = *p.EndsAt
 	}
+
+	if placement == LoginShowcase {
+		if p.LinkUrl != nil || p.Cta != nil || p.Tag != nil || p.Subtitle != nil {
+			return nil, "登录页展示不支持跳转链接、按钮、标签或副标题"
+		}
+		if p.Locale != nil {
+			lang := strings.ToLower(strings.TrimSpace(*p.Locale))
+			switch lang {
+			case "", "zh", "zh-tw", "en", "fr", "ja", "ru", "vi":
+				f["locale"] = lang
+			default:
+				return nil, "不支持的展示语言"
+			}
+		}
+		if creating || p.CoverUrl != nil || p.VideoUrl != nil {
+			cover, _ := f["cover_url"].(string)
+			video, _ := f["video_url"].(string)
+			if cover == "" && video == "" {
+				return nil, "请提供图片或视频"
+			}
+			for _, raw := range []string{cover, video} {
+				if raw == "" {
+					continue
+				}
+				u, err := url.Parse(raw)
+				if err != nil || !(u.Host != "" && (u.Scheme == "https" || u.Scheme == "http") || strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//")) {
+					return nil, "无效的素材地址"
+				}
+			}
+		}
+		start, _ := f["starts_at"].(int64)
+		end, _ := f["ends_at"].(int64)
+		if start < 0 || end < 0 || (end > 0 && end <= start) {
+			return nil, "无效的展示时间"
+		}
+	}
 	return f, ""
 }
 
-func AdminGetBanners(c *gin.Context) {
+func (a bannerAdmin) List(c *gin.Context) {
 	status, ok := statusFilter(c)
 	if !ok {
 		common.ApiErrorMsg(c, "无效的状态")
 		return
 	}
-	list, total, err := model.GetBanners(strings.TrimSpace(c.Query("keyword")), status, parsePageInfo(c))
+	list, total, err := model.GetBanners(string(a), strings.TrimSpace(c.Query("keyword")), status, parsePageInfo(c))
 	if err != nil {
 		respondModelError(c, err, "查询失败")
 		return
@@ -134,7 +188,7 @@ func AdminGetBanners(c *gin.Context) {
 	pagedResponse(c, list, total)
 }
 
-func AdminCreateBanner(c *gin.Context) {
+func (a bannerAdmin) Create(c *gin.Context) {
 	var req bannerPayload
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -144,16 +198,17 @@ func AdminCreateBanner(c *gin.Context) {
 		common.ApiErrorMsg(c, "请填写标题")
 		return
 	}
-	f, msg := req.fields()
+	f, msg := req.fields(a, true)
 	if msg != "" {
 		common.ApiErrorMsg(c, msg)
 		return
 	}
-	b := &model.Banner{}
+	b := &model.Banner{Placement: string(a)}
 	str := func(k string) string {
 		v, _ := f[k].(string)
 		return v
 	}
+	b.Locale = str("locale")
 	b.Title, b.Subtitle, b.Tag = str("title"), str("subtitle"), str("tag")
 	b.CoverUrl, b.VideoUrl, b.LinkUrl, b.Cta = str("cover_url"), str("video_url"), str("link_url"), str("cta")
 	if v, ok := f["sort_order"].(int); ok {
@@ -175,7 +230,7 @@ func AdminCreateBanner(c *gin.Context) {
 	common.ApiSuccess(c, b)
 }
 
-func AdminUpdateBanner(c *gin.Context) {
+func (a bannerAdmin) Update(c *gin.Context) {
 	id := paramInt(c, "id")
 	if id == 0 {
 		common.ApiErrorMsg(c, "无效的 Banner ID")
@@ -186,7 +241,7 @@ func AdminUpdateBanner(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
-	f, msg := req.fields()
+	f, msg := req.fields(a, false)
 	if msg != "" {
 		common.ApiErrorMsg(c, msg)
 		return
@@ -195,20 +250,20 @@ func AdminUpdateBanner(c *gin.Context) {
 		common.ApiErrorMsg(c, "没有需要更新的字段")
 		return
 	}
-	if err := model.UpdateBannerFields(id, f); err != nil {
+	if err := model.UpdateBannerFields(string(a), id, f); err != nil {
 		respondModelError(c, err, "更新失败")
 		return
 	}
 	common.ApiSuccess(c, nil)
 }
 
-func AdminDeleteBanner(c *gin.Context) {
+func (a bannerAdmin) Delete(c *gin.Context) {
 	id := paramInt(c, "id")
 	if id == 0 {
 		common.ApiErrorMsg(c, "无效的 Banner ID")
 		return
 	}
-	if err := model.DeleteBanner(id); err != nil {
+	if err := model.DeleteBanner(string(a), id); err != nil {
 		respondModelError(c, err, "删除失败")
 		return
 	}
