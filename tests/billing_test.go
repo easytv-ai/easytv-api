@@ -264,6 +264,27 @@ func TestEstimateTaskPointsImageTiers(t *testing.T) {
 	expect(`{"count":1}`, `[{"asset_id":1,"role":"reference_image"},{"asset_id":2,"role":"style"}]`, 9)
 }
 
+func TestImagePriceByTask(t *testing.T) {
+	mock := initMockDB(t)
+	for _, tc := range []struct {
+		name, factors, params, inputs string
+		base, want                    int
+	}{
+		{"gpt-image-2", `{"image_quality":{"medium":0.909876563,"high":3.613842187},"image_input_ratio":0.14016}`, `{"quality":"std","clarity":"2K"}`, "[]", 8, 8},
+		{"gpt-image-2", `{"image_quality":{"high":3.613842187},"image_input_ratio":0.14016}`, `{"clarity":"2K"}`, `[{"role":"reference_image"}]`, 8, 31},
+		{"dall-e-3", `{"image_input_ratio":0.5}`, `{"style_preset":7}`, `[{"role":"character"}]`, 8, 8},
+		{"gemini-3.1-flash-image", `{"image_output_tier":{"2K":1.45803981,"4K":2.186698294}}`, `{"clarity":"4K","ratio":"16:9"}`, "[]", 13, 29},
+		{"qwen-image-3.0-pro", `{"image_output_tier":{"2K":2.000027}}`, `{"size":"2048x2048","count":2}`, "[]", 6, 26},
+	} {
+		row := sqlmock.NewRows([]string{"id", "model", "type", "unit", "points_per_unit", "status", "price_factors"}).AddRow(1, tc.name, "image", "image", tc.base, 1, tc.factors)
+		mock.ExpectQuery("SELECT .* FROM `model_price` WHERE model = \\?").WillReturnRows(row)
+		got, _, err := service.EstimateTaskPointsWithInputs("image", tc.name, tc.params, tc.inputs, false)
+		if err != nil || got != tc.want {
+			t.Fatalf("%s %s got %d want %d, err=%v", tc.name, tc.params, got, tc.want, err)
+		}
+	}
+}
+
 // TestEstimateTaskPointsAudioSeconds 音频统一按秒：显式 duration 与分段文本估算。
 func TestEstimateTaskPointsAudioSeconds(t *testing.T) {
 	mock := initMockDB(t)

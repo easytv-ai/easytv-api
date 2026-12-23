@@ -12,6 +12,8 @@ import (
 
 type legacyDoc string
 
+var legacyProtectionTables = []string{"work", "skill", "skill_version", "subject", "subject_version", "canvas", "canvas_version", "canvas_workflow", "canvas_timeline", "generation_task", "generation_batch_item", "compose_job", "media_job"}
+
 func TestAssetProtectionPreviewReadOnlyAndRechecked(t *testing.T) {
 	db, m := trackingDB(t)
 	old := DB
@@ -22,7 +24,7 @@ func TestAssetProtectionPreviewReadOnlyAndRechecked(t *testing.T) {
 		WithArgs(1, 3, 8, 7, 9).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7).AddRow(8))
 	m.ExpectQuery("SELECT DISTINCT .* FROM .storage_file_ref. WHERE .*asset_id IN .*ORDER BY asset_id$").
 		WithArgs(7, 8, true, true).WillReturnRows(sqlmock.NewRows([]string{"asset_id"}).AddRow(8))
-	for _, table := range []string{"work", "skill", "subject", "subject_version", "canvas", "canvas_version", "canvas_workflow", "canvas_timeline", "generation_task", "generation_batch_item", "compose_job", "media_job"} {
+	for _, table := range legacyProtectionTables {
 		m.ExpectQuery("SELECT .* FROM ." + table + ". WHERE .*LIMIT ").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	}
 	m.ExpectCommit()
@@ -96,8 +98,14 @@ func TestAssetProtectionLegacyAcrossSpacesAndVersions(t *testing.T) {
 	// 只按候选 ID 过滤，不能按当前作者、当前团队或前 20 条提示过滤。
 	m.ExpectQuery("SELECT .* FROM .work. WHERE deleted_at IS NULL AND .*asset_id IN ").
 		WillReturnRows(sqlmock.NewRows([]string{"asset_id"}))
-	m.ExpectQuery("SELECT .* FROM .skill. WHERE deleted_at IS NULL AND .*graph REGEXP ").
-		WillReturnRows(sqlmock.NewRows([]string{"graph"}))
+	examples := `[{"id":13,"url":"/upload/a.png","name":"14"}]`
+	history := `[{"asset_id":14,"url":"/upload/b.png"}]`
+	m.ExpectQuery("SELECT .* FROM .skill. WHERE deleted_at IS NULL AND .*graph REGEXP .*example_assets REGEXP ").
+		WithArgs(sqlmock.AnyArg(), legacyDoc(examples), "skill").
+		WillReturnRows(sqlmock.NewRows([]string{"graph", "example_assets"}).AddRow("", examples))
+	m.ExpectQuery("SELECT .* FROM .skill_version. WHERE .*example_assets REGEXP ").
+		WithArgs(sqlmock.AnyArg(), legacyDoc(history), "skill_version").
+		WillReturnRows(sqlmock.NewRows([]string{"graph", "example_assets"}).AddRow("", history))
 	m.ExpectQuery("SELECT .* FROM .subject. WHERE deleted_at IS NULL AND .*cover_asset_id IN ").
 		WillReturnRows(sqlmock.NewRows([]string{"cover_asset_id", "voice_asset_id", "refs", "looks"}))
 	looks := `[{"refs":[{"asset_id": "007"}]}]`
@@ -116,8 +124,8 @@ func TestAssetProtectionLegacyAcrossSpacesAndVersions(t *testing.T) {
 	task := `[{"asset_id":12}]`
 	m.ExpectQuery("SELECT .* FROM .generation_task. WHERE status IN .*inputs REGEXP ").WithArgs(legacyDoc(task), sqlmock.AnyArg(), "generation_task").
 		WillReturnRows(sqlmock.NewRows([]string{"inputs", "params"}).AddRow(task, "{}"))
-	protected := map[int]bool{7: false, 8: false, 9: false, 10: false, 1000001: false, 12: false}
-	if err := legacyAssetProtection(db, []int{7, 8, 9, 10, 1000001, 12}, protected); err != nil {
+	protected := map[int]bool{7: false, 8: false, 9: false, 10: false, 1000001: false, 12: false, 13: false, 14: false}
+	if err := legacyAssetProtection(db, []int{7, 8, 9, 10, 1000001, 12, 13, 14}, protected); err != nil {
 		t.Fatal(err)
 	}
 	for id, blocked := range protected {
@@ -140,7 +148,7 @@ func TestAssetProtectionRollsBackOnUnknownReference(t *testing.T) {
 	m.ExpectQuery("SELECT .* FROM .work. WHERE ").
 		WillReturnRows(sqlmock.NewRows([]string{"asset_id"}))
 	m.ExpectQuery("SELECT .* FROM .skill. WHERE ").
-		WillReturnRows(sqlmock.NewRows([]string{"graph"}).AddRow(`{"asset_id":7,`))
+		WillReturnRows(sqlmock.NewRows([]string{"graph", "example_assets"}).AddRow(`{"asset_id":7,`, ""))
 	m.ExpectRollback()
 	if err := DeleteUserAsset(1, 3, 7); !errors.Is(err, ErrAssetCheckIncomplete) || errors.Is(err, ErrAssetProtected) {
 		t.Fatal("引用无法解析时不可继续删除")
@@ -194,7 +202,7 @@ func TestAssetProtectionMontageLegacyAndTracked(t *testing.T) {
 			t.Fatal(err)
 		}
 		protected := map[int]bool{34: false}
-		err = scanLegacyAssetRefs(rows, 0, 1, protected, &legacyScanBudget{rows: 1, bytes: len(doc)})
+		err = scanLegacyAssetRefs(rows, 0, []string{"graph"}, protected, &legacyScanBudget{rows: 1, bytes: len(doc)})
 		rows.Close()
 		if err != nil || !protected[34] {
 			t.Fatalf("missing legacy secondary montage input: %v", err)

@@ -10,17 +10,17 @@ import (
 const publicSkillSQL = "status = ? AND (user_id = 0 OR review_status = ? OR published_version_id > 0)"
 
 type SkillVersion struct {
-	Id           int
-	SkillId      int    `gorm:"index"`
-	UserId       int    `gorm:"index"`
-	Kind         string `gorm:"type:varchar(16)"`
-	Title        string `gorm:"type:varchar(100)"`
-	Category     string `gorm:"type:varchar(50)"`
-	Description  string `gorm:"type:varchar(500)"`
-	CoverAssetId int
-	VideoAssetId int
-	CoverUrl     string `gorm:"type:varchar(1000)"`
-	VideoUrl     string `gorm:"type:varchar(1000)"`
+	Id            int
+	SkillId       int    `gorm:"index"`
+	UserId        int    `gorm:"index"`
+	Kind          string `gorm:"type:varchar(16)"`
+	Title         string `gorm:"type:varchar(100)"`
+	Category      string `gorm:"type:varchar(50)"`
+	Description   string `gorm:"type:varchar(500)"`
+	CoverAssetId  int
+	VideoAssetId  int
+	CoverUrl      string `gorm:"type:varchar(1000)"`
+	VideoUrl      string `gorm:"type:varchar(1000)"`
 	Scene         string `gorm:"type:varchar(200)"`
 	Howto         string `gorm:"type:varchar(500)"`
 	Output        string `gorm:"type:varchar(500)"`
@@ -28,10 +28,10 @@ type SkillVersion struct {
 	ExampleAssets string `gorm:"type:text"`
 	Prompt        string `gorm:"type:text"`
 	Guide         string `gorm:"type:mediumtext"`
-	OutputFormat string `gorm:"type:mediumtext"`
-	Graph        string `gorm:"type:longtext"`
-	GraphNodes   int
-	CreatedAt    int64
+	OutputFormat  string `gorm:"type:mediumtext"`
+	Graph         string `gorm:"type:longtext"`
+	GraphNodes    int
+	CreatedAt     int64
 }
 
 func (SkillVersion) TableName() string { return "skill_version" }

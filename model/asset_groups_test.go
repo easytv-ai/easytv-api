@@ -64,7 +64,7 @@ func TestProjectStopsAutomaticExpiryOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	if assets[0].RetentionStatus != "project" || assets[0].Protected || assets[0].SourceExpiresAt != 0 ||
-		assets[1].RetentionStatus != "expiring" || assets[2].RetentionStatus != "available" || assets[2].SourceExpiresAt != now+30*daySeconds {
+		assets[1].RetentionStatus != "expiring" || assets[2].RetentionStatus != "expiring" || assets[2].SourceExpiresAt != now+30*daySeconds {
 		t.Fatalf("wrong deadlines: %+v %+v %+v", *assets[0], *assets[1], *assets[2])
 	}
 	assets[0].SourceExpiresAt = now - 1
@@ -87,6 +87,64 @@ func TestProjectStopsAutomaticExpiryOnly(t *testing.T) {
 	// expectEnrollmentPolicy 的启用提醒期尚未结束，旧自动过期项同样等待。
 	if err := recheckSourceRetention(DB, removed, now, protected); err != nil || !protected[1] || protected[2] || !protected[3] {
 		t.Fatalf("project retention leaked into manual removal: %v %v", protected, err)
+	}
+}
+
+func TestDeletedProjectExpiryVisibility(t *testing.T) {
+	m := useEnrollmentDB(t)
+	defer currentRetention.Store(currentRetention.Load())
+	p := DefaultRetentionPolicy()
+	now := time.Now().Unix()
+	for _, enabled := range []bool{true, false} {
+		p.Enabled = enabled
+		currentRetention.Store(&p)
+		rows := sqlmock.NewRows([]string{"id", "used", "project_retained", "released"})
+		var assets []*Asset
+		for i := 1; i <= 7; i++ {
+			assets = append(assets, &Asset{Id: i, OriginProjectId: 7, RetentionPolicy: 1, SourceExpiresAt: now - 1, LastUnreferencedAt: now})
+			rows.AddRow(i, i == 3, i == 5, 0)
+		}
+		assets[1].SourceExpiresAt = now + 90*daySeconds
+		assets[3].LibraryCategory = "scene"
+		assets[4].Protected = true // 仍可恢复
+		assets[5].RetentionPolicy = 0
+		assets[6].OriginProjectId = 0 // 从未关联项目，也应立即显示倒计时
+		m.ExpectQuery("SELECT id,.* AS project_retained,.* AS released").WillReturnRows(rows)
+		if err := decorateLifecycle(assets, AssetFilter{}); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"expiring", "expiring", "in_use", "library", "recovering", "unknown", "expiring"}
+		if !enabled {
+			want[0], want[1], want[6] = "available", "available", "available"
+		}
+		for i, a := range assets {
+			if a.RetentionStatus != want[i] || (!enabled && a.SourceExpiresAt != 0) {
+				t.Fatalf("enabled=%v id=%d: status=%s deadline=%d", enabled, a.Id, a.RetentionStatus, a.SourceExpiresAt)
+			}
+		}
+		if enabled && (assets[0].SourceExpiresAt != now+30*daySeconds || assets[1].SourceExpiresAt != now+90*daySeconds) {
+			t.Fatal("early visibility must not shorten grace or original deadlines")
+		}
+	}
+}
+
+func TestExpiringFilterIncludesDeletedProjectOutsideNotice(t *testing.T) {
+	m := useEnrollmentDB(t)
+	defer currentRetention.Store(currentRetention.Load())
+	p := DefaultRetentionPolicy()
+	p.Enabled = true
+	currentRetention.Store(&p)
+	deadline := time.Now().Unix() + 30*daySeconds
+	// 计数、分页都必须在未收录、未使用、项目已解除且期限有效的条件内扩展范围。
+	where := "library_category.*AND NOT EXISTS.*src_id IS NULL AND COALESCE.*project_id.*=0.*retention_policy>0 AND source_expires_at>0"
+	m.ExpectQuery("SELECT count.*" + where).WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(1))
+	m.ExpectQuery("SELECT asset.*" + where).WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "origin_project_id", "retention_policy", "source_expires_at"}).
+		AddRow(1, 1, 7, 1, deadline))
+	m.ExpectQuery("SELECT id,.* AS project_retained,.* AS released").WillReturnRows(sqlmock.NewRows([]string{"id", "used", "project_retained", "released"}).
+		AddRow(1, false, false, 0))
+	list, total, err := GetAssets(AssetFilter{UserId: 1, Space: true, Source: AssetSourceGenerated, Retention: "expiring"}, &common.PageInfo{Page: 1, PageSize: 20})
+	if err != nil || total != 1 || len(list) != 1 || list[0].ProjectState != "deleted" || list[0].RetentionStatus != "expiring" || list[0].SourceExpiresAt != deadline {
+		t.Fatalf("expiring list: %v %d %v", list, total, err)
 	}
 }
 

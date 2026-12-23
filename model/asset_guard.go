@@ -208,6 +208,11 @@ func legacyIDPattern(numbers []string) string {
 		strings.Join(numbers, "|") + `)([^0-9]|$)`
 }
 
+// 只有技能示例图将素材编号存为 id，不能让画布节点等其他对象的 id 参与匹配。
+func legacyExampleIDPattern(numbers []string) string {
+	return `"(asset_)?id"[[:space:]]*:[[:space:]]*(` + strings.Join(numbers, "|") + `)([^0-9]|$)`
+}
+
 // 单个或少量素材先按原文数字筛选，避免对所有长文本计算 SHA2 和执行正则。
 // 大批量则只跑一次合并的正则，避免逐个 ID 反复扫描同一文档。
 func legacyDocCondition(table string, docs, numbers []string, tracked bool) string {
@@ -254,6 +259,7 @@ func legacyAssetProtectionExcept(tx *gorm.DB, ids []int, protected map[int]bool,
 	sources := []source{
 		{"work", []string{"asset_id"}, "deleted_at IS NULL"},
 		{"skill", nil, "deleted_at IS NULL"},
+		{"skill_version", nil, ""},
 		{"subject", []string{"cover_asset_id", "voice_asset_id"}, "deleted_at IS NULL"},
 		{"subject_version", []string{"cover_asset_id", "voice_asset_id"}, ""},
 		{"canvas", nil, ""},
@@ -284,7 +290,11 @@ func legacyAssetProtectionExcept(tx *gorm.DB, ids []int, protected map[int]bool,
 			tracked := StorageTrackingEnabled(tx)
 			conditions = append(conditions, legacyDocCondition(src.table, docs, numbers, tracked))
 			for _, col := range docs {
-				args = append(args, pattern)
+				if col == "example_assets" {
+					args = append(args, legacyExampleIDPattern(numbers))
+				} else {
+					args = append(args, pattern)
+				}
 				fields = append(fields, col)
 			}
 			if tracked {
@@ -295,7 +305,7 @@ func legacyAssetProtectionExcept(tx *gorm.DB, ids []int, protected map[int]bool,
 		if err != nil {
 			return err
 		}
-		err = scanLegacyAssetRefs(rows, len(src.direct), len(fields), protected, &budget)
+		err = scanLegacyAssetRefs(rows, len(src.direct), fields, protected, &budget)
 		if closeErr := rows.Close(); closeErr != nil && err == nil {
 			err = closeErr
 		}
@@ -316,9 +326,9 @@ func legacyAssetProtectionExcept(tx *gorm.DB, ids []int, protected map[int]bool,
 	return nil
 }
 
-func scanLegacyAssetRefs(rows *sql.Rows, direct, count int, protected map[int]bool, budget *legacyScanBudget) error {
-	values := make([]sql.RawBytes, count)
-	dests := make([]any, count)
+func scanLegacyAssetRefs(rows *sql.Rows, direct int, fields []string, protected map[int]bool, budget *legacyScanBudget) error {
+	values := make([]sql.RawBytes, len(fields))
+	dests := make([]any, len(fields))
 	for i := range values {
 		dests[i] = &values[i]
 	}
@@ -345,6 +355,18 @@ func scanLegacyAssetRefs(rows *sql.Rows, direct, count int, protected map[int]bo
 				}
 				if _, ok := protected[id]; ok {
 					protected[id] = true
+				}
+				continue
+			}
+			if fields[i] == "example_assets" {
+				var examples []SkillExampleAsset
+				if err := json.Unmarshal(raw, &examples); err != nil {
+					return err
+				}
+				for _, item := range examples {
+					if _, ok := protected[item.Id]; ok {
+						protected[item.Id] = true
+					}
 				}
 				continue
 			}

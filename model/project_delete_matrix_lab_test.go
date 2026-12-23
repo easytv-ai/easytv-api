@@ -143,7 +143,7 @@ func TestAssetLabProjectDeleteRecoveryMatrix(t *testing.T) {
 		t.Fatalf("unexpected preview %+v", stats)
 	}
 
-	// 管理端回收默认归档，用户选随行仅影响未收录来源。单独的管理员画布恢复不联动项目。
+	// 管理端回收默认归档，用户选随行仅影响未收录来源。
 	l.must(AdminTrashProject(p.Id))
 	l.assertState(a, p, "deleted", true)
 	l.assertState(b, p, "deleted", true)
@@ -153,40 +153,36 @@ func TestAssetLabProjectDeleteRecoveryMatrix(t *testing.T) {
 	l.assertState(a, p, "trashed", true)
 	l.assertState(b, p, "trashed", true)
 	l.assertState(saved, p, "deleted", true)
-	l.must(AdminRestoreCanvas(first.Id))
+	// 模拟旧管理端单独恢复一张画布，活动画布不可被误删。
+	l.must(l.tx.Unscoped().Model(&Canvas{}).Where("id=?", first.Id).Updates(canvasRestoreFields()).Error)
 	l.preview(p, u, "recovery_conflict")
 	l.must(AdminRestoreProject(p.Id))
 	l.assertCount(&Canvas{}, 2, "project_id=? AND deleted_at IS NULL", p.Id)
 
-	// 用户单画布恢复联动所属项目，不应恢复另一张。二次回收不能抹掉独立批次。
-	l.must(TrashProject(u, p.Id))
-	previous := l.preview(p, u, "")
-	if err := RestoreCanvas(u+1, first.Id); !errors.Is(err, ErrNotFound) {
+	l.must(l.tx.Delete(&second).Error)
+	if _, err := RecoverLegacyCanvases(u+1, 0, p.Id); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign restore: %v", err)
 	}
-	l.must(RestoreCanvas(u, first.Id))
-	l.assertState(a, p, "active", false)
-	l.assertCount(&Canvas{}, 1, "id=? AND deleted_at IS NOT NULL", second.Id)
-	l.assertCount(&Project{}, 1, "id=? AND deleted_at IS NULL AND trash_batch='' AND trash_policy=0 AND trash_expires_at=0 AND trash_assets=0", p.Id)
-	l.must(TrashProject(u, p.Id))
-	l.preview(p, u, "recovery_conflict")
-	choices, err := RestoreProjectWithChoices(u, 0, u, p.Id, nil, true)
-	if !errors.Is(err, ErrChooseCanvases) || !choices.Independent || len(choices.Choices) != 1 || choices.Choices[0].Id != second.Id {
-		t.Fatalf("independent recovery %+v: %v", choices, err)
-	}
-	l.assertCount(&Project{}, 1, "id=? AND deleted_at IS NOT NULL", p.Id)
-	one, err := RestoreProjectWithChoices(u, 0, u, p.Id, []int{}, true)
+	legacy, err := RecoverLegacyCanvases(u, 0, p.Id)
 	l.must(err)
-	if one.Restored != 1 {
-		t.Fatalf("empty selection restored %d", one.Restored)
+	if legacy.Restored != 1 {
+		t.Fatal("expected one historical canvas")
 	}
-	l.assertCount(&Canvas{}, 1, "id=? AND deleted_at IS NOT NULL", second.Id)
+	l.must(l.tx.Delete(&second).Error)
 	l.must(TrashProject(u, p.Id))
-	both, err := RestoreProjectWithChoices(u, 0, u, p.Id, []int{second.Id}, true)
+	previous := l.preview(p, u, "")
+	if previous.Canvases != 2 {
+		t.Fatal("historical canvas not included")
+	}
+	if _, err := RecoverLegacyCanvases(u, 0, p.Id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale recovery changed trashed project: %v", err)
+	}
+	both, err := RestoreProjectInSpace(u, 0, u, p.Id)
 	l.must(err)
 	if both.Restored != 2 {
-		t.Fatalf("explicit recovery restored %d", both.Restored)
+		t.Fatalf("project recovery restored %d", both.Restored)
 	}
+	l.assertCount(&Project{}, 1, "id=? AND deleted_at IS NULL AND trash_batch='' AND trash_policy=0 AND trash_expires_at=0 AND trash_assets=0", p.Id)
 	l.must(TrashProject(u, p.Id))
 	if err := ConfirmProjectPurge(ctx, u, 0, p.Id, previous.Revision, true); !errors.Is(err, ErrProjectPurgeChanged) {
 		t.Fatalf("old batch accepted: %v", err)
@@ -233,7 +229,7 @@ func TestAssetLabProjectDeleteTeamMatrix(t *testing.T) {
 			l.assertState(mine, p, "trashed", true)
 			l.assertState(theirs, p, "deleted", true)
 			l.preview(p, admin, "ownership")
-			_, err := RestoreProjectInSpace(admin, team.Id, author, p.Id, nil)
+			_, err := RestoreProjectInSpace(admin, team.Id, author, p.Id)
 			l.must(err)
 			l.must(DeleteProjectComment(comment.Id))
 			l.must(TrashProjectInSpace(author, team.Id, author, p.Id, false))
@@ -264,7 +260,7 @@ func TestAssetLabProjectDeleteTeamMatrix(t *testing.T) {
 				if err := ConfirmProjectPurge(ctx, admin, team.Id, p.Id, adminPlan.Revision, false); !errors.Is(err, ErrNotFound) {
 					t.Fatalf("%s purged after demotion: %v", perm, err)
 				}
-				if _, err := RestoreProjectInSpace(admin, team.Id, author, p.Id, nil); !errors.Is(err, ErrNotFound) {
+				if _, err := RestoreProjectInSpace(admin, team.Id, author, p.Id); !errors.Is(err, ErrNotFound) {
 					t.Fatalf("%s restored after demotion: %v", perm, err)
 				}
 			}

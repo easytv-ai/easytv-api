@@ -1,9 +1,6 @@
 package model
 
-import (
-	"gorm.io/gorm"
-	"time"
-)
+import "gorm.io/gorm"
 
 // A result pointer on a terminal job is not a separate user decision to keep
 // the output. In-flight jobs, inputs and unknown bindings remain protective.
@@ -63,13 +60,12 @@ func filterLifecycle(q *gorm.DB, f AssetFilter) *gorm.DB {
 		if f.Retention == "unused" {
 			return q.Where("src_deleted IS NULL")
 		}
-		p := CurrentRetentionPolicy()
-		end := time.Now().Unix() + int64(p.NoticeDays)*daySeconds
-		if !p.AutomaticDue(end) {
+		if !CurrentRetentionPolicy().Enabled {
 			return q.Where("1=0")
 		}
+		// 资产页展示所有有效倒计时。提醒天数只限制站内通知。
 		q = q.Where("src_id IS NULL AND COALESCE(project_id,0)=0").
-			Where("retention_policy>0 AND source_expires_at>0 AND source_expires_at<=? AND GREATEST(COALESCE(last_unreferenced_at,0),"+lifecycleLast+")<=?", end, end-int64(p.GraceDays)*daySeconds)
+			Where("retention_policy>0 AND source_expires_at>0")
 	}
 	return q
 }
@@ -114,7 +110,6 @@ func decorateLifecycle(list []*Asset, f AssetFilter) error {
 		return err
 	}
 	p := CurrentRetentionPolicy()
-	now := time.Now().Unix()
 	for _, a := range list {
 		flag, ok := state[a.Id]
 		a.InUse = flag.Used
@@ -136,7 +131,7 @@ func decorateLifecycle(list []*Asset, f AssetFilter) error {
 			a.RetentionStatus = "project"
 		case a.SourceExpiresAt == 0:
 			a.RetentionStatus = "unknown"
-		case p.Enabled && a.SourceExpiresAt <= now+int64(p.NoticeDays)*daySeconds:
+		case p.Enabled && a.SourceRemovedAt == 0:
 			a.RetentionStatus = "expiring"
 		default:
 			a.RetentionStatus = "available"

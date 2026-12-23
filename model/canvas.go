@@ -8,6 +8,7 @@ import (
 	"easytv-api/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Canvas 画布：工作流草稿，graph 由前端 CanvasWorkspace 定义、后端透传。见 API.md 1.2。
@@ -63,8 +64,11 @@ func (cv *Canvas) View(withGraph bool) map[string]any {
 	return view
 }
 
-// Insert 创建画布。
-func (cv *Canvas) Insert() error {
+// InsertInSpace 在当前空间创建画布。没有指定项目时，同名项目与画布一起提交。
+func (cv *Canvas) InsertInSpace(teamID int) error {
+	if cv.UserId <= 0 || teamID < 0 || cv.ProjectId < 0 {
+		return ErrNotFound
+	}
 	now := common.GetTimestamp()
 	cv.CreatedAt = now
 	cv.UpdatedAt = now
@@ -74,7 +78,23 @@ func (cv *Canvas) Insert() error {
 	if cv.Graph == "" {
 		cv.Graph = EmptyCanvasGraph
 	}
-	return DB.Create(cv).Error
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := lockAssetEditor(tx, cv.UserId, teamID); err != nil {
+			return err
+		}
+		if cv.ProjectId == 0 {
+			project := Project{UserId: cv.UserId, TeamId: teamID, Name: cv.Name}
+			if err := project.insert(tx); err != nil {
+				return err
+			}
+			cv.ProjectId = project.Id
+		} else if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").
+			Where("id = ? AND user_id = ? AND team_id = ?", cv.ProjectId, cv.UserId, teamID).First(&Project{}).Error; err != nil {
+			// 和项目移入回收站、换空间共用行锁，避免把草稿写入已失效的项目。
+			return wrapNotFound(err)
+		}
+		return tx.Create(cv).Error
+	})
 }
 
 // GetUserCanvas 按用户 + ID 查询（不含回收站）。
@@ -198,34 +218,6 @@ func saveCanvasTx(tx *gorm.DB, userId, id, version int, fields map[string]any, f
 	return version + 1, updatedAt, nil
 }
 
-// TrashCanvas 画布进回收站。
-func TrashCanvas(userId, id int) error {
-	result := DB.Where("id = ? AND user_id = ?", id, userId).Delete(&Canvas{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-// GetAllCanvases 管理端列表（不含 graph）。
-func GetAllCanvases(userId, projectId int, pageInfo *common.PageInfo) (list []*Canvas, total int64, err error) {
-	query := DB.Model(&Canvas{})
-	if userId > 0 {
-		query = query.Where("user_id = ?", userId)
-	}
-	if projectId > 0 {
-		query = query.Where("project_id = ?", projectId)
-	}
-	if err = query.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-	err = query.Omit("graph").Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
-	return list, total, err
-}
-
 // NodeCount 解析 graph 统计节点数（管理端列表用）。
 func (cv *Canvas) NodeCount() int {
 	if cv.Graph == "" {
@@ -267,67 +259,9 @@ func GetAllCanvasesAdmin(userId, projectId int, keyword, trashed string, pageInf
 	return list, total, err
 }
 
-// AdminTrashCanvas 管理端移入回收站。
-func AdminTrashCanvas(id int) error {
-	result := DB.Where("id = ?", id).Delete(&Canvas{})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
 // 即使历史回收站行仍保留分享状态，恢复也不会重新开放旧链接。
 func canvasRestoreFields() map[string]any {
 	return map[string]any{"deleted_at": nil, "trash_batch": "", "share_enabled": false, "share_token": ""}
-}
-
-// AdminRestoreCanvas 管理端恢复。
-func AdminRestoreCanvas(id int) error {
-	result := DB.Unscoped().Model(&Canvas{}).Where("id = ? AND deleted_at IS NOT NULL", id).Updates(canvasRestoreFields())
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-// GetUserTrashCanvases 用户回收站画布（不含 graph）。
-func GetUserTrashCanvases(userId int, pageInfo *common.PageInfo) (list []*Canvas, total int64, err error) {
-	query := DB.Unscoped().Model(&Canvas{}).Where("user_id = ? AND deleted_at IS NOT NULL", userId)
-	if err = query.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-	err = query.Omit("graph").Order("deleted_at desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&list).Error
-	return list, total, err
-}
-
-// RestoreCanvas 用户恢复画布；所属项目若在回收站也一并恢复。
-func RestoreCanvas(userId, id int) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
-		cv := &Canvas{}
-		if err := tx.Unscoped().Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).First(cv).Error; err != nil {
-			return ErrNotFound
-		}
-		if cv.ProjectId > 0 {
-			if err := tx.Unscoped().Model(&Project{}).Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", cv.ProjectId, userId).
-				Updates(projectRestoreFields()).Error; err != nil {
-				return err
-			}
-		}
-		result := tx.Unscoped().Model(&Canvas{}).Where("id = ? AND user_id = ? AND deleted_at IS NOT NULL", id, userId).Updates(canvasRestoreFields())
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return ErrNotFound
-		}
-		return nil
-	})
 }
 
 // ===== 只读分享（API.md 1.2.2）=====
@@ -435,19 +369,6 @@ func CanvasGraphsByProject(projectId, userId int, unscoped bool) ([]CanvasGraph,
 	var rows []CanvasGraph
 	err := q.Find(&rows).Error
 	return rows, err
-}
-
-// CanvasGraphById 取一张画布的图。unscoped 时回收站里的也能取到。
-func CanvasGraphById(id int, unscoped bool) (*CanvasGraph, error) {
-	q := DB.Model(&Canvas{}).Select("user_id, graph").Where("id = ?", id)
-	if unscoped {
-		q = DB.Unscoped().Model(&Canvas{}).Select("user_id, graph").Where("id = ?", id)
-	}
-	row := &CanvasGraph{}
-	if err := q.Take(row).Error; err != nil {
-		return nil, wrapNotFound(err)
-	}
-	return row, nil
 }
 
 // CopySharedCanvas 把分享的画布复制成当前用户的新项目 + 画布。

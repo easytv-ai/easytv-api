@@ -14,6 +14,7 @@ type Asset struct {
 	OriginProjectId    int    `json:"origin_project_id" gorm:"index;default:0"`
 	OriginProjectName  string `json:"origin_project_name,omitempty" gorm:"size:200"`
 	SourceExpiresAt    int64  `json:"source_expires_at,omitempty" gorm:"index;default:0"`
+	ExpiryNotifiedAt   int64  `json:"-" gorm:"default:0"`
 	SourceRemoveReason string `json:"source_remove_reason,omitempty" gorm:"size:24"`
 	LastUnreferencedAt int64  `json:"-" gorm:"default:0"`
 	RetentionPolicy    int    `json:"-" gorm:"default:0;index"`
@@ -403,32 +404,4 @@ func assetUrlStillReferenced(url string, exceptId int) bool {
 		return true
 	}
 	return n > 0
-}
-
-// SumAssetSize 一组用户未删除资产的总字节数，历史统计兼容。
-func SumAssetSize(userIds []int) int64 {
-	if len(userIds) == 0 {
-		return 0
-	}
-	var n int64
-	DB.Model(&Asset{}).Scopes(BillableAssets).Select("COALESCE(SUM(size), 0)").Where("user_id IN ?", userIds).Scan(&n)
-	return n
-}
-
-// FindImportedAsset 当前空间里从 from 引入过的那一行（API.md 36.1）；没有返回 ErrNotFound。
-func FindImportedAsset(userId, teamId, from int) (*Asset, error) {
-	a := &Asset{}
-	query := DB.Where("import_from = ? AND source = ? AND COALESCE(source_remove_reason, '') <> 'expired'", from, AssetSourceImport)
-	if teamId > 0 {
-		query = query.Where("team_id = ?", teamId)
-	} else {
-		query = query.Where("user_id = ? AND team_id = 0", userId)
-	}
-	if err := query.Order("id asc").First(a).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	return a, nil
 }

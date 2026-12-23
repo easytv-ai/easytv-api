@@ -281,7 +281,7 @@ func factorSpanContaining(expr string, pos int) [2]int {
 // 写成空串等于把高分辨率、参考视频、带音频全部降回基准价。
 func refreshedPriceFactors(stored, fromGateway string) (next string, changed bool) {
 	fromGateway = strings.TrimSpace(fromGateway)
-	if fromGateway == "" || fromGateway == stored {
+	if fromGateway == "" || fromGateway == stored || model.HasManualFactors(stored) {
 		return stored, false
 	}
 	return fromGateway, true
@@ -317,7 +317,7 @@ func RefreshStoredPriceFactors() {
 		if !changed {
 			continue
 		}
-		if err := model.UpdateModelPriceFields(price.Id, map[string]any{"price_factors": next}); err != nil {
+		if err := model.UpdateGatewayPriceFields(price, map[string]any{"price_factors": next}); err != nil {
 			common.SysError("refresh price factors " + price.Model + ": " + err.Error())
 			continue
 		}

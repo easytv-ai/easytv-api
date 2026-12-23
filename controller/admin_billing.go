@@ -401,9 +401,47 @@ type modelPricePayload struct {
 	// Abilities 媒体后处理能力（API.md 23）：upscale / remove_subtitle / vocal_separation / …
 	// 逗号分隔，空串=按模型名推断
 	Abilities *string `json:"abilities"`
-	// PriceFactors 参数分档倍率表（JSON 对象字符串），只在新建时接收：
-	// 后台手动给网关模型单独定价时，把网关拉到的分档一并存下，否则只按基准档计费
+	// PriceFactors 不传时保留原值，空对象恢复默认。
 	PriceFactors *string `json:"price_factors"`
+}
+
+func validPriceFactors(raw string) bool {
+	if len(raw) > 8192 || !strings.HasPrefix(raw, "{") || !json.Valid([]byte(raw)) {
+		return false
+	}
+	var f model.PriceFactorTable
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&f) != nil {
+		return false
+	}
+	for _, v := range []float64{f.ImageInputRatio, f.VideoInputRatio, f.VideoInputAddSeconds, f.ReferenceImageRatio, f.ReferenceImageAddSeconds, f.AudioOutputRatio} {
+		if v < 0 || v > 1000 {
+			return false
+		}
+	}
+	for name, tiers := range map[string]map[string]float64{"quality": f.ImageQuality, "size": f.ImageOutputTier, "resolution": f.Resolution, "input": f.VideoInput} {
+		for k, v := range tiers {
+			if k == "" || v <= 0 || v > 1000 {
+				return false
+			}
+			switch name {
+			case "quality":
+				if model.ImageQualityForTask(k, "") != k {
+					return false
+				}
+			case "size":
+				if model.NormalizePriceImageTier(k, 0, 0) != k {
+					return false
+				}
+			default:
+				if model.NormalizePriceResolution(k) != k {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func (p *modelPricePayload) fields() (map[string]any, string) {
@@ -493,6 +531,13 @@ func (p *modelPricePayload) fields() (map[string]any, string) {
 			return nil, "促销结束时间无效"
 		}
 		f["promo_ends_at"] = *p.PromoEndsAt
+	}
+	if p.PriceFactors != nil {
+		raw := strings.TrimSpace(*p.PriceFactors)
+		if raw != "" && !validPriceFactors(raw) {
+			return nil, "参数分档格式无效"
+		}
+		f["price_factors"] = raw
 	}
 	if p.PromoStartsAt != nil && p.PromoEndsAt != nil && *p.PromoStartsAt > 0 && *p.PromoEndsAt > 0 && *p.PromoEndsAt <= *p.PromoStartsAt {
 		return nil, "促销结束时间需晚于开始时间"
@@ -595,17 +640,7 @@ func AdminCreateModelPrice(c *gin.Context) {
 	if v, ok := f["image_input"].(string); ok {
 		p.ImageInput = v
 	}
-	if req.PriceFactors != nil {
-		raw := strings.TrimSpace(*req.PriceFactors)
-		if raw != "" {
-			var obj map[string]any
-			if len(raw) > 8192 || json.Unmarshal([]byte(raw), &obj) != nil {
-				common.ApiErrorMsg(c, "参数分档格式无效")
-				return
-			}
-			p.PriceFactors = raw
-		}
-	}
+	p.PriceFactors, _ = f["price_factors"].(string)
 	if err := p.Insert(); err != nil {
 		respondModelError(c, err, "创建失败（模型可能已定价）")
 		return

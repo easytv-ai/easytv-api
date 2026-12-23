@@ -400,7 +400,7 @@ func seedProject(userId int) {
 		panic(err)
 	}
 	cv := &model.Canvas{UserId: userId, ProjectId: p.Id, Name: name, Graph: graph}
-	if err := cv.Insert(); err != nil {
+	if err := cv.InsertInSpace(p.TeamId); err != nil {
 		panic(err)
 	}
 	fmt.Printf("project: +1 (id=%d canvas=%d)\n", p.Id, cv.Id)

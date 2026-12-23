@@ -21,7 +21,7 @@ func TestEarlyTrashRequiresConsistentOwnership(t *testing.T) {
 	}
 	for _, change := range []func(*Canvas){
 		func(c *Canvas) { c.DeletedAt.Valid = false },
-		func(c *Canvas) { c.DeletedAt.Time = c.DeletedAt.Time.Add(-time.Hour) },
+		func(c *Canvas) { c.ProjectId++ },
 		func(c *Canvas) { c.UserId++ },
 		func(c *Canvas) { c.TrashBatch = strings.Repeat("Z", 32) },
 	} {
@@ -40,6 +40,33 @@ func TestEarlyTrashRequiresConsistentOwnership(t *testing.T) {
 	project.TrashPolicy = projectTrashPolicy
 	if r.due(project) || projectCanvasMatches(project, cv) {
 		t.Fatal("lost batch on modern project")
+	}
+}
+
+func TestEarlierStandaloneCanvasFollowsProjectDeadline(t *testing.T) {
+	now := time.Now()
+	p := Project{Id: 7, UserId: 1, DeletedAt: gorm.DeletedAt{Time: now, Valid: true}}
+	cv := Canvas{ProjectId: 7, UserId: 1, DeletedAt: gorm.DeletedAt{Time: now.Add(-time.Hour), Valid: true}}
+	if !projectCanvasMatches(p, cv) {
+		t.Fatal("early project")
+	}
+	p.TrashBatch = strings.Repeat("A", 32)
+	p.TrashPolicy = projectTrashPolicy
+	if !projectCanvasMatches(p, cv) {
+		t.Fatal("standalone canvas")
+	}
+	cv.TrashBatch = strings.Repeat("B", 32)
+	if !projectCanvasMatches(p, cv) {
+		t.Fatal("prior batch")
+	}
+	cv.DeletedAt.Time = now.Add(time.Hour)
+	if projectCanvasMatches(p, cv) {
+		t.Fatal("newer deletion accepted")
+	}
+	cv.DeletedAt.Time = now.Add(-time.Hour)
+	cv.TrashBatch = "corrupt"
+	if projectCanvasMatches(p, cv) {
+		t.Fatal("invalid batch accepted")
 	}
 }
 

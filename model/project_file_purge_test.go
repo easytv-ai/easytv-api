@@ -102,7 +102,7 @@ func testConfirmedSourcePurge(t *testing.T, mode purgeMode) {
 			}
 			m.ExpectQuery("SELECT .* FROM .storage_file_ref. WHERE owner_type='asset'").WillReturnRows(refs)
 			m.ExpectQuery("SELECT .* FROM .storage_file_ref. WHERE asset_id IN .*requires_asset").WillReturnRows(sqlmock.NewRows([]string{"asset_id"}))
-			for _, table := range []string{"work", "skill", "subject", "subject_version", "canvas", "canvas_version", "canvas_workflow", "canvas_timeline", "generation_task", "generation_batch_item", "compose_job", "media_job"} {
+			for _, table := range legacyProtectionTables {
 				m.ExpectQuery("SELECT .* FROM ." + table + ". WHERE").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 			}
 			flags := sqlmock.NewRows([]string{"id", "used", "project_retained", "released"})

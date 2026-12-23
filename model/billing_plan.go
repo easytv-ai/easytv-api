@@ -3,7 +3,6 @@ package model
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,7 +56,7 @@ func (PointPack) TableName() string { return "point_pack" }
 // ModelPrice 模型积分定价。
 type ModelPrice struct {
 	Id                  int    `json:"id" gorm:"comment:定价ID"`
-	Model               string `json:"model" gorm:"type:varchar(100);uniqueIndex;comment:模型标识（与 EASYAPI_*_MODELS 一致）"`
+	Model               string `json:"model" gorm:"type:varchar(100);uniqueIndex;comment:模型标识"`
 	Type                string `json:"type" gorm:"type:varchar(20);index;comment:text/image/video/audio"`
 	Label               string `json:"label" gorm:"type:varchar(100);default:'';comment:展示名"`
 	Unit                string `json:"unit" gorm:"type:varchar(20);default:'call';comment:second/image/call"`
@@ -598,6 +597,16 @@ func UpdateModelPriceFields(id int, fields map[string]any) error {
 	return updateOne(DB.Model(&ModelPrice{}).Where("id = ?", id), fields)
 }
 
+// UpdateGatewayPriceFields 网关刷新读取清单后，运营可能已经改过倍率。写回时再核对一次，避免覆盖手动设置。
+func UpdateGatewayPriceFields(previous *ModelPrice, fields map[string]any) error {
+	if _, ok := fields["price_factors"]; !ok {
+		return UpdateModelPriceFields(previous.Id, fields)
+	}
+	fields["updated_at"] = common.GetTimestamp()
+	query := DB.Model(&ModelPrice{}).Where("id = ? AND COALESCE(price_factors, '') = ?", previous.Id, previous.PriceFactors)
+	return updateOne(query, fields)
+}
+
 func DeleteModelPrice(id int) error {
 	return deleteOne(DB.Where("id = ?", id), &ModelPrice{})
 }
@@ -657,55 +666,6 @@ func ClearModelPriceLabels() (int64, error) {
 		"updated_at": common.GetTimestamp(),
 	})
 	return res.RowsAffected, res.Error
-}
-
-// SeedModelsFromEnvIfEmpty 存量迁移：model_price 表为空且存在旧环境变量 EASYAPI_*_MODELS 时，
-// 按其清单导入（积分单价默认 1，运营后续经管理端调整）。env 仅作首次迁移，不参与运行期。
-func SeedModelsFromEnvIfEmpty() {
-	var count int64
-	DB.Model(&ModelPrice{}).Count(&count)
-	if count > 0 {
-		return
-	}
-	envLists := []struct {
-		taskType string
-		envKey   string
-	}{
-		{TaskTypeText, "EASYAPI_TEXT_MODELS"},
-		{TaskTypeImage, "EASYAPI_IMAGE_MODELS"},
-		{TaskTypeVideo, "EASYAPI_VIDEO_MODELS"},
-		{TaskTypeAudio, "EASYAPI_AUDIO_MODELS"},
-	}
-	inserted := 0
-	for _, el := range envLists {
-		raw := common.GetEnvOrDefaultString(el.envKey, "")
-		if raw == "" {
-			continue
-		}
-		for _, item := range strings.Split(raw, ",") {
-			item = strings.TrimSpace(item)
-			if item == "" {
-				continue
-			}
-			name, label := item, item
-			if idx := strings.Index(item, ":"); idx > 0 {
-				name = strings.TrimSpace(item[:idx])
-				label = strings.TrimSpace(item[idx+1:])
-				if label == "" {
-					label = name
-				}
-			}
-			p := &ModelPrice{Model: name, Type: el.taskType, Label: label, Unit: PriceUnitCall, PointsPerUnit: 1}
-			if err := p.Insert(); err != nil {
-				common.SysError(fmt.Sprintf("seed model price from env failed: %s: %v", name, err))
-				continue
-			}
-			inserted++
-		}
-	}
-	if inserted > 0 {
-		common.SysLog(fmt.Sprintf("seeded %d model prices from legacy env EASYAPI_*_MODELS", inserted))
-	}
 }
 
 // ----- 通用小工具 -----

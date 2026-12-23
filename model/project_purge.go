@@ -52,7 +52,21 @@ func (request *projectPurgeRequest) run(ctx context.Context, actor, teamID, proj
 			return ErrPurgePaused
 		}
 		request.cutoff = min(request.cutoff, common.GetTimestamp()-int64(policy.ProjectDays)*daySeconds)
-		return request.execute(tx, actor, teamID, projectID)
+		if err := request.execute(tx, actor, teamID, projectID); err != nil || preview || !policy.Enabled {
+			return err
+		}
+		// 项目与画布解绑后才能准确复核旧引用。只登记本项目仍然保留的普通来源。
+		for after := 0; ; {
+			scope := retiredSourceRows(tx).Where("origin_project_id=? AND team_id=?", projectID, teamID)
+			if teamID == 0 {
+				scope = scope.Where("user_id=?", actor)
+			}
+			page, err := retiredSourcePage(tx, scope, policy, after, true)
+			if err != nil || page.Next == 0 {
+				return err
+			}
+			after = page.Next
+		}
 	}, &sql.TxOptions{ReadOnly: preview, Isolation: sql.LevelRepeatableRead})
 }
 
@@ -96,7 +110,7 @@ func (request *projectPurgeRequest) execute(tx *gorm.DB, actor, teamID, projectI
 		return projectBlock("recovery_conflict")
 	}
 	var rows []Canvas
-	if err := projectRows(tx.Unscoped(), lock).Select("id,user_id,deleted_at,trash_batch,share_enabled,share_token").
+	if err := projectRows(tx.Unscoped(), lock).Select("id,user_id,project_id,deleted_at,trash_batch,share_enabled,share_token").
 		Where("project_id=?", p.Id).Order("id").Find(&rows).Error; err != nil {
 		return err
 	}
@@ -199,7 +213,7 @@ func archiveProjectSources(tx *gorm.DB, p Project, author int, assets []Asset) e
 		return err
 	}
 	// 彻删后保留的普通来源从解除项目保护起算宽限期，避免旧项目一删就过期。
-	// 用户已明确移除的记录不延长，未登记的旧素材沿用独立补登流程。
+	// 用户已明确移除的记录不延长。未登记的旧素材在项目行删除后单独复核。
 	origins := tx.Unscoped().Model(&Asset{}).Where("user_id=? AND team_id=?", author, p.TeamId)
 	if len(inferred) > 0 {
 		origins = origins.Where("(project_id=? OR (COALESCE(project_id,0)=0 AND id IN ?))", p.Id, inferred)

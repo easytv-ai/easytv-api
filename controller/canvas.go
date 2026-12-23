@@ -65,33 +65,19 @@ func CreateCanvas(c *gin.Context) {
 		return
 	}
 
-	projectId := req.ProjectId
-	if projectId > 0 {
-		if _, err := model.GetUserProject(userId, projectId); err != nil {
-			respondModelError(c, err, "查询项目失败")
-			return
-		}
-	} else {
-		// 团队空间里新建的草稿，自动建的项目落在团队（API.md 20）
-		p := &model.Project{UserId: userId, TeamId: teamIdOf(c), Name: name}
-		if err := p.Insert(); err != nil {
-			respondModelError(c, err, "创建项目失败")
-			return
-		}
-		projectId = p.Id
-	}
-
 	cv := &model.Canvas{
 		UserId:    userId,
-		ProjectId: projectId,
+		ProjectId: req.ProjectId,
 		Name:      name,
 		Graph:     graph,
 	}
-	if err := cv.Insert(); err != nil {
+	if err := cv.InsertInSpace(teamIdOf(c)); err != nil {
 		respondModelError(c, err, "创建画布失败")
 		return
 	}
-	model.TouchProject(projectId)
+	if req.ProjectId > 0 {
+		model.TouchProject(cv.ProjectId)
+	}
 	service.TrackOnce(userId, model.TrackEventFirstCanvas, map[string]any{"canvas_id": cv.Id})
 	common.ApiSuccess(c, cv.View(true))
 }
@@ -226,58 +212,9 @@ func SaveCanvas(c *gin.Context) {
 	})
 }
 
-// TrashCanvas 画布进回收站（DELETE /user/canvas/:id）。
-func TrashCanvas(c *gin.Context) {
-	userId := c.GetInt("id")
-	id := paramInt(c, "id")
-	if id == 0 {
-		common.ApiErrorMsg(c, "无效的画布 ID")
-		return
-	}
-	graph, err := model.CanvasGraphById(id, false)
-	if err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	if err := model.TrashCanvas(userId, id); err != nil {
-		respondModelError(c, err, "删除失败")
-		return
-	}
-	service.ReleaseCanvasGraphs([]model.CanvasGraph{*graph})
-	common.ApiSuccess(c, nil)
-}
-
-// GetMyTrashCanvases 画布回收站（GET /user/canvas/trash）。
-func GetMyTrashCanvases(c *gin.Context) {
-	list, total, err := model.GetUserTrashCanvases(c.GetInt("id"), parsePageInfo(c))
-	if err != nil {
-		respondModelError(c, err, "查询失败")
-		return
-	}
-	views := make([]map[string]any, 0, len(list))
-	for _, cv := range list {
-		v := cv.View(false)
-		v["deleted_at"] = cv.DeletedAt.Time.Unix()
-		views = append(views, v)
-	}
-	pagedResponse(c, views, total)
-}
-
-// RestoreMyCanvas 恢复画布（POST /user/canvas/:id/restore）。
-func RestoreMyCanvas(c *gin.Context) {
-	id := paramInt(c, "id")
-	if id == 0 {
-		common.ApiErrorMsg(c, "无效的画布 ID")
-		return
-	}
-	if err := model.RestoreCanvas(c.GetInt("id"), id); err != nil {
-		respondModelError(c, err, "恢复失败")
-		return
-	}
-	if graph, err := model.CanvasGraphById(id, false); err == nil {
-		service.RestoreCanvasGraphs([]model.CanvasGraph{*graph})
-	}
-	common.ApiSuccess(c, nil)
+// 旧客户端不得把单张画布操作扩大成整项目删除或恢复。
+func CanvasTrashRetired(c *gin.Context) {
+	common.ApiErrorMsg(c, "画布已随项目统一管理，请在项目列表或项目回收站操作")
 }
 
 // GetMyCanvasVersions 版本历史（GET /user/canvas/:id/versions），不含 graph。

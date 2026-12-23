@@ -24,7 +24,7 @@ const legacyScopeSQL = `EXISTS(SELECT 1 FROM user u WHERE u.id=asset.user_id AND
       AND g.from_asset_id=asset.import_from AND g.user_id=asset.user_id AND g.team_id=asset.team_id AND g.purpose='import'))`
 
 // 已登记的文件和历史文档 ID 由 RetentionProtectedBatch 处理。早期项目封面和
-// 画布可能只留了 URL，没有素材 ID 和引用行。URL 路径按字节匹配，
+// 画布和技能示例图可能只留了 URL，没有素材 ID 和引用行。URL 路径按字节匹配，
 // 避免逐资产对每份历史文档进行 Unicode 排序规则转换。
 func legacyCanvasURL(removing projectOwners) (string, []any) {
 	var args []any
@@ -41,6 +41,8 @@ func legacyCanvasURL(removing projectOwners) (string, []any) {
       OR LOCATE(CAST(asset.url AS BINARY),c.graph)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),c.graph)>0)))
  OR EXISTS(SELECT 1 FROM canvas_version v WHERE ` + outside("canvas_version", "v") + `(LOCATE(CAST(asset.url AS BINARY),v.graph)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),v.graph)>0)))
  OR EXISTS(SELECT 1 FROM canvas_timeline l WHERE ` + outside("canvas_timeline", "l") + `(LOCATE(CAST(asset.url AS BINARY),l.data)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),l.data)>0)))
+ OR EXISTS(SELECT 1 FROM skill s WHERE s.deleted_at IS NULL AND (LOCATE(CAST(asset.url AS BINARY),s.example_assets)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),s.example_assets)>0)))
+ OR EXISTS(SELECT 1 FROM skill_version sv WHERE LOCATE(CAST(asset.url AS BINARY),sv.example_assets)>0 OR (asset.cover_url<>'' AND LOCATE(CAST(asset.cover_url AS BINARY),sv.example_assets)>0))
  OR EXISTS(SELECT 1 FROM canvas_workflow w WHERE w.deleted_at IS NULL AND
       (w.cover_url=asset.url OR LOCATE(CAST(asset.url AS BINARY),w.graph)>0 OR (asset.cover_url<>'' AND (w.cover_url=asset.cover_url OR LOCATE(CAST(asset.cover_url AS BINARY),w.graph)>0))))`
 	return sql, args

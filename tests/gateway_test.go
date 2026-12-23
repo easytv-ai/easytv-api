@@ -255,9 +255,24 @@ func TestFetchGatewayModelsResolutionsNonVideo(t *testing.T) {
 	}
 }
 
-// TestGatewayModelsFromEnv 存量 env 清单解析（可为空，不 panic）。
-func TestGatewayModelsFromEnv(t *testing.T) {
-	_ = providers.ModelsFromEnv()
+func TestGatewayIgnoresLegacyModelLists(t *testing.T) {
+	mock := initMockDB(t)
+	t.Setenv("EASYAPI_KEY", "test-only")
+	for _, kind := range []string{"TEXT", "IMAGE", "VIDEO", "AUDIO"} {
+		t.Setenv("EASYAPI_"+kind+"_MODELS", "legacy-"+kind)
+	}
+
+	expectEmptyModelQuery(mock)
+	p := providers.NewFromSettings()
+	if p == nil {
+		t.Fatal("expected configured gateway")
+	}
+	if got := p.Models(); len(got) != 0 {
+		t.Fatalf("empty price table should yield no models, got %+v", got)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestProviderFromSettingsNoPanic 未配置 key 时注册/刷新空转不 panic（DB setting 缺省）。

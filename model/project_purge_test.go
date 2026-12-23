@@ -74,12 +74,12 @@ func expectPurgeCanvas(m sqlmock.Sqlmock, owner int, batch string, trashed bool)
 	if batch == "batch" {
 		batch = strings.Repeat("A", 32)
 	}
-	rows := sqlmock.NewRows([]string{"id", "user_id", "deleted_at", "trash_batch"})
+	rows := sqlmock.NewRows([]string{"id", "user_id", "project_id", "deleted_at", "trash_batch"})
 	if owner > 0 {
 		if trashed {
-			rows.AddRow(13, owner, time.Now(), batch)
+			rows.AddRow(13, owner, 7, time.Now(), batch)
 		} else {
-			rows.AddRow(13, owner, nil, batch)
+			rows.AddRow(13, owner, 7, nil, batch)
 		}
 	}
 	m.ExpectQuery("SELECT .* FROM .canvas. WHERE project_id=.*FOR UPDATE").WithArgs(7).WillReturnRows(rows)
@@ -96,7 +96,7 @@ func TestProjectPurgeOwnershipAndRecovery(t *testing.T) {
 	}{
 		{"other user", 3, "batch", "", 0, false, ErrNotFound},
 		{"missing enrollment", 1, "", "", 0, false, ErrProjectPurgeChanged},
-		{"individual trash", 1, "batch", "", 1, true, ErrProjectPurgeBlocked},
+		{"later standalone deletion", 1, "batch", "", 1, true, ErrProjectPurgeBlocked},
 		{"old batch", 1, "batch", "older", 1, true, ErrProjectPurgeBlocked},
 		{"restored", 1, "batch", "batch", 1, false, ErrProjectPurgeBlocked},
 		{"other canvas author", 1, "batch", "batch", 2, true, ErrProjectPurgeBlocked},
@@ -143,6 +143,14 @@ func TestProjectPurgeBlocksUnverifiableWork(t *testing.T) {
 	}
 }
 
+func expectFinalProjectRemoval(m sqlmock.Sqlmock) {
+	m.ExpectQuery("SELECT .* FROM .project. WHERE .*trash_batch=.*FOR UPDATE").WithArgs(7, 0, 1, strings.Repeat("A", 32)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+	m.ExpectExec("DELETE FROM .project. WHERE .*team_id=.*user_id=.*deleted_at IS NOT NULL.*AND trash_batch=.").WithArgs(7, 0, 1, strings.Repeat("A", 32)).WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectQuery("SELECT .* FROM .project. WHERE id IN ").WithArgs(7).WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	m.ExpectExec("UPDATE .storage_file_ref. SET .* WHERE owner_type = .*owner_id = ").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("INSERT INTO .storage_change.").WillReturnResult(sqlmock.NewResult(6, 1))
+}
+
 func TestProjectPurgeRetainsStandaloneAssets(t *testing.T) {
 	db, m := trackingDB(t)
 	m.ExpectBegin()
@@ -157,11 +165,7 @@ func TestProjectPurgeRetainsStandaloneAssets(t *testing.T) {
 		m.ExpectQuery("SELECT .* FROM ." + table + ". .*project_id IN .*FOR UPDATE").WithArgs(7).WillReturnRows(sqlmock.NewRows([]string{"id", "user_id"}))
 	}
 	m.ExpectExec("UPDATE .asset. SET .last_unreferenced_at.=CASE.*source_removed_at IS NULL.*GREATEST.*origin_project_id.=CASE.*origin_project_name.*project_id.=. WHERE .*user_id=.*team_id=.*project_id=.*id IN ").WithArgs(sqlmock.AnyArg(), 7, 7, "", 0, 1, 0, 7, 12).WillReturnResult(sqlmock.NewResult(0, 2))
-	m.ExpectQuery("SELECT .* FROM .project. WHERE .*trash_batch=.*FOR UPDATE").WithArgs(7, 0, 1, strings.Repeat("A", 32)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
-	m.ExpectExec("DELETE FROM .project. WHERE .*team_id=.*user_id=.*deleted_at IS NOT NULL.*AND trash_batch=.").WithArgs(7, 0, 1, strings.Repeat("A", 32)).WillReturnResult(sqlmock.NewResult(0, 1))
-	m.ExpectQuery("SELECT .* FROM .project. WHERE id IN ").WithArgs(7).WillReturnRows(sqlmock.NewRows([]string{"id"}))
-	m.ExpectExec("UPDATE .storage_file_ref. SET .* WHERE owner_type = .*owner_id = ").WillReturnResult(sqlmock.NewResult(0, 1))
-	m.ExpectExec("INSERT INTO .storage_change.").WillReturnResult(sqlmock.NewResult(6, 1))
+	expectFinalProjectRemoval(m)
 	m.ExpectCommit()
 	if err := db.Transaction(func(tx *gorm.DB) error { return executeDueProject(tx, 1, 0, 7) }); err != nil {
 		t.Fatal(err)
@@ -188,6 +192,14 @@ func TestProjectPurgeRejectsCrossSpaceAssets(t *testing.T) {
 func TestProjectPurgeRetiresOnlyTargetBindings(t *testing.T) {
 	db, m := trackingDB(t)
 	m.ExpectBegin()
+	// 项目在第 10 秒回收。第 5 秒单独回收的画布也随本次到期巡检清理。
+	expectPurgeProject(m, 1, "batch")
+	m.ExpectQuery("SELECT .* FROM .canvas. WHERE project_id=.*FOR UPDATE").WithArgs(7).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "project_id", "deleted_at", "trash_batch"}).
+			AddRow(13, 1, 7, time.Unix(5, 0), ""))
+	for _, table := range []string{"work", "screenplay", "storage_reservation", "generation_task", "generation_batch", "media_job", "compose_job", "canvas_timeline", "asset"} {
+		m.ExpectQuery("SELECT .* FROM ." + table + ". .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	}
 	for _, table := range []string{"project_comment", "series_bible", "canvas_chat", "shot_review"} {
 		m.ExpectQuery("SELECT .* FROM ." + table + ". .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id"}))
 	}
@@ -207,8 +219,10 @@ func TestProjectPurgeRetiresOnlyTargetBindings(t *testing.T) {
 		m.ExpectExec("DELETE FROM .storage_coverage. WHERE owner_type=.*owner_id IN ").WithArgs(child.table, child.id).WillReturnResult(sqlmock.NewResult(0, 1))
 	}
 	m.ExpectExec("DELETE FROM .storage_file_ref. WHERE owner_type='canvas_draft' AND owner_id IN .* AND active=0").WithArgs(13).WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("UPDATE .asset. SET .* WHERE .*user_id=.*team_id=.*project_id=").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectFinalProjectRemoval(m)
 	m.ExpectCommit()
-	err := db.Transaction(func(tx *gorm.DB) error { return purgeProjectChildren(tx, &Project{Id: 7, UserId: 1}, []int{13}) })
+	err := db.Transaction(func(tx *gorm.DB) error { return executeDueProject(tx, 1, 0, 7) })
 	if err != nil {
 		t.Fatal(err)
 	}

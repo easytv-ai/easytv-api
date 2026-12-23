@@ -86,6 +86,17 @@ func listAssets(c *gin.Context, grouped bool) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
+	if filter.Retention == "expiring" {
+		p := model.CurrentRetentionPolicy()
+		common.ApiSuccess(c, gin.H{
+			"items": list, "total": total,
+			"retention_policy": gin.H{
+				"enabled": p.Enabled, "generated_days": p.GeneratedDays, "compose_days": p.ComposeDays,
+				"upload_days": p.UploadDays, "notice_days": p.NoticeDays,
+			},
+		})
+		return
+	}
 	pagedResponse(c, list, total)
 }
 

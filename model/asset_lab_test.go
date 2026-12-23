@@ -171,20 +171,21 @@ func TestAssetLabProjectLifecycle(t *testing.T) {
 	second := Canvas{UserId: uid, ProjectId: p.Id, Graph: EmptyCanvasGraph, ShareEnabled: true, ShareToken: "old-second"}
 	must(tx.Create(&first).Error)
 	must(tx.Create(&second).Error)
-	must(TrashCanvas(uid, first.Id))
+	must(tx.Delete(&first).Error)
 	must(TrashProject(uid, p.Id))
 	must(AdminRestoreProject(p.Id))
 	var rows []Canvas
 	must(tx.Where("project_id = ?", p.Id).Find(&rows).Error)
-	if len(rows) != 1 || rows[0].Id != second.Id || rows[0].ShareEnabled || rows[0].ShareToken != "" {
-		t.Fatal("project restoration reopened an unrelated canvas or an old share")
+	if len(rows) != 2 {
+		t.Fatal("historical canvas not recovered")
 	}
-	must(RestoreCanvas(uid, first.Id))
+	for _, row := range rows {
+		if row.ShareEnabled || row.ShareToken != "" || row.TrashBatch != "" {
+			t.Fatal("project restore reopened an old share or retained its batch")
+		}
+	}
 	var restored Canvas
 	must(tx.First(&restored, first.Id).Error)
-	if restored.ShareEnabled || restored.ShareToken != "" {
-		t.Fatal("individual restore reopened old share")
-	}
 	team := Team{OwnerId: uid + 1, Name: "lab"}
 	must(tx.Create(&team).Error)
 	m := TeamMember{UserId: uid, TeamId: team.Id, Role: TeamRoleMember, Permission: TeamPermEditor}

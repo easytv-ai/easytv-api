@@ -10,33 +10,44 @@ import (
 	"gorm.io/gorm"
 )
 
-func TestProjectIndependentCanvasesRequireSelection(t *testing.T) {
+func TestProjectRecoveryIncludesEveryDeletedCanvasOfOwner(t *testing.T) {
 	m := useEnrollmentDB(t)
 	DB = DB.Session(&gorm.Session{SkipHooks: true})
-	for _, tc := range []struct {
-		ids      []int
-		want     error
-		restored int64
-	}{
-		{nil, ErrChooseCanvases, 0}, {[]int{9}, ErrNotFound, 0}, {[]int{3, 3}, ErrNotFound, 0},
-		{[]int{}, nil, 1}, {[]int{3}, nil, 2},
-	} {
+	for _, legacyOnly := range []bool{true, false} {
 		m.ExpectBegin()
-		m.ExpectQuery("SELECT .* FROM .project. WHERE .*user_id = .*team_id = .* FOR UPDATE").WithArgs(7, 1, 0).
+		state := "deleted_at IS NOT NULL"
+		if legacyOnly {
+			state = "deleted_at. IS NULL"
+		}
+		m.ExpectQuery("SELECT .* FROM .project. WHERE .*user_id = .*team_id = .*"+state+".* FOR UPDATE").WithArgs(7, 1, 0).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "trash_batch"}).AddRow(7, 1, "current"))
-		m.ExpectQuery("SELECT .* FROM .canvas. WHERE .*project_id = .*user_id = .*deleted_at IS NOT NULL.*trash_batch.*<> .*FOR UPDATE").WithArgs(7, 1, "current").
-			WillReturnRows(sqlmock.NewRows([]string{"id", "name", "deleted_at"}).AddRow(3, "old", time.Now()))
-		if tc.want != nil {
-			m.ExpectRollback()
-		} else {
+		if !legacyOnly {
 			m.ExpectExec("UPDATE .project. SET .*trash_assets.=").WillReturnResult(sqlmock.NewResult(0, 1))
-			m.ExpectExec("UPDATE .canvas. SET .* WHERE .*project_id = .*user_id = .*deleted_at IS NOT NULL.*trash_batch = .* OR id IN ").WillReturnResult(sqlmock.NewResult(0, tc.restored))
-			m.ExpectCommit()
 		}
-		r, err := RestoreProjectWithChoices(1, 0, 1, 7, tc.ids, true)
-		if !errors.Is(err, tc.want) || r.Restored != tc.restored || tc.ids == nil && (!r.Independent || len(r.Choices) != 1 || r.Choices[0].Id != 3) {
-			t.Fatalf("selection %+v: recovery %+v, err %v", tc.ids, r, err)
+		m.ExpectExec("UPDATE .canvas. SET .*share_enabled.*share_token.*trash_batch.* WHERE .*project_id = .*user_id = .*deleted_at IS NOT NULL$").
+			WithArgs(nil, false, "", "", 7, 1).WillReturnResult(sqlmock.NewResult(0, 2))
+		m.ExpectCommit()
+		var r ProjectRecovery
+		var err error
+		if legacyOnly {
+			r, err = RecoverLegacyCanvases(1, 0, 7)
+		} else {
+			r, err = RestoreProjectInSpace(1, 0, 1, 7)
 		}
+		if err != nil || r.Restored != 2 {
+			t.Fatalf("legacyOnly=%v recovery %+v, err %v", legacyOnly, r, err)
+		}
+	}
+}
+
+func TestAttachLatestCanvasSeparatesHistoricalCanvases(t *testing.T) {
+	m := useEnrollmentDB(t)
+	m.ExpectQuery("SELECT .* FROM .canvas. WHERE project_id IN").WillReturnRows(sqlmock.NewRows([]string{"id", "project_id", "user_id", "deleted_at"}).
+		AddRow(11, 7, 1, time.Now()).AddRow(12, 7, 2, time.Now()).AddRow(13, 7, 1, nil).AddRow(14, 7, 1, nil))
+	p := &Project{Id: 7, UserId: 1}
+	attachLatestCanvas([]*Project{p})
+	if p.CanvasId != 13 || p.LegacyCanvases != 1 || p.CanvasCount != 2 {
+		t.Fatalf("incorrect canvas summary %+v", p)
 	}
 }
 

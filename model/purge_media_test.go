@@ -169,7 +169,7 @@ func TestMediaPurgeRollsBackSharedFiles(t *testing.T) {
 			m.ExpectQuery("SELECT .* FROM .storage_file. WHERE id IN .*FOR UPDATE").WillReturnRows(fileRows)
 			m.ExpectQuery("SELECT .* FROM .storage_file_ref. WHERE owner_type='asset'").WillReturnRows(owned)
 			m.ExpectQuery("SELECT .* FROM .storage_file_ref. WHERE asset_id IN .*requires_asset").WillReturnRows(sqlmock.NewRows([]string{"asset_id"}))
-			for _, table := range []string{"work", "skill", "subject", "subject_version", "canvas", "canvas_version", "canvas_workflow", "canvas_timeline", "generation_task", "generation_batch_item", "compose_job", "media_job"} {
+			for _, table := range legacyProtectionTables {
 				m.ExpectQuery("SELECT .* FROM ." + table + ". WHERE").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 			}
 			if name != "unverified cover" {

@@ -250,7 +250,7 @@ type gatewayModelImportItem struct {
 	MemberPointsPerUnit int    `json:"member_points_per_unit"`
 	// Resolutions 视频模型支持的分辨率（逗号分隔），fetch-models 从网关分辨率倍率表推出；已存在的模型只在原值为空时补上
 	Resolutions string `json:"resolutions"`
-	// PriceFactors 相对基准档的分辨率 / 参考视频倍率（JSON）。已有模型也更新这列，不改单价。
+	// PriceFactors 相对基准档的分辨率 / 参考视频倍率（JSON）。保留手动设置的分档，除非显式重算。
 	PriceFactors string `json:"price_factors"`
 }
 
@@ -274,7 +274,11 @@ func AdminImportGatewayModels(c *gin.Context) {
 		common.ApiErrorMsg(c, "请至少提供一个模型")
 		return
 	}
-	existingPrices, _ := model.GetModelPrices(false)
+	existingPrices, err := model.GetModelPrices(false)
+	if err != nil {
+		respondModelError(c, err, "查询定价失败")
+		return
+	}
 	existing := map[string]*model.ModelPrice{}
 	for _, p := range existingPrices {
 		existing[p.Model] = p
@@ -288,6 +292,12 @@ func AdminImportGatewayModels(c *gin.Context) {
 	for _, m := range req.Models {
 		name := strings.TrimSpace(m.Model)
 		if name == "" {
+			continue
+		}
+		factors := strings.TrimSpace(m.PriceFactors)
+		if factors != "" && !validPriceFactors(factors) {
+			skipped++
+			skippedModels = append(skippedModels, name)
 			continue
 		}
 		taskType := strings.TrimSpace(m.Type)
@@ -319,7 +329,7 @@ func AdminImportGatewayModels(c *gin.Context) {
 			if res := model.NormalizeResolutions(m.Resolutions); res != "" && strings.TrimSpace(old.Resolutions) == "" {
 				fields["resolutions"] = res
 			}
-			if factors := strings.TrimSpace(m.PriceFactors); factors != "" && factors != old.PriceFactors {
+			if factors != "" && factors != old.PriceFactors && !model.HasManualFactors(old.PriceFactors) {
 				fields["price_factors"] = factors
 			}
 			// 显式重算：覆盖单价/单位/分档（运营确认后才走这里），不动会员价/促销/状态。
@@ -329,12 +339,17 @@ func AdminImportGatewayModels(c *gin.Context) {
 				if res := model.NormalizeResolutions(m.Resolutions); res != "" {
 					fields["resolutions"] = res
 				}
-				if factors := strings.TrimSpace(m.PriceFactors); factors != "" {
+				if factors != "" {
 					fields["price_factors"] = factors
 				}
 			}
 			if len(fields) > 0 {
-				_ = model.UpdateModelPriceFields(old.Id, fields)
+				if err := model.UpdateGatewayPriceFields(old, fields); err != nil {
+					common.SysError(fmt.Sprintf("update model price failed: %s: %v", name, err))
+					skipped++
+					skippedModels = append(skippedModels, name)
+					continue
+				}
 			}
 			updated++
 			continue
@@ -358,7 +373,7 @@ func AdminImportGatewayModels(c *gin.Context) {
 			PointsPerUnit:       points,
 			MemberPointsPerUnit: member,
 			Resolutions:         model.NormalizeResolutions(m.Resolutions),
-			PriceFactors:        strings.TrimSpace(m.PriceFactors),
+			PriceFactors:        factors,
 		}
 		withPromo := autoPromo && service.ApplyNewModelPromo(p)
 		if err := p.Insert(); err != nil {

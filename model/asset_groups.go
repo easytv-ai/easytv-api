@@ -64,7 +64,7 @@ func (row *assetListRow) displayAsset(viewer int) *Asset {
 	case row.Bucket == -1:
 		a.ProjectState = "trashed"
 	case a.OriginProjectId > 0 || a.ProjectId > 0:
-		a.ProjectState = "deleted" // 兼容原客户端，界面展示为已归档
+		a.ProjectState = "deleted" // 可恢复的项目由 project_recovering 区分
 	default:
 		a.ProjectState = "unassigned"
 	}

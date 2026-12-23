@@ -21,8 +21,10 @@ func (StorageCoverage) TableName() string { return "storage_coverage" }
 // 收集输入，则不签发完整标记。数字外键始终另行检查。
 func coverageFields(table string) []string {
 	switch table {
-	case "canvas", "canvas_version", "canvas_workflow", "skill":
+	case "canvas", "canvas_version", "canvas_workflow":
 		return []string{"graph"}
+	case "skill", "skill_version":
+		return []string{"graph", "example_assets"}
 	case "subject", "subject_version":
 		return []string{"refs", "looks"}
 	case "canvas_timeline":
@@ -57,7 +59,7 @@ func coverageFingerprint(table string, p *storageProjection, partial bool) strin
 			return ""
 		}
 	}
-	values := map[string]string{"graph": p.Graph, "refs": p.Refs, "looks": p.Looks, "data": p.Data, "inputs": p.Inputs, "params": p.Params, "depends": p.Depends, "clips": p.Clips}
+	values := map[string]string{"graph": p.Graph, "example_assets": p.ExampleAssets, "refs": p.Refs, "looks": p.Looks, "data": p.Data, "inputs": p.Inputs, "params": p.Params, "depends": p.Depends, "clips": p.Clips}
 	hashes := []string{coverageVersion(table)}
 	for _, col := range coverageFields(table) {
 		hashes = append(hashes, digest(values[col]))

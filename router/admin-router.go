@@ -46,7 +46,7 @@ func SetAdminRouter(router *gin.Engine) {
 
 		// 创作域：画布
 		adminRouter.GET("/canvas", controller.AdminGetCanvases)
-		adminRouter.PUT("/canvas/:id/status", controller.AdminSetCanvasStatus)
+		adminRouter.PUT("/canvas/:id/status", controller.CanvasTrashRetired)
 		adminRouter.DELETE("/canvas/:id", controller.AdminDeleteCanvas)
 
 		// 创作域：资产

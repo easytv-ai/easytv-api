@@ -92,7 +92,7 @@ func TestAssetRemovalRechecksLastEntry(t *testing.T) {
 			m.ExpectQuery("SELECT .* FROM .storage_file_ref. WHERE owner_type='asset'").WillReturnRows(
 				sqlmock.NewRows([]string{"owner_type", "owner_id", "active", "slot", "url_hash", "file_id"}).AddRow(r.OwnerType, r.OwnerId, true, r.Slot, r.URLHash, r.FileId))
 			m.ExpectQuery("SELECT id,.* AS used FROM .asset.").WillReturnRows(sqlmock.NewRows([]string{"id", "used"}).AddRow(a.Id, false))
-			for _, table := range []string{"work", "skill", "subject", "subject_version", "canvas", "canvas_version", "canvas_workflow", "canvas_timeline", "generation_task", "generation_batch_item", "compose_job", "media_job"} {
+			for _, table := range legacyProtectionTables {
 				m.ExpectQuery("SELECT .* FROM ." + table + ". WHERE").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 			}
 			m.ExpectQuery("SELECT id, .*asset_grant.*p.deleted_at IS NOT NULL.*canvas_workflow .* AS pinned FROM .asset. .*"+last).

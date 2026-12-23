@@ -71,7 +71,7 @@ func historicalFileUsage(tx *gorm.DB, key string, mediaID int, review, sourceRet
 	for table, fields := range storageFields {
 		for _, field := range strings.Fields(fields) {
 			switch field {
-			case "graph", "inputs", "params", "data", "outputs", "package_json", "refs", "looks", "depends", "clips", "ref_urls":
+			case "graph", "inputs", "params", "data", "outputs", "package_json", "refs", "looks", "depends", "clips", "ref_urls", "example_assets":
 				cols[table] += " " + field
 			default:
 				if field == "url" || strings.HasSuffix(field, "_url") || (mediaID > 0 && strings.HasSuffix(field, "asset_id")) {
@@ -105,7 +105,11 @@ func historicalFileUsage(tx *gorm.DB, key string, mediaID int, review, sourceRet
 			}
 			if mediaID > 0 && field != "url" && !strings.HasSuffix(field, "_url") && field != "storage_key" {
 				terms = append(terms, "IF(LOCATE(?,"+col+")>0,"+col+" REGEXP ?,0)")
-				args = append(args, number, pattern)
+				idPattern := pattern
+				if field == "example_assets" {
+					idPattern = legacyExampleIDPattern([]string{number})
+				}
+				args = append(args, number, idPattern)
 			}
 		}
 		conditions := "(" + strings.Join(terms, " OR ") + ")"

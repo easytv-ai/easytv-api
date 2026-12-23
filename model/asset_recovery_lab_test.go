@@ -32,27 +32,18 @@ func TestAssetLabLegacyRecovery(t *testing.T) {
 		ids = append(ids, c.Id)
 	}
 	must(tx.Delete(&p).Error)
-	opts, e := RestoreProjectSelection(uid, p.Id, nil)
-	if !errors.Is(e, ErrChooseCanvases) || len(opts.Choices) != 2 {
-		t.Fatal(e, opts)
-	}
-	_, e = RestoreProjectSelection(uid, p.Id, []int{ids[0], ids[0]})
-	if !errors.Is(e, ErrNotFound) {
-		t.Fatal("unmatched selection must roll back", e)
-	}
-	var n int64
-	must(tx.Model(&Project{}).Where("id=?", p.Id).Count(&n).Error)
-	if n != 0 {
-		t.Fatal("empty restore")
-	}
-	r, e := RestoreProjectSelection(uid, p.Id, ids[1:])
-	must(e)
+	r, err := RestoreProjectInSpace(uid, 0, uid, p.Id)
+	must(err)
 	var active []Canvas
 	must(tx.Where("project_id=?", p.Id).Find(&active).Error)
-	if r.Restored != 1 || len(active) != 1 || active[0].Id != ids[1] || active[0].ShareToken != "" || active[0].ShareEnabled {
-		t.Fatal("legacy selection / sharing violated")
+	if r.Restored != 2 || len(active) != len(ids) {
+		t.Fatal("legacy project did not recover all canvases")
 	}
-	must(RestoreCanvas(uid, ids[0]))
+	for _, cv := range active {
+		if cv.ShareToken != "" || cv.ShareEnabled || cv.TrashBatch != "" {
+			t.Fatal("legacy share reopened")
+		}
+	}
 }
 
 func TestAssetLabTeamCopyPolicy(t *testing.T) {

@@ -36,6 +36,7 @@ func TestCreativeRoutesRequireAuth(t *testing.T) {
 	cases := []struct{ method, path string }{
 		{"GET", "/user/project"},
 		{"POST", "/user/project"},
+		{"POST", "/user/project/1/recover-canvases"},
 		{"GET", "/user/canvas"},
 		{"POST", "/user/canvas"},
 		{"PUT", "/user/canvas/1"},
@@ -108,6 +109,23 @@ func TestPublicWorksFeed(t *testing.T) {
 	}
 }
 
+func TestCanvasCreateFailureRollsBackAutoProject(t *testing.T) {
+	mock := initMockDB(t)
+	r := initTestRouter()
+	expectAuthUser(mock)
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO `project`").WillReturnResult(sqlmock.NewResult(5, 1))
+	mock.ExpectExec("INSERT INTO `canvas`").WillReturnError(model.ErrAssetCheckIncomplete)
+	mock.ExpectRollback()
+	_, resp := do(t, r, "POST", "/user/canvas", `{"name":"未保存的草稿"}`, authHeaders())
+	if resp["success"] != false {
+		t.Fatalf("unexpected save: %v", resp)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestCanvasCreateAutoProject 新建画布不传 project_id → 自动建同名项目并返回 graph。
 func TestCanvasCreateAutoProject(t *testing.T) {
 	mock := initMockDB(t)
@@ -115,12 +133,7 @@ func TestCanvasCreateAutoProject(t *testing.T) {
 	expectAuthUser(mock)
 	mock.ExpectBegin()
 	mock.ExpectExec("INSERT INTO `project`").WillReturnResult(sqlmock.NewResult(5, 1))
-	mock.ExpectCommit()
-	mock.ExpectBegin()
 	mock.ExpectExec("INSERT INTO `canvas`").WillReturnResult(sqlmock.NewResult(9, 1))
-	mock.ExpectCommit()
-	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE `project` SET `updated_at`").WillReturnResult(sqlmock.NewResult(5, 1))
 	mock.ExpectCommit()
 
 	body := `{"name":"我的第一个草稿","graph":{"nodes":[{"id":"text-1"}],"edges":[],"viewport":{"x":0,"y":0,"zoom":1}}}`

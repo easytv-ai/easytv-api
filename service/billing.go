@@ -403,7 +403,10 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 			return upscaleBillPoints(unitPrice, width, height, paramInt(params, "scale", 2), count), price, nil
 		}
 		// 表达式分档：输出尺寸档 + 输入图片数量（风格库追加的参考图也算，和实际送出的张数一致）。
-		if !inputsHaveRole(inputsJSON, "mask") {
+		if price.EffectiveImageInput() == model.ImageInputNone {
+			// 纯文生图只使用主体和风格的描述，网关不接收它们的参考图。
+			inputImages = 0
+		} else if !inputsHaveRole(inputsJSON, "mask") {
 			if extra := stylePresetRefCount(params); extra > 0 {
 				inputImages += extra
 				if inputImages > imageBillRefMax {
@@ -417,8 +420,9 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 			size = ImageSizeResolver(modelName, paramString(params, "ratio"), paramString(params, "clarity"))
 		}
 		tier := model.NormalizePriceImageTier(size, paramInt(params, "width", 0), paramInt(params, "height", 0))
-		factor := price.ImageChargeFactor(tier, inputImages)
-		return model.ScalePoints(unitPrice*count, factor), price, nil
+		quality := model.ImageQualityForTask(paramString(params, "quality"), paramString(params, "clarity"))
+		factor := price.ImageChargeFactorForTask(tier, quality, inputImages)
+		return model.ScalePoints(unitPrice, factor) * count, price, nil
 	}
 	seconds := 0
 	units := count

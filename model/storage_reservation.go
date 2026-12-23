@@ -29,7 +29,7 @@ const (
 	ReservationReleased  = "released"
 )
 
-// ReservedStorageBytes 与 SumAssetSize 使用同一组用户。导入沿用 size=0 的
+// ReservedStorageBytes 统计指定用户尚未提交的上传预占量。导入沿用 size=0 的
 // 独立副本策略，不会重复占用文件的容量。
 func ReservedStorageBytes(tx *gorm.DB, userIds []int, now int64) (int64, error) {
 	var held int64

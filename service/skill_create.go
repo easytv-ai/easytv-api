@@ -39,18 +39,18 @@ guide 要具体到别人换一批同类素材也能做出同款。不要提这�
 
 // SkillDraft 蒸馏 / 导入得到的预填，还不落库；前端打开编辑器让用户改完再保存。
 type SkillDraft struct {
-	Title         string                  `json:"title"`
-	Description   string                  `json:"description"`
-	Category      string                  `json:"category"`
-	Guide         string                  `json:"guide"`
-	Howto         string                  `json:"howto,omitempty"`
-	Output        string                  `json:"output,omitempty"`
-	Example       string                  `json:"example,omitempty"`
+	Title         string                    `json:"title"`
+	Description   string                    `json:"description"`
+	Category      string                    `json:"category"`
+	Guide         string                    `json:"guide"`
+	Howto         string                    `json:"howto,omitempty"`
+	Output        string                    `json:"output,omitempty"`
+	Example       string                    `json:"example,omitempty"`
 	ExampleAssets []model.SkillExampleAsset `json:"example_assets,omitempty"`
-	CoverUrl      string                  `json:"cover_url,omitempty"`
-	VideoUrl      string                  `json:"video_url,omitempty"`
-	CoverAssetId  int                     `json:"cover_asset_id,omitempty"`
-	VideoAssetId  int                     `json:"video_asset_id,omitempty"`
+	CoverUrl      string                    `json:"cover_url,omitempty"`
+	VideoUrl      string                    `json:"video_url,omitempty"`
+	CoverAssetId  int                       `json:"cover_asset_id,omitempty"`
+	VideoAssetId  int                       `json:"video_asset_id,omitempty"`
 }
 
 type skillVisionChatter interface {

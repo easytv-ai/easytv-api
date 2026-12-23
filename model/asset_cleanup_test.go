@@ -116,7 +116,7 @@ func TestAssetCleanupRechecksAndOnlyRemovesSources(t *testing.T) {
 		m.ExpectQuery("SELECT .* FROM .storage_file. .*ORDER BY id FOR UPDATE").WillReturnRows(files)
 		m.ExpectQuery("SELECT .* FROM .storage_file_ref.").WillReturnRows(refs)
 		m.ExpectQuery("SELECT id,.* AS used FROM .asset.").WillReturnRows(flags)
-		for _, table := range []string{"work", "skill", "subject", "subject_version", "canvas", "canvas_version", "canvas_workflow", "canvas_timeline", "generation_task", "generation_batch_item", "compose_job", "media_job"} {
+		for _, table := range legacyProtectionTables {
 			m.ExpectQuery("SELECT .* FROM ." + table + ". WHERE ").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 		}
 		m.ExpectQuery("SELECT id, .*asset_grant.*p.deleted_at IS NOT NULL.*canvas_workflow .* AS pinned FROM .asset. .*library_category.*").

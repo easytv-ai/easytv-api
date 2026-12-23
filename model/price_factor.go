@@ -13,6 +13,7 @@ import (
 // video_input_add_seconds > 0 时，参考视频倍率是 (1 + 该值/秒数) × video_input[分辨率]，对应网关表达式 1 + N/seconds。
 // video_input_bill_seconds 为真时，参考视频不另乘倍率：计费秒数 = 输出秒数 + 参考视频秒数，单价仍按输出分辨率。万相 3.0 走这条。
 type PriceFactorTable struct {
+	Manual                   bool               `json:"manual,omitempty"` // 手动分档不随网关自动刷新
 	Resolution               map[string]float64 `json:"resolution,omitempty"`
 	VideoInput               map[string]float64 `json:"video_input,omitempty"`
 	VideoInputRatio          float64            `json:"video_input_ratio,omitempty"`
@@ -22,6 +23,7 @@ type PriceFactorTable struct {
 	ReferenceImageAddSeconds float64            `json:"reference_image_add_seconds,omitempty"`
 	AudioOutputRatio         float64            `json:"audio_output_ratio,omitempty"`
 	ImageInputRatio          float64            `json:"image_input_ratio,omitempty"`
+	ImageQuality             map[string]float64 `json:"image_quality,omitempty"`
 	ImageOutputTier          map[string]float64 `json:"image_output_tier,omitempty"`
 }
 
@@ -38,10 +40,15 @@ func (p *ModelPrice) ParsePriceFactors() *PriceFactorTable {
 	if json.Unmarshal([]byte(raw), &table) != nil {
 		return nil
 	}
-	if len(table.Resolution) == 0 && len(table.VideoInput) == 0 && table.VideoInputRatio <= 0 && table.VideoInputAddSeconds <= 0 && !table.VideoInputBillSeconds && table.ReferenceImageRatio <= 0 && table.ReferenceImageAddSeconds <= 0 && table.AudioOutputRatio <= 0 && table.ImageInputRatio <= 0 && len(table.ImageOutputTier) == 0 {
+	if !table.Manual && len(table.Resolution) == 0 && len(table.VideoInput) == 0 && table.VideoInputRatio <= 0 && table.VideoInputAddSeconds <= 0 && !table.VideoInputBillSeconds && table.ReferenceImageRatio <= 0 && table.ReferenceImageAddSeconds <= 0 && table.AudioOutputRatio <= 0 && table.ImageInputRatio <= 0 && len(table.ImageOutputTier) == 0 && len(table.ImageQuality) == 0 {
 		return nil
 	}
 	return &table
+}
+
+func HasManualFactors(raw string) bool {
+	var table PriceFactorTable
+	return json.Unmarshal([]byte(raw), &table) == nil && table.Manual
 }
 
 // ChargeFactor 当前分辨率、时长、是否带参考视频时，相对基准单价的倍率。没有表或对不上档位时为 1。
@@ -86,15 +93,43 @@ func (p *ModelPrice) ChargeFactorForTask(resolution string, seconds int, hasVide
 	return mult
 }
 
-// ImageChargeFactor 图片任务的倍率：输出尺寸档 + 输入图片数量。
+// ImageQualityForTask 在提交网关与计费时共用同一档位。
+func ImageQualityForTask(quality, clarity string) string {
+	switch strings.ToLower(strings.TrimSpace(quality)) {
+	case "low":
+		return "low"
+	case "high", "hd":
+		return "high"
+	case "xhigh", "max":
+		return strings.ToLower(strings.TrimSpace(quality))
+	case "":
+		if strings.EqualFold(strings.TrimSpace(clarity), "2K") {
+			return "high"
+		}
+	}
+	return "medium"
+}
+
 func (p *ModelPrice) ImageChargeFactor(outputTier string, inputCount int) float64 {
+	return p.ImageChargeFactorForTask(outputTier, "medium", inputCount)
+}
+
+// 输出档与画质相乘，输入图片另计，不受输出画质影响。
+func (p *ModelPrice) ImageChargeFactorForTask(outputTier, quality string, inputCount int) float64 {
 	table := p.ParsePriceFactors()
 	if table == nil {
 		return 1
 	}
-	factor := 1.0
-	if value, ok := table.ImageOutputTier[NormalizePriceImageTier(outputTier, 0, 0)]; ok && value > 0 {
-		factor = value
+	tier := NormalizePriceImageTier(outputTier, 0, 0)
+	factor := table.ImageOutputTier[tier]
+	if factor <= 0 && tier == "4K" {
+		factor = table.ImageOutputTier["2K"]
+	}
+	if factor <= 0 {
+		factor = 1
+	}
+	if q := table.ImageQuality[quality]; q > 0 {
+		factor *= q
 	}
 	if inputCount > 0 && table.ImageInputRatio > 0 {
 		factor += table.ImageInputRatio * float64(inputCount)
@@ -236,17 +271,28 @@ func NormalizePriceResolution(key string) string {
 	return digits + "P"
 }
 
-// NormalizePriceImageTier 把图片输出尺寸归一成 1K / 2K 档：显式 2k/4k 或宽高面积 ≥4M 记 2K，
-// 其余（含 1k、1024x1024、未知）记 1K。size 形如 "1024x1024" / "2048*2048" / "2k"。
+// NormalizePriceImageTier 识别明确的尺寸档或实际像素宽高。
 func NormalizePriceImageTier(size string, width, height int) string {
 	v := strings.ToLower(strings.TrimSpace(size))
 	v = strings.ReplaceAll(v, "*", "x")
 	v = strings.ReplaceAll(v, "×", "x")
-	if strings.Contains(v, "2k") || strings.Contains(v, "4k") {
+	if v == "0.5k" || v == "512" {
+		return "0.5K"
+	}
+	if strings.Contains(v, "4k") {
+		return "4K"
+	}
+	if strings.Contains(v, "2k") {
 		return "2K"
 	}
 	if w, h, ok := parseImageSize(v); ok {
 		width, height = w, h
+	}
+	if width == 512 && height == 512 {
+		return "0.5K"
+	}
+	if width >= 3840 || height >= 3840 || int64(width)*int64(height) >= 8_000_000 {
+		return "4K"
 	}
 	if width > 0 && height > 0 && int64(width)*int64(height) >= 4_000_000 {
 		return "2K"

@@ -90,7 +90,7 @@ func TestChargeFactorForTaskMedia(t *testing.T) {
 }
 
 func TestNormalizePriceImageTier(t *testing.T) {
-	cases := map[string]string{"1k": "1K", "2k": "2K", "1024x1024": "1K", "2048*2048": "2K", "": "1K", "4k": "2K"}
+	cases := map[string]string{"1k": "1K", "2k": "2K", "1024x1024": "1K", "2048*2048": "2K", "": "1K", "4k": "4K", "3840x2160": "4K", "512x512": "0.5K"}
 	for in, want := range cases {
 		if got := NormalizePriceImageTier(in, 0, 0); got != want {
 			t.Fatalf("%q = %q, want %q", in, got, want)

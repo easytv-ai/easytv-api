@@ -64,6 +64,10 @@ func TestParseBillingVideoFactorsDurationTerm(t *testing.T) {
 
 // 启动刷新：网关没给倍率时保留原值，不能把已有倍率清空。
 func TestRefreshedPriceFactorsKeepsStoredWhenGatewayEmpty(t *testing.T) {
+	manual := `{"manual":true,"image_quality":{"high":3}}`
+	if next, changed := refreshedPriceFactors(manual, `{"resolution":{"1080P":2}}`); changed || next != manual {
+		t.Fatal("刷新覆盖了手动设置的分档")
+	}
 	stored := `{"resolution":{"1080P":1.5}}`
 	if next, changed := refreshedPriceFactors(stored, ""); changed || next != stored {
 		t.Fatalf("empty gateway value: next=%q changed=%v", next, changed)

@@ -43,37 +43,107 @@ func EnrollLegacyTrash(ctx context.Context, after int) (int, error) {
 // 收录或被其他内容使用的素材维持原状，后续巡检再次核验。
 func EnrollRetiredProjectSources(ctx context.Context, after int) (int, error) {
 	return enrollLegacyPage(ctx, func(tx *gorm.DB, policy RetentionPolicy) (int, error) {
-		const size = 50
-		var rows []Asset
-		q := legacyAssetRows(tx).Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("id>? AND project_id=0 AND origin_project_id>0 AND COALESCE(source_expires_at,0)=0 AND COALESCE(library_category,'')=''", after).
-			Where("NOT EXISTS (SELECT 1 FROM project p WHERE p.id=asset.origin_project_id)").Order("id").Limit(size)
-		if err := q.Find(&rows).Error; err != nil {
-			return after, err
-		}
-		next := 0
-		if len(rows) == size {
-			next = rows[len(rows)-1].Id
-		}
-		ids, _, _, err := classifyLegacyAssets(tx, rows, true)
-		if err != nil || len(ids) == 0 {
-			return next, err
-		}
-		now := common.GetTimestamp()
-		var registered int64
-		for _, source := range []string{AssetSourceGenerated, AssetSourceUpload, AssetSourceImport, AssetSourceCompose} {
-			r := legacyAssetRows(tx).Where("id IN ? AND source=? AND COALESCE(source_expires_at,0)=0", ids, source).
-				UpdateColumns(map[string]any{"retention_policy": policy.Revision + 1, "source_expires_at": now + int64(policy.sourceDays(source))*daySeconds})
-			if r.Error != nil {
-				return next, r.Error
-			}
-			registered += r.RowsAffected
-		}
-		if registered != int64(len(ids)) {
-			return next, ErrRetentionConflict
-		}
-		return next, nil
+		page, err := retiredSourcePage(tx, retiredSourceRows(tx), policy, after, true)
+		return page.Next, err
 	})
+}
+
+func unregisteredSourceRows(tx *gorm.DB) *gorm.DB {
+	return legacyAssetRows(tx).
+		Where("project_id=0 AND COALESCE(source_expires_at,0)=0 AND COALESCE(library_category,'')=''")
+}
+
+func retiredSourceRows(tx *gorm.DB) *gorm.DB {
+	return unregisteredSourceRows(tx).Where("origin_project_id>0").
+		Where("NOT EXISTS (SELECT 1 FROM project p WHERE p.id=asset.origin_project_id)")
+}
+
+const retiredPageSize = 50
+
+type RetiredSourceReport struct {
+	Revision                             int64
+	Next, Scanned, Protected, Unresolved int
+	Eligible                             []int
+}
+
+// 候选查询限定在本次操作的范围内。复核和写入使用同一事务，不回溯创建日期。
+func retiredSourcePage(tx, scope *gorm.DB, policy RetentionPolicy, after int, apply bool) (RetiredSourceReport, error) {
+	report := RetiredSourceReport{Revision: policy.Revision}
+	var rows []Asset
+	// 保留原始范围用于更新，分页、排序和锁只作用于查询。
+	q := projectRows(scope.Session(&gorm.Session{}), apply).Where("id>?", after).Order("id").Limit(retiredPageSize)
+	if err := q.Find(&rows).Error; err != nil {
+		return report, err
+	}
+	report.Scanned = len(rows)
+	if len(rows) == retiredPageSize {
+		report.Next = rows[len(rows)-1].Id
+	}
+	var err error
+	report.Eligible, report.Protected, report.Unresolved, err = classifyLegacyAssets(tx, rows, apply)
+	if err != nil || !apply || len(report.Eligible) == 0 {
+		return report, err
+	}
+	now := common.GetTimestamp()
+	r := scope.Where("id IN ?", report.Eligible).UpdateColumns(map[string]any{
+		"retention_policy": policy.Revision + 1,
+		"source_expires_at": gorm.Expr("CASE source WHEN 'generated' THEN ? WHEN 'compose' THEN ? ELSE ? END",
+			now+int64(policy.GeneratedDays)*daySeconds, now+int64(policy.ComposeDays)*daySeconds, now+int64(policy.UploadDays)*daySeconds),
+	})
+	if r.Error != nil {
+		return report, r.Error
+	}
+	if r.RowsAffected != int64(len(report.Eligible)) {
+		return report, ErrRetentionConflict
+	}
+	return report, nil
+}
+
+// 手动补登记限于指定作者、空间和预览过的编号。只设置期限，不启动后台清理。
+func BackfillRetiredSources(db *gorm.DB, user, team, after int, revision int64, ids []int) (RetiredSourceReport, error) {
+	return backfillSources(db, user, team, after, revision, ids, retiredSourceRows)
+}
+
+// 仅供显式补登记。自动巡检仍只扫描原项目已彻删的历史素材。
+func BackfillUnassignedSources(db *gorm.DB, user, team, after int, revision int64, ids []int) (RetiredSourceReport, error) {
+	return backfillSources(db, user, team, after, revision, ids, func(tx *gorm.DB) *gorm.DB {
+		return unregisteredSourceRows(tx).Where("COALESCE(origin_project_id,0)=0")
+	})
+}
+
+func backfillSources(db *gorm.DB, user, team, after int, revision int64, ids []int, candidates func(*gorm.DB) *gorm.DB) (RetiredSourceReport, error) {
+	var report RetiredSourceReport
+	apply := len(ids) > 0
+	if user <= 0 || team < 0 || after < 0 || len(ids) > retiredPageSize || apply != (revision > 0) ||
+		!StorageTrackingEnabled(db) || db.Statement.SkipHooks || db.SkipDefaultTransaction || db.DryRun {
+		return report, ErrAssetCheckIncomplete
+	}
+	err := db.Transaction(func(tx *gorm.DB) error {
+		q := tx
+		if apply {
+			q = tx.Clauses(clause.Locking{Strength: "SHARE"})
+		}
+		policy, err := readPolicy(q)
+		if err != nil {
+			return err
+		}
+		if !policy.Enabled || policy.Revision <= 0 {
+			return ErrPurgePaused
+		}
+		scope := candidates(tx).Where("user_id=? AND team_id=?", user, team)
+		if apply {
+			if policy.Revision != revision {
+				return ErrRetentionConflict
+			}
+			scope = scope.Where("id IN ?", ids)
+		}
+		report, err = retiredSourcePage(tx, scope, policy, after, apply)
+		return err
+	}, &sql.TxOptions{ReadOnly: !apply, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return RetiredSourceReport{}, err
+	}
+	return report, nil
 }
 
 func enrollLegacyPage(ctx context.Context, page func(*gorm.DB, RetentionPolicy) (int, error)) (int, error) {

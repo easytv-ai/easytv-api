@@ -87,6 +87,26 @@ func TestRepeatedOutputAndLateCompletionRejected(t *testing.T) {
 	}
 }
 
+func TestSkillExampleAssetBindings(t *testing.T) {
+	for _, table := range []string{"skill", "skill_version"} {
+		p := storageProjection{Graph: `{"id":999}`, ExampleAssets: `[{"id":7,"url":"/upload/a.png"},{"asset_id":8,"url":"/upload/b.png"},{"url":"/upload/c.png"}]`}
+		refs, partial := p.bindings(table)
+		if partial || len(refs) != 3 || refs["example.0"].AssetId != 7 || !refs["example.0"].RequiresAsset ||
+			refs["example.1"].AssetId != 8 || refs["example.2"].RequiresAsset || refs["example.2"].URLHash != digest("/upload/c.png") {
+			t.Fatalf("%s: %+v", table, refs)
+		}
+		fp := coverageFingerprint(table, &p, false)
+		p.ExampleAssets = "[]"
+		if next, partial := p.bindings(table); partial || len(next) != 0 || coverageFingerprint(table, &p, false) == fp {
+			t.Fatalf("%s: 清空示例图应释放对应绑定并改变覆盖标记", table)
+		}
+		p.ExampleAssets = "["
+		if _, partial := p.bindings(table); !partial || coverageFingerprint(table, &p, partial) != "" {
+			t.Fatalf("%s: 解析失败不能覆盖原绑定", table)
+		}
+	}
+}
+
 func TestMultipleOutputBindingsOutliveJob(t *testing.T) {
 	p := storageProjection{Status: "2", Outputs: `[{"asset_id":2},{"asset_id":3}]`, SourceAssetId: 4}
 	refs, partial := p.bindings("media_job")

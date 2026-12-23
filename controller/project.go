@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"encoding/json"
+
 	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/service"
@@ -43,6 +45,11 @@ func GetMyProjects(c *gin.Context) {
 	if err != nil {
 		respondModelError(c, err, "查询失败")
 		return
+	}
+	for _, p := range list {
+		if p.UserId != userId {
+			p.LegacyCanvases = 0
+		}
 	}
 	service.FillProjectAccess(userId, member, list...)
 	model.AttachProjectOpenComments(list)
@@ -298,31 +305,37 @@ func RestoreProject(c *gin.Context) {
 		return
 	}
 	var req struct {
-		CanvasIDs []int `json:"canvas_ids"`
+		CanvasIDs json.RawMessage `json:"canvas_ids"`
 	}
 	if c.Request.ContentLength != 0 && common.DecodeJson(c.Request.Body, &req) != nil {
 		common.ApiErrorMsg(c, "无效的画布选项")
 		return
 	}
-	restoreSelectedProject(c, ownerId, id, req.CanvasIDs)
+	restoreWholeProject(c, ownerId, id, req.CanvasIDs)
 }
 
-func restoreSelectedProject(c *gin.Context, ownerId, id int, ids []int) {
-	var recovery model.ProjectRecovery
-	var err error
-	if ownerId == 0 {
-		recovery, err = model.AdminRestoreProjectSelection(id, ids)
-	} else {
-		recovery, err = model.RestoreProjectWithChoices(c.GetInt("id"), teamIdOf(c), ownerId, id, ids, c.Query("choose_independent") == "true")
-	}
-	if err == model.ErrChooseCanvases {
-		if recovery.Independent {
-			common.ApiErrorData(c, "请选择要一起恢复的其他回收画布", gin.H{"reason": "choose_canvases", "canvases": recovery.Choices, "independent": true})
-			return
-		}
-		common.ApiErrorData(c, err.Error(), gin.H{"reason": "choose_canvases", "canvases": recovery.Choices})
+func restoreWholeProject(c *gin.Context, ownerId, id int, ids json.RawMessage) {
+	// 旧客户端第一次查询可选画布时只传 choose_independent，尚未确认恢复。
+	if ids != nil || c.Request.URL.Query().Has("choose_independent") {
+		common.ApiErrorMsg(c, "项目将恢复全部画布，请刷新后重试")
 		return
 	}
+	if ownerId == 0 {
+		recovery, err := model.AdminRestoreProjectWithCount(id)
+		finishProjectRecovery(c, ownerId, id, recovery, err)
+		return
+	}
+	recovery, err := model.RestoreProjectInSpace(c.GetInt("id"), teamIdOf(c), ownerId, id)
+	finishProjectRecovery(c, ownerId, id, recovery, err)
+}
+
+func RecoverLegacyCanvases(c *gin.Context) {
+	actor, id := c.GetInt("id"), paramInt(c, "id")
+	recovery, err := model.RecoverLegacyCanvases(actor, teamIdOf(c), id)
+	finishProjectRecovery(c, actor, id, recovery, err)
+}
+
+func finishProjectRecovery(c *gin.Context, ownerId, id int, recovery model.ProjectRecovery, err error) {
 	if err != nil {
 		respondModelError(c, err, "恢复失败")
 		return

@@ -139,11 +139,15 @@ func TestInferImageInput(t *testing.T) {
 }
 
 func TestImageQuality(t *testing.T) {
-	if q := imageQuality(model.ImageInputEdits, taskParams{"quality": "std"}); q != "medium" {
+	if q := imageQuality(&model.ModelPrice{Model: "alias", ImageInput: model.ImageInputEdits}, taskParams{"quality": "std"}); q != "medium" {
 		t.Errorf("std → %q", q)
 	}
-	if q := imageQuality(model.ImageInputUrl, taskParams{"quality": "high"}); q != "" {
+	if q := imageQuality(&model.ModelPrice{ImageInput: model.ImageInputUrl}, taskParams{"quality": "high"}); q != "" {
 		t.Errorf("非 OpenAI 模型不该带 quality: %q", q)
+	}
+	priced := &model.ModelPrice{Model: "alias", PriceFactors: `{"image_quality":{"xhigh":2.3}}`}
+	if q := imageQuality(priced, taskParams{"quality": "xhigh"}); q != "xhigh" {
+		t.Errorf("已计费的画质必须传给网关，得到 %q", q)
 	}
 }
 
@@ -183,16 +187,21 @@ func TestImageSizeFor(t *testing.T) {
 		{"seedream-4", "16:9", "2K", "2560x1440"},
 		{"seedream-4", "1:1", "2K", "2048x2048"},
 		{"seedream-4", "16:9", "1K", "1792x1024"},
+		{"gemini-3.1-flash-image", "16:9", "4K", "3840x2160"},
+		{"gemini-3.1-flash-image", "9:16", "4K", "2160x3840"},
+		{"gemini-3.1-flash-image", "1:1", "0.5K", "512x512"},
+		{"gemini-3.1-flash-lite-image", "1:1", "2K", "1024x1024"},
 	}
 	for _, c := range cases {
 		if got := imageSizeFor(c.model, c.ratio, c.clarity); got != c.want {
 			t.Errorf("imageSizeFor(%s,%s,%s) = %s, want %s", c.model, c.ratio, c.clarity, got, c.want)
 		}
 	}
-	if q := imageQuality("edits", taskParams{"clarity": "2K"}); q != "high" {
+	price := &model.ModelPrice{Model: "gpt-image-2"}
+	if q := imageQuality(price, taskParams{"clarity": "2K"}); q != "high" {
 		t.Errorf("2K quality = %q", q)
 	}
-	if q := imageQuality("edits", taskParams{"clarity": "1K"}); q != "" {
+	if q := imageQuality(price, taskParams{"clarity": "1K"}); q != "medium" {
 		t.Errorf("1K quality = %q", q)
 	}
 }

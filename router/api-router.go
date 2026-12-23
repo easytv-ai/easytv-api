@@ -147,6 +147,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.DELETE("/project/:id", controller.TrashProject)
 				selfRoute.GET("/project/:id/trash-preview", controller.PreviewProjectTrash)
 				selfRoute.POST("/project/:id/restore", controller.RestoreProject)
+				selfRoute.POST("/project/:id/recover-canvases", controller.RecoverLegacyCanvases)
 				selfRoute.GET("/project/:id/purge-preview", controller.PreviewProjectPurge)
 				selfRoute.DELETE("/project/:id/purge", controller.PurgeProject)
 				selfRoute.POST("/project/:id/move", controller.MoveProject) // 项目换空间（API.md 20）
@@ -159,9 +160,9 @@ func SetApiRouter(router *gin.Engine) {
 
 				// 画布
 				selfRoute.GET("/canvas", controller.GetMyCanvases)
-				selfRoute.GET("/canvas/trash", controller.GetMyTrashCanvases)
+				selfRoute.GET("/canvas/trash", controller.CanvasTrashRetired)
 				selfRoute.POST("/canvas", controller.CreateCanvas)
-				selfRoute.POST("/canvas/:id/restore", controller.RestoreMyCanvas)
+				selfRoute.POST("/canvas/:id/restore", controller.CanvasTrashRetired)
 				selfRoute.GET("/canvas/:id", controller.GetMyCanvas)
 				selfRoute.GET("/canvas/:id/share", controller.GetMyCanvasShare)
 				selfRoute.PUT("/canvas/:id/share", controller.SetMyCanvasShare)
@@ -170,7 +171,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/canvas/:id/versions/:vid", controller.GetMyCanvasVersion)
 				selfRoute.POST("/canvas/:id/versions/:vid/restore", controller.RestoreMyCanvasVersion)
 				selfRoute.PUT("/canvas/:id", controller.SaveCanvas)
-				selfRoute.DELETE("/canvas/:id", controller.TrashCanvas)
+				selfRoute.DELETE("/canvas/:id", controller.CanvasTrashRetired)
 				// 画布右侧对话：历史列表与单段会话（API.md 2.1）
 				selfRoute.GET("/canvas/:id/chat", controller.GetMyCanvasChats)
 				selfRoute.POST("/canvas/:id/chat", controller.CreateMyCanvasChat)

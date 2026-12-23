@@ -4,9 +4,9 @@ import "testing"
 
 func TestSkillVersionCopiesExample(t *testing.T) {
 	s := &Skill{
-		Title: "开箱",
-		Guide: "先确认商品再分镜。",
-		Example: "帮我把 [[商品:这件外套]] 做成开箱短片",
+		Title:         "开箱",
+		Guide:         "先确认商品再分镜。",
+		Example:       "帮我把 [[商品:这件外套]] 做成开箱短片",
 		ExampleAssets: `[{"asset_id":9,"url":"https://cdn.example/a.png","name":"商品"}]`,
 	}
 	v := skillVersion(s, "draft", nil)

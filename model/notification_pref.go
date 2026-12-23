@@ -37,7 +37,7 @@ var notificationTypeMetas = []NotificationTypeMeta{
 	{Type: NotificationTypeComment, Label: "评论", Desc: "有人评论你的作品、回复你，或你的评论被隐藏时通知"},
 	{Type: NotificationTypeLike, Label: "喜欢", Desc: "作品收到新的喜欢时通知，每部作品每天最多一条"},
 	{Type: NotificationTypeTask, Label: "生成任务", Desc: "任务超时终止、积分退回时通知"},
-	{Type: NotificationTypeSystem, Label: "系统消息", Desc: "运营手动发送的站内消息"},
+	{Type: NotificationTypeSystem, Label: "系统消息", Desc: "素材到期提醒和平台发送的站内消息"},
 }
 
 // GetUserNotificationPref 取用户偏好，没有记录时返回默认（全部开启）。

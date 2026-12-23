@@ -86,12 +86,12 @@ func TestAssetLabRemovedSources(t *testing.T) {
 	}
 	old := time.Now().Add(-trashRetention - time.Hour).Unix()
 	must(tx.Model(&Asset{}).Where("id IN ?", ids).Updates(map[string]any{"source_removed_at": old, "recycle_after": old + int64(trashRetention/time.Second)}).Error)
-	must(TrashCanvas(uid, cv.Id))
+	must(tx.Delete(&cv).Error)
 	if result := purge(); !slices.Equal(result.Protected, []int{linked}) || !slices.Equal(result.Missing, []int{saved}) ||
 		!slices.Equal(result.Purged, []int{orphan}) || len(result.Queued) != 1 {
 		t.Fatalf("expired source cleanup: %+v", result)
 	}
-	must(RestoreCanvas(uid, cv.Id))
+	must(tx.Unscoped().Model(&Canvas{}).Where("id=?", cv.Id).Updates(canvasRestoreFields()).Error)
 	must(SetLibraryCategoryTx(tx, uid, 0, saved, "scene", "", nil))
 	if result := purge(); !slices.Equal(result.Protected, []int{linked}) || len(result.Purged) != 0 {
 		t.Fatalf("restored canvas or renewed retention lost: %+v", result)

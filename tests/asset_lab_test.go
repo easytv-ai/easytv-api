@@ -307,9 +307,13 @@ func testAssetLabHTTP(t *testing.T, matrix bool) {
 		reopen()
 		node["prompt"] = "重新使用原图"
 		call(u, "PUT", canvasPath, obj{"graph": graph, "version": canvas["version"], "snapshot": true}, true)
-		call(u, "DELETE", canvasPath, nil, true)
+		projectPath := "/user/project/" + fmt.Sprint(canvas["project_id"])
+		call(u, "DELETE", canvasPath, nil, false)
+		reopen()
+		call(u, "DELETE", projectPath, nil, true)
 		call(u, "GET", canvasPath, nil, false)
-		call(u, "POST", canvasPath+"/restore", nil, true)
+		call(u, "POST", canvasPath+"/restore", nil, false)
+		call(u, "POST", projectPath+"/restore", nil, true)
 		data := reopen()
 		if data["prompt"] != node["prompt"] {
 			t.Fatal("canvas edit missing after restore")
@@ -353,6 +357,11 @@ func testAssetLabHTTP(t *testing.T, matrix bool) {
 		if len(blocked["removed"].([]any)) != 0 || len(blocked["missing"].([]any)) != 1 {
 			t.Fatal("recoverable source was removed")
 		}
+		// 查询旧候选画布、空选、显式 null 都不能扩大成整项目恢复。
+		call(u, "POST", projectPath+"/restore?choose_independent=true", obj{}, false)
+		call(u, "POST", projectPath+"/restore", obj{"canvas_ids": []int{}}, false)
+		call(admin, "PUT", "/admin/project/"+fmt.Sprint(p["id"])+"/status", obj{"status": 1, "canvas_ids": nil}, false)
+		checkGroup(float64(-1), "&project_state=trashed", true)
 		call(u, "POST", projectPath+"/restore", obj{}, true)
 		checkGroup(p["id"], "&project_id="+fmt.Sprint(p["id"]), false)
 		call(u, "DELETE", projectPath, nil, true)
@@ -402,7 +411,11 @@ func testAssetLabHTTP(t *testing.T, matrix bool) {
 		call(u, "GET", "/user/asset/"+fmt.Sprint(gone["id"]), nil, false)
 		t.Log("passed draft protection, atomic import failure and physical removal of a new unreferenced local file")
 	}
-	skill := call(u, "POST", "/user/skill", obj{"title": title, "guide": "生成分镜示例", "cover_url": cover["url"], "video_asset_id": asset["id"]}, true)
+	example := call(u, "POST", "/user/asset/upload", raw, true, "skill-example-"+suffix)
+	skill := call(u, "POST", "/user/skill", obj{
+		"title": title, "guide": "生成分镜示例", "cover_url": cover["url"], "video_asset_id": asset["id"],
+		"example": "使用示例图生成分镜", "example_assets": []obj{{"asset_id": example["id"], "name": "分镜参考"}},
+	}, true)
 	id := fmt.Sprint(skill["id"])
 	skillPath := "/user/skill/" + id
 	call(u, "POST", skillPath+"/submit", nil, true)
@@ -429,7 +442,17 @@ func testAssetLabHTTP(t *testing.T, matrix bool) {
 	call(admin, "PUT", "/admin/skill/"+id+"/review", obj{"action": "approve", "review_token": token}, false)
 	token = reviewToken()
 	call(u, "PUT", skillPath, obj{"title": "尝试直接覆盖"}, false)
-	call(u, "PUT", skillPath, obj{"title": "独立草稿 " + suffix, "save_as_draft": true}, true)
+	call(u, "PUT", skillPath, obj{"title": "独立草稿 " + suffix, "example_assets": []obj{}, "save_as_draft": true}, true)
+	if os.Getenv("EASYTV_LAB_PURGE") == "fresh-fixtures-only" {
+		// 新草稿不再引用示例图，待审快照仍必须阻止原件清理。
+		ids := []any{example["id"]}
+		result := call(u, "POST", "/user/asset/remove", obj{"scope": "upload", "ids": ids, "purge_files": true, "purge_ids": ids}, true)
+		kept, _ := result["kept_ids"].([]any)
+		if !slices.Equal(kept, ids) {
+			t.Fatal("pending example image did not retain its original file")
+		}
+		lookup("&source=upload", example, false)
+	}
 	call(u, "PUT", "/user/asset/"+fmt.Sprint(cover["id"])+"/library", obj{"category": "scene", "previous_category": ""}, true)
 	remove("library", cover["id"])
 	call(admin, "PUT", "/admin/skill/"+id+"/review", obj{"action": "approve", "review_token": token}, true)
@@ -438,6 +461,11 @@ func testAssetLabHTTP(t *testing.T, matrix bool) {
 		t.Fatal("approval did not preserve original submission")
 	}
 	checkBytes(current["cover_url"], raw)
+	images, _ := current["example_assets"].([]any)
+	if len(images) != 1 || images[0].(obj)["id"] != example["id"] || images[0].(obj)["url"] != example["url"] {
+		t.Fatal("published example image does not match the submitted version")
+	}
+	checkBytes(images[0].(obj)["url"], raw)
 	if call(u, "GET", skillPath, nil, true)["title"] != "独立草稿 "+suffix {
 		t.Fatal("draft lost on approval")
 	}
@@ -473,7 +501,7 @@ func testAssetLabHTTP(t *testing.T, matrix bool) {
 	call(u, "POST", unpublish(previousLive), nil, false)
 	call(admin, "PUT", "/admin/skill/"+id+"/review", obj{"action": "approve", "review_token": reviewToken()}, true)
 	updated := call(nil, "GET", "/skill/"+id, nil, true)
-	if updated["published_version_id"] == previousLive || updated["title"] != "独立草稿 "+suffix {
+	if updated["published_version_id"] == previousLive || updated["title"] != "独立草稿 "+suffix || len(updated["example_assets"].([]any)) != 0 {
 		t.Fatal("resubmission did not publish the pinned draft")
 	}
 	checkBytes(updated["cover_url"], raw)

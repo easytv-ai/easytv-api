@@ -17,8 +17,8 @@ import (
 var storageFields = map[string]string{
 	"user":                  "setting",
 	"asset":                 "user_id team_id source import_from file_id cover_file_id url cover_url deleted_at",
-	"skill":                 "user_id team_id shared review_status review_revision status cover_asset_id video_asset_id cover_url video_url graph deleted_at",
-	"skill_version":         "user_id cover_asset_id video_asset_id cover_url video_url graph",
+	"skill":                 "user_id team_id shared review_status review_revision status cover_asset_id video_asset_id cover_url video_url example_assets graph deleted_at",
+	"skill_version":         "user_id cover_asset_id video_asset_id cover_url video_url example_assets graph",
 	"work":                  "user_id snapshot_id canvas_id source_canvas_id asset_id cover_asset_id cover_url video_url status show_process open_source deleted_at",
 	"work_version":          "user_id asset_id cover_asset_id cover_url video_url graph data",
 	"project":               "team_id cover_url deleted_at",
@@ -40,7 +40,7 @@ var storageFields = map[string]string{
 
 type storageProjection struct {
 	Setting                                                                                                   string
-	RefUrls                                                                                                   string
+	RefUrls, ExampleAssets                                                                                    string
 	ProjectId, SubjectId, BatchId                                                                             int
 	priorAssets                                                                                               map[int]bool
 	SnapshotId                                                                                                int
@@ -158,6 +158,18 @@ func (p *storageProjection) bindings(table string) (bindingSet, bool) {
 	// A completed job can own several files in addition to the first result.
 	// Keep those files bound without retaining all inputs of a finished job.
 	incomplete := false
+	if isSkill && p.ExampleAssets != "" {
+		// “试一试”会把示例图作为输入附件，既使用原件地址，也使用素材编号。
+		// 只在示例图数组中识别裸 id，其他文档中的 id 可能只是节点编号。
+		var examples []SkillExampleAsset
+		if json.Unmarshal([]byte(p.ExampleAssets), &examples) != nil {
+			incomplete = true
+		} else {
+			for i, item := range examples {
+				b.put("example."+strconv.Itoa(i), item.Id, item.URL, true)
+			}
+		}
+	}
 	if p.RefUrls != "" {
 		var urls []string
 		if json.Unmarshal([]byte(p.RefUrls), &urls) != nil {

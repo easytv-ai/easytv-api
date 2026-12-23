@@ -50,7 +50,8 @@ func TestAssetLabDraftAndExplicitCleanup(t *testing.T) {
 	if items := preview("unused"); len(items) != 0 {
 		t.Fatalf("active sources shown by default: %+v", items)
 	}
-	if items := preview("unused_project"); len(items) != 2 || items[0].ProjectId != p.Id || items[0].OriginProjectName != p.Name {
+	if items := preview("unused_project"); len(items) != 2 || items[0].ProjectId != p.Id || items[0].OriginProjectName != p.Name ||
+		items[0].Url != b.Url || items[1].Url != a.Url {
 		t.Fatalf("project identity: %+v", items)
 	}
 	missing, err := HoldDraftAssets(ctx, u.Id, 0, cv.Id, []int{a.Id, 999999999})

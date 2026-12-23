@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -54,11 +55,28 @@ func ValidateSkillSubmission(s, live *model.Skill) error {
 	if s == nil || strings.TrimSpace(s.CoverUrl) == "" {
 		return errors.New("上架前请上传封面")
 	}
-	resolved := [2]int{s.CoverAssetId, s.VideoAssetId}
-	for idx, item := range []struct {
+	type media struct {
 		url, kind string
 		id        int
-	}{{s.CoverUrl, model.AssetTypeImage, s.CoverAssetId}, {s.VideoUrl, model.AssetTypeVideo, s.VideoAssetId}} {
+	}
+	items := []media{{s.CoverUrl, model.AssetTypeImage, s.CoverAssetId}, {s.VideoUrl, model.AssetTypeVideo, s.VideoAssetId}}
+	var examples, published []model.SkillExampleAsset
+	sameLive := live != nil && live.Id == s.Id && live.UserId == s.UserId && live.PublicVisible()
+	if s.ExampleAssets != "" {
+		if json.Unmarshal([]byte(s.ExampleAssets), &examples) != nil || len(examples) > SkillExampleAssetMax {
+			return errors.New("示例图格式无效")
+		}
+		if sameLive && live.ExampleAssets != "" && json.Unmarshal([]byte(live.ExampleAssets), &published) != nil {
+			return errors.New("无法核对已发布的示例图")
+		}
+		for _, example := range examples {
+			if example.Id < 0 || strings.TrimSpace(example.URL) == "" {
+				return errors.New("示例图无效，请重新选择")
+			}
+			items = append(items, media{example.URL, model.AssetTypeImage, example.Id})
+		}
+	}
+	for idx, item := range items {
 		if item.url == "" {
 			continue
 		}
@@ -71,9 +89,17 @@ func ValidateSkillSubmission(s, live *model.Skill) error {
 		}
 		// A pending submission retains its exact original binding during
 		// trash, including legacy URL-only submissions by this author.
-		reuse := live != nil && live.Id == s.Id && live.UserId == s.UserId && live.PublicVisible() &&
+		reuse := sameLive &&
 			((idx == 0 && live.CoverUrl == item.url && live.CoverAssetId == item.id) ||
 				(idx == 1 && live.VideoUrl == item.url && live.VideoAssetId == item.id))
+		if idx >= 2 {
+			for _, old := range published {
+				if old.Id == item.id && old.URL == item.url {
+					reuse = true
+					break
+				}
+			}
+		}
 		if s.ReviewStatus == model.SkillReviewPending || reuse {
 			q = q.Unscoped()
 		}
@@ -87,11 +113,11 @@ func ValidateSkillSubmission(s, live *model.Skill) error {
 		if len(rows) > 1 {
 			return errors.New("技能素材来源不明确，请重新选择")
 		}
-		resolved[idx] = rows[0].Id
+		items[idx].id = rows[0].Id
 	}
 	// 只补到本次送审或旧待审的临时对象。校验全部通过后，由审核事务固化版本。
 	if s.PendingVersionId == 0 {
-		s.CoverAssetId, s.VideoAssetId = resolved[0], resolved[1]
+		s.CoverAssetId, s.VideoAssetId = items[0].id, items[1].id
 	}
 	return nil
 }

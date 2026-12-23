@@ -80,7 +80,7 @@ func TestProjectRemovalReferenceChecks(t *testing.T) {
 		m.ExpectQuery("SELECT asset.id AS target,r.* FROM .asset. JOIN storage_file_ref r").
 			WillReturnRows(sqlmock.NewRows([]string{"target", "owner_type", "owner_id"}).
 				AddRow(1, "canvas", 11).AddRow(2, "canvas", 50).AddRow(3, "work", 11).AddRow(4, "canvas_version", 13))
-		for _, table := range []string{"work", "skill", "subject", "subject_version", "canvas", "canvas_version", "canvas_workflow", "canvas_timeline", "generation_task", "generation_batch_item", "compose_job", "media_job"} {
+		for _, table := range legacyProtectionTables {
 			sql := "SELECT .* FROM ." + table + ". WHERE "
 			if owners[table] != nil {
 				sql += "id NOT IN "

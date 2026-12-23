@@ -8,23 +8,26 @@ import (
 )
 
 // 等待状态没有到期时间，不能参与到期巡检。
-// 按项目或画布恢复时，已有恢复流程会一起清除批次、策略和期限。
+// 按项目恢复时，已有恢复流程会一起清除批次、策略和期限。
 const legacyProjectWaiting = 2
 
-// 没有原始批次的早期项目使用独立标识，不伪造批次，继续允许用户逐张选择恢复。
+// 没有原始批次的早期项目使用独立标识，不伪造批次。
 const unbatchedTrashPolicy = 3
 
-// 有批次就必须完全匹配。无批次时要求整个项目均已删除，且无独立提前删除的画布。
-// 不允许把带批次的项目降级成无批次处理。
+// 历史单删画布可以早于项目进入回收站。不同批次只接纳同一项目、同一作者、
+// 不晚于项目删除的历史记录。晚于本批或批次损坏的画布仍阻止彻删。
 func projectCanvasMatches(p Project, c Canvas) bool {
-	if !c.DeletedAt.Valid || c.UserId != p.UserId || c.TrashBatch != p.TrashBatch {
+	if p.Id <= 0 || c.ProjectId != p.Id || p.UserId <= 0 || c.UserId != p.UserId ||
+		!p.DeletedAt.Valid || !c.DeletedAt.Valid || c.DeletedAt.Time.Unix() <= 0 {
 		return false
 	}
-	if p.TrashBatch != "" {
+	if p.TrashBatch == "" {
+		return c.TrashBatch == "" && (p.TrashPolicy == 0 || p.TrashPolicy == legacyProjectWaiting || p.TrashPolicy == unbatchedTrashPolicy)
+	}
+	if c.TrashBatch == p.TrashBatch {
 		return true
 	}
-	return (p.TrashPolicy == 0 || p.TrashPolicy == legacyProjectWaiting || p.TrashPolicy == unbatchedTrashPolicy) && p.DeletedAt.Valid &&
-		!c.DeletedAt.Time.Before(p.DeletedAt.Time)
+	return !c.DeletedAt.Time.After(p.DeletedAt.Time) && (c.TrashBatch == "" || legacyTrashBatch.MatchString(c.TrashBatch))
 }
 
 var legacyTrashBatch = regexp.MustCompile("^[a-zA-Z0-9]{32}$")

@@ -433,7 +433,7 @@ func BuildScreenplayCanvas(userId, teamId int, sp *model.Screenplay, m BuildMode
 		projectId = p.Id
 	}
 	cv := &model.Canvas{UserId: userId, ProjectId: projectId, Name: name, Graph: BuildPlanGraph(plan, m)}
-	if err := cv.Insert(); err != nil {
+	if err := cv.InsertInSpace(teamId); err != nil {
 		return nil, est, err
 	}
 	model.TouchProject(projectId)

@@ -103,8 +103,6 @@ func main() {
 		}
 
 		// ===== 生成网关（配置经 DB setting，管理端 /admin/gateway/config 热更新）=====
-		// 存量迁移：model_price 为空时用旧 env EASYAPI_*_MODELS 补种；随后按 setting 注册 provider。
-		model.SeedModelsFromEnvIfEmpty()
 		providers.RegisterProviderFromSettings()
 	}
 

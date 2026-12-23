@@ -367,25 +367,25 @@ func CreateMySkill(c *gin.Context) {
 		}
 	}
 	s := &model.Skill{
-		CoverAssetId: req.CoverAssetId,
-		VideoAssetId: req.VideoAssetId,
-		UserId:       userId,
-		Title:        str("title"),
-		Description:  str("description"),
-		AuthorName:   nickname,
-		Category:     str("category"),
-		CoverUrl:     str("cover_url"),
-		VideoUrl:     str("video_url"),
-		Prompt:       str("prompt"),
-		Guide:        str("guide"),
-		OutputFormat: str("output_format"),
+		CoverAssetId:  req.CoverAssetId,
+		VideoAssetId:  req.VideoAssetId,
+		UserId:        userId,
+		Title:         str("title"),
+		Description:   str("description"),
+		AuthorName:    nickname,
+		Category:      str("category"),
+		CoverUrl:      str("cover_url"),
+		VideoUrl:      str("video_url"),
+		Prompt:        str("prompt"),
+		Guide:         str("guide"),
+		OutputFormat:  str("output_format"),
 		Scene:         str("scene"),
 		Howto:         str("howto"),
 		Output:        str("output"),
 		Example:       str("example"),
 		ExampleAssets: str("example_assets"),
 		Status:        model.SkillStatusOn,
-		Graph:        str("graph"),
+		Graph:         str("graph"),
 	}
 	if v, ok := f["graph_nodes"].(int); ok {
 		s.GraphNodes = v

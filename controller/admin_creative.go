@@ -156,8 +156,8 @@ func AdminSetProjectStatus(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Status    int   `json:"status"`
-		CanvasIDs []int `json:"canvas_ids"`
+		Status    int             `json:"status"`
+		CanvasIDs json.RawMessage `json:"canvas_ids"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -165,7 +165,7 @@ func AdminSetProjectStatus(c *gin.Context) {
 	}
 	switch req.Status {
 	case 1:
-		restoreSelectedProject(c, 0, id, req.CanvasIDs)
+		restoreWholeProject(c, 0, id, req.CanvasIDs)
 		return
 	case 2:
 		graphs, err := model.CanvasGraphsByProject(id, 0, false)
@@ -216,47 +216,6 @@ func AdminGetCanvases(c *gin.Context) {
 		})
 	}
 	pagedResponse(c, items, total)
-}
-
-// AdminSetCanvasStatus 移入回收站 / 恢复（PUT /admin/canvas/:id/status {status:1|2}）。
-func AdminSetCanvasStatus(c *gin.Context) {
-	id := paramInt(c, "id")
-	if id == 0 {
-		common.ApiErrorMsg(c, "无效的画布 ID")
-		return
-	}
-	var req struct {
-		Status int `json:"status"`
-	}
-	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
-		common.ApiErrorMsg(c, "无效的参数")
-		return
-	}
-	switch req.Status {
-	case 1:
-		if err := model.AdminRestoreCanvas(id); err != nil {
-			respondModelError(c, err, "更新失败")
-			return
-		}
-		if graph, err := model.CanvasGraphById(id, false); err == nil {
-			service.RestoreCanvasGraphs([]model.CanvasGraph{*graph})
-		}
-	case 2:
-		graph, err := model.CanvasGraphById(id, false)
-		if err != nil {
-			respondModelError(c, err, "更新失败")
-			return
-		}
-		if err := model.AdminTrashCanvas(id); err != nil {
-			respondModelError(c, err, "更新失败")
-			return
-		}
-		service.ReleaseCanvasGraphs([]model.CanvasGraph{*graph})
-	default:
-		common.ApiErrorMsg(c, "无效的状态")
-		return
-	}
-	common.ApiSuccess(c, nil)
 }
 
 // AdminDeleteCanvas 保留旧接口，保护期拒绝物理删除。

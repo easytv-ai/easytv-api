@@ -115,16 +115,6 @@ func NewEasyAPIProvider(baseUrl, apiKey string, models []service.ModelInfo) *Eas
 	}
 }
 
-// ModelsFromEnv 读取四类环境变量模型清单（仅存量迁移用，见 model.SeedModelsFromEnvIfEmpty）。
-func ModelsFromEnv() []service.ModelInfo {
-	var list []service.ModelInfo
-	list = append(list, ParseModelList(model.TaskTypeText, common.GetEnvOrDefaultString("EASYAPI_TEXT_MODELS", ""))...)
-	list = append(list, ParseModelList(model.TaskTypeImage, common.GetEnvOrDefaultString("EASYAPI_IMAGE_MODELS", ""))...)
-	list = append(list, ParseModelList(model.TaskTypeVideo, common.GetEnvOrDefaultString("EASYAPI_VIDEO_MODELS", ""))...)
-	list = append(list, ParseModelList(model.TaskTypeAudio, common.GetEnvOrDefaultString("EASYAPI_AUDIO_MODELS", ""))...)
-	return list
-}
-
 // ParseModelList 解析 "model:label,model2" 形式的清单。
 func ParseModelList(taskType, raw string) []service.ModelInfo {
 	var list []service.ModelInfo
@@ -282,6 +272,23 @@ func imageSizeFor(modelName, ratio, clarity string) string {
 		return "1024x1024"
 	case strings.HasPrefix(m, "dall-e"):
 		return sizeFromRatio(ratio)
+	}
+	if m == "gemini-3.1-flash-lite-image" {
+		return sizeFromRatio(ratio)
+	}
+	if m == "gemini-3.1-flash-image" {
+		switch strings.ToUpper(strings.TrimSpace(clarity)) {
+		case "4K":
+			switch orientation {
+			case "landscape":
+				return "3840x2160"
+			case "portrait":
+				return "2160x3840"
+			}
+			return "4096x4096"
+		case "0.5K":
+			return "512x512"
+		}
 	}
 	if strings.EqualFold(strings.TrimSpace(clarity), "2K") {
 		switch orientation {
@@ -1182,24 +1189,14 @@ func readAssetImage(ctx context.Context, a *model.Asset) (ImageFile, error) {
 	return ImageFile{Name: name, Data: data}, nil
 }
 
-// imageQuality 画质档位 → OpenAI 图像模型的 quality；其他家模型不认这个参数，不传。
-func imageQuality(mode string, params taskParams) string {
-	if mode != model.ImageInputEdits {
-		return ""
+// 与画布使用同一规则。别名模型也要遵循后台声明的编辑方式和画质档。
+func imageQuality(price *model.ModelPrice, params taskParams) string {
+	if price.EffectiveImageInput() != model.ImageInputEdits {
+		if factors := price.ParsePriceFactors(); factors == nil || len(factors.ImageQuality) == 0 {
+			return ""
+		}
 	}
-	// 画布深度提取等传的清晰度：gpt-image 系尺寸封顶 1536，2K 用高画质代替
-	if strings.EqualFold(params.str("clarity"), "2K") && params.str("quality") == "" {
-		return "high"
-	}
-	switch params.str("quality") {
-	case "low":
-		return "low"
-	case "std", "medium":
-		return "medium"
-	case "high", "hd":
-		return "high"
-	}
-	return ""
+	return model.ImageQualityForTask(params.str("quality"), params.str("clarity"))
 }
 
 func imageTaskTimeout() time.Duration {
@@ -1244,7 +1241,11 @@ func (p *EasyAPIProvider) renderImage(ctx context.Context, task *model.Generatio
 	if size == "" {
 		size = imageSizeFor(task.Model, params.str("ratio"), params.str("clarity"))
 	}
-	mode := service.ImageInputModeOf(task.Model)
+	price, err := model.GetModelPrice(task.Model)
+	if err != nil {
+		price = &model.ModelPrice{Model: task.Model}
+	}
+	mode := price.EffectiveImageInput()
 	refs, mask, err := imageTaskRefs(task)
 	if err != nil {
 		return nil, err
@@ -1254,7 +1255,7 @@ func (p *EasyAPIProvider) renderImage(ctx context.Context, task *model.Generatio
 		// 局部修改只对原图和蒙版有意义，风格参考图不插进去
 		styleURLs = nil
 	}
-	quality := imageQuality(model.InferImageInput(task.Model), params)
+	quality := imageQuality(price, params)
 	var url, b64 string
 	switch {
 	case len(refs) == 0 && len(styleURLs) == 0 && mask != nil:

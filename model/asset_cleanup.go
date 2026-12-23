@@ -40,6 +40,8 @@ type AssetCleanupItem struct {
 	Id                int      `json:"id"`
 	Name              string   `json:"name"`
 	Type              string   `json:"type"`
+	Url               string   `json:"url,omitempty"`
+	CoverUrl          string   `json:"cover_url,omitempty"`
 	Source            string   `json:"source"`
 	Size              int64    `json:"size"`
 	CreatedAt         int64    `json:"created_at"`
@@ -70,9 +72,11 @@ func (filters AssetCleanupFilters) candidates(tx *gorm.DB, userID, teamID int, c
 		if !slices.Contains(filters, key) {
 			continue
 		}
-		project := projectRetainsSource
+		// 按主键最多命中一个项目。标量子查询避免 MariaDB 将含来源回溯的
+		// EXISTS 重写成不支持的行值 IN，预览与确认沿用相同归属条件。
+		project := "(" + sourceProjectQuery + ") IS NOT NULL"
 		if key == "unused" {
-			project = "COALESCE(project_id,0)=0 AND NOT " + project
+			project = "COALESCE(project_id,0)=0 AND NOT " + projectRetainsSource
 		}
 		conditions = append(conditions, "(created_at>0 AND created_at<=? AND COALESCE(last_unreferenced_at,0)<=? AND "+project+")")
 		args = append(args, cutoff, cutoff)
@@ -124,6 +128,9 @@ func (filters AssetCleanupFilters) check(tx *gorm.DB, rows []Asset, cutoff int64
 			item := AssetCleanupItem{
 				Id: a.Id, Name: a.Name, Type: a.Type, Source: a.Source, Size: a.Size, CreatedAt: a.CreatedAt, Filters: tags,
 				ProjectState: "unassigned",
+			}
+			if a.Type == AssetTypeImage || a.Type == AssetTypeVideo {
+				item.Url, item.CoverUrl = a.Url, a.CoverUrl
 			}
 			if flag.ProjectRetained {
 				item.ProjectState, item.ProjectId, item.OriginProjectName = "active", flag.ProjectId, flag.ProjectName

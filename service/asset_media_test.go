@@ -74,6 +74,25 @@ func TestSkillReviewRetainsLegacyMediaIDs(t *testing.T) {
 	}
 }
 
+func TestSkillReviewChecksExampleImages(t *testing.T) {
+	m := mediaMockDB(t)
+	s := &model.Skill{UserId: 7, CoverAssetId: 9, CoverUrl: "/upload/c.png", ReviewStatus: model.SkillReviewPending,
+		ExampleAssets: `[{"id":12,"url":"/upload/example.png"}]`}
+	for _, owner := range []int{7, 8} {
+		m.ExpectQuery("SELECT .*FROM .asset. WHERE .*BINARY url = .*id = . LIMIT").WithArgs("image", s.CoverUrl, 9).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "user_id"}).AddRow(9, 7))
+		m.ExpectQuery("SELECT .*FROM .asset. WHERE .*BINARY url = .*id = . LIMIT").WithArgs("image", "/upload/example.png", 12).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "user_id"}).AddRow(12, owner))
+		if err := ValidateSkillMedia(s); (err == nil) != (owner == s.UserId) {
+			t.Fatalf("示例图归属核验失败 owner=%d: %v", owner, err)
+		}
+	}
+	s.ExampleAssets = "["
+	if err := ValidateSkillMedia(s); err == nil {
+		t.Fatal("示例图无法解析时不能上架")
+	}
+}
+
 func TestSkillReviewRetainsSubmittedCover(t *testing.T) {
 	m := mediaMockDB(t)
 	skill := &model.Skill{UserId: 7, CoverAssetId: 9, CoverUrl: "/upload/c.png", ReviewStatus: model.SkillReviewPending}
