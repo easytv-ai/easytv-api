@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 资产列表显示已登记素材的实际到期时间。开启自动过期后，按用户偏好合并发送站内提醒，并对已彻删项目遗留的旧来源分批核验、补登记。
 - 管理端资产列表增加 `source_removed_at` 和 `library_category`。普通素材的来源移除且未收录后至少保留 30 天，仍有依赖的素材继续保留。
 
-- Go toolchain 1.27.3 and `golang.org/x/net` 0.60 / `quic-go` 0.59.1: fixes the 12 reachable vulnerabilities govulncheck reported against 1.27.1.
+- Go builds and the Docker builder now use Go 1.27.5 to address standard library findings from `govulncheck`. Earlier dependency updates include `golang.org/x/net` 0.60 and `quic-go` 0.59.1.
 - Invite links fall back to the `ServerAddress` setting instead of the hosted easytv.ai domain; Qiniu CDN domain no longer has a hosted default.
 - README rewritten for self-hosters; team assignment tables removed from `API.md`.
 - Build artifacts (`golang-report/`) removed from git; `docs/`, `scripts/`, `tools/` are no longer ignored.
