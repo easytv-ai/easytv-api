@@ -301,6 +301,25 @@ func TestCompleteRechargeFulfillOrder(t *testing.T) {
 	}
 }
 
+func TestSettlementFailureRollsBackTask(t *testing.T) {
+	mock := initMockDB(t)
+	mock.ExpectQuery("SELECT .* FROM `generation_task` WHERE id").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "user_id", "points_frozen", "task_no", "status"}).
+			AddRow(6, 8, 60, "GT-006", "running"))
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE `generation_task` SET .*cost_points.*WHERE id = \\?").WillReturnResult(sqlmock.NewResult(6, 1))
+	mock.ExpectQuery("SELECT COALESCE.*point_lot").WillReturnRows(sqlmock.NewRows([]string{"Total"}).AddRow(0))
+	writeErr := errors.New("settlement unavailable")
+	mock.ExpectExec("INSERT INTO `point_log`").WillReturnError(writeErr)
+	mock.ExpectRollback()
+	if err := service.CompleteTask(6, 0, "https://cdn.example.com/r.mp4", ""); !errors.Is(err, writeErr) {
+		t.Fatalf("expected settlement failure, got %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // ===== 任务成功结算（settle 流水 + cost_points）=====
 func TestTaskSettleFlow(t *testing.T) {
 	mock := initMockDB(t)
@@ -311,9 +330,7 @@ func TestTaskSettleFlow(t *testing.T) {
 			AddRow(5, 8, 8, 60, "GT-005", "running"))
 	mock.ExpectBegin()
 	mock.ExpectExec("UPDATE `generation_task` SET .*cost_points.*WHERE id = \\?").WillReturnResult(sqlmock.NewResult(5, 1))
-	mock.ExpectCommit()
-	// settle 流水（amount=0）
-	mock.ExpectBegin()
+	// settle 流水（amount=0）必须与任务置成功一起提交。
 	mock.ExpectQuery("SELECT COALESCE\\(SUM\\(remaining\\),0.*`point_lot`").WillReturnRows(sqlmock.NewRows([]string{"Total"}).AddRow(0))
 	mock.ExpectExec("INSERT INTO `point_log`").WillReturnResult(sqlmock.NewResult(1, 1))
 	mock.ExpectCommit()

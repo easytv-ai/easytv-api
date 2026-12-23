@@ -302,9 +302,10 @@ func AdminGetAssets(c *gin.Context) {
 // AdminGetTasks 全站任务（GET /admin/task?user_id=&status=&type=）。
 func AdminGetTasks(c *gin.Context) {
 	filter := model.TaskFilter{
-		UserId: queryInt(c, "user_id", 0),
-		Status: strings.TrimSpace(c.Query("status")),
-		Type:   strings.TrimSpace(c.Query("type")),
+		DeliveryReview: c.Query("delivery_review") == "1",
+		UserId:         queryInt(c, "user_id", 0),
+		Status:         strings.TrimSpace(c.Query("status")),
+		Type:           strings.TrimSpace(c.Query("type")),
 	}
 	if filter.Status != "" && !model.IsValidTaskStatus(filter.Status) {
 		common.ApiErrorMsg(c, "无效的状态")
@@ -317,7 +318,22 @@ func AdminGetTasks(c *gin.Context) {
 	}
 	views := make([]map[string]any, 0, len(list))
 	for _, t := range list {
-		views = append(views, taskView(t))
+		view := taskView(t)
+		view["provider_task_id"] = t.ProviderTaskId
+		view["provider_request_id"] = t.ProviderRequestId
+		view["delivery_state"] = t.DeliveryState
+		view["provider_cost_usd"] = t.ProviderCostUSD
+		view["delivery_points"] = t.DeliveryPoints
+		views = append(views, view)
+	}
+	if filter.DeliveryReview {
+		totals, err := model.DeliveryTotals()
+		if err != nil {
+			respondModelError(c, err, "对账汇总失败")
+			return
+		}
+		common.ApiSuccess(c, gin.H{"items": views, "total": total, "review": totals})
+		return
 	}
 	pagedResponse(c, views, total)
 }

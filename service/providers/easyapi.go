@@ -3,7 +3,7 @@
 //
 // 网关契约（OpenAI 兼容 + 统一视频接口）：
 //   - 文本：POST /v1/chat/completions
-//   - 图片：POST /v1/images/generations
+//   - 图片任务：POST /v1/images/tasks，GET /v1/images/tasks/{task_id}
 //   - 语音：POST /v1/audio/speech（返回二进制音频）
 //   - 视频：POST /v1/videos，GET /v1/videos/{job_id} 轮询；响应兼容包裹格式 {code,data:{job_id,status,download_url}}
 //     与直通格式 {id,status,progress,error}，成功但没有地址时取 GET /v1/videos/{job_id}/content，
@@ -21,7 +21,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,11 +46,8 @@ import (
 
 const (
 	easyAPIProviderName  = "easyapi"
-	easyAPIPollInterval  = 8 * time.Second
-	easyAPIPollTimeout   = 30 * time.Minute
 	easyAPIDownloadLimit = 512 << 20 // 512 MB
-	// videoNotFoundLimit 轮询连续 404 这么多次（约 40 秒）判定任务不存在
-	videoNotFoundLimit = 5
+
 )
 
 // resultHTTP 下载网关产物用的客户端。默认 http.Get 没有总超时，产物地址挂起就永远占着协程。
@@ -69,13 +65,13 @@ type EasyAPIProvider struct {
 
 // RegisterProviderFromSettings 按 DB setting 注册网关 provider（main() 在 InitDB / InitSettingMap 之后调用）。
 func RegisterProviderFromSettings() {
+	go serveDeliveries()
 	p := NewFromSettings()
 	if p == nil {
 		return
 	}
 	service.RegisterProvider(p)
 	common.SysLog("generation provider registered: easyapi (models read from model_price)")
-	p.ResumeVideoTasks()
 }
 
 // RefreshProviderFromSettings 按当前 setting 重建 provider 并替换注册（后台周期调用）。
@@ -167,11 +163,11 @@ func (p *EasyAPIProvider) Submit(task *model.GenerationTask) error {
 	if service.DefaultStorage == nil && task.Type != model.TaskTypeText {
 		return errors.New("存储未初始化")
 	}
-	runner := ""
-	if task.Type == model.TaskTypeImage {
-		runner = service.ImageRunner()
-	}
-	if err := model.SetTaskRunningWithImageRunner(task.Id, runner); err != nil {
+	if task.Type == model.TaskTypeImage || task.Type == model.TaskTypeVideo {
+		if err := model.StartMediaDelivery(task.Id); err != nil {
+			return err
+		}
+	} else if err := model.SetTaskRunning(task.Id); err != nil {
 		return err
 	}
 	switch task.Type {
@@ -843,10 +839,15 @@ func schemaFieldString(value any) (string, bool) {
 // generateImage 文生图；imageUrls 非空时按 url 方式带参考图（seedream / qwen-image / gemini image 等，
 // 单张给字符串、多张给数组，与火山方舟 / 通义的 image 参数一致）。
 func (p *EasyAPIProvider) generateImage(modelName, prompt, size, quality string, imageUrls []string, extra map[string]any) (string, string, error) {
-	return p.generateImageContext(context.Background(), modelName, prompt, size, quality, imageUrls, extra)
+	body := imageBody(modelName, prompt, size, quality, imageUrls, extra)
+	var resp imageResponse
+	if err := p.call(http.MethodPost, "/v1/images/generations", body, &resp); err != nil {
+		return "", "", err
+	}
+	return resp.first()
 }
 
-func (p *EasyAPIProvider) generateImageContext(ctx context.Context, modelName, prompt, size, quality string, imageUrls []string, extra map[string]any) (string, string, error) {
+func imageBody(modelName, prompt, size, quality string, imageUrls []string, extra map[string]any) map[string]any {
 	body := map[string]any{
 		"model":  modelName,
 		"prompt": prompt,
@@ -871,11 +872,7 @@ func (p *EasyAPIProvider) generateImageContext(ctx context.Context, modelName, p
 	default:
 		body["image"] = imageUrls
 	}
-	var resp imageResponse
-	if err := p.callContext(ctx, http.MethodPost, "/v1/images/generations", body, &resp); err != nil {
-		return "", "", err
-	}
-	return resp.first()
+	return body
 }
 
 type imageResponse struct {
@@ -901,12 +898,24 @@ type ImageFile struct {
 // EditImage 调用 /v1/images/edits（OpenAI 图像模型）：multipart 上传原图 / 参考图与可选蒙版。
 // 一张图用 image 字段，多张用 image[]（与 OpenAI SDK 一致）；每个文件带真实 Content-Type，否则 OpenAI 回 unsupported mimetype。
 func (p *EasyAPIProvider) EditImage(modelName, prompt, size, quality string, images []ImageFile, mask *ImageFile, extra map[string]any) (string, string, error) {
-	return p.editImageContext(context.Background(), modelName, prompt, size, quality, images, mask, extra)
+	buf, ct, err := editBody(modelName, prompt, size, quality, images, mask, extra)
+	if err != nil {
+		return "", "", err
+	}
+	raw, err := p.doRaw(http.MethodPost, "/v1/images/edits", buf, ct)
+	if err != nil {
+		return "", "", err
+	}
+	var resp imageResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return "", "", errors.New("图片响应解析失败")
+	}
+	return resp.first()
 }
 
-func (p *EasyAPIProvider) editImageContext(ctx context.Context, modelName, prompt, size, quality string, images []ImageFile, mask *ImageFile, extra map[string]any) (string, string, error) {
+func editBody(modelName, prompt, size, quality string, images []ImageFile, mask *ImageFile, extra map[string]any) (*bytes.Buffer, string, error) {
 	if len(images) == 0 {
-		return "", "", errors.New("图片编辑缺少原图")
+		return nil, "", errors.New("图片编辑缺少原图")
 	}
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
@@ -926,7 +935,7 @@ func (p *EasyAPIProvider) editImageContext(ctx context.Context, modelName, promp
 	}
 	for k, v := range fields {
 		if err := w.WriteField(k, v); err != nil {
-			return "", "", err
+			return nil, "", err
 		}
 	}
 	field := "image"
@@ -935,26 +944,18 @@ func (p *EasyAPIProvider) editImageContext(ctx context.Context, modelName, promp
 	}
 	for _, img := range images {
 		if err := writeImagePart(w, field, img); err != nil {
-			return "", "", err
+			return nil, "", err
 		}
 	}
 	if mask != nil {
 		if err := writeImagePart(w, "mask", *mask); err != nil {
-			return "", "", err
+			return nil, "", err
 		}
 	}
 	if err := w.Close(); err != nil {
-		return "", "", err
+		return nil, "", err
 	}
-	raw, err := p.doRawContext(ctx, p.client, http.MethodPost, "/v1/images/edits", &buf, w.FormDataContentType())
-	if err != nil {
-		return "", "", err
-	}
-	var resp imageResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return "", "", fmt.Errorf("网关响应解析失败：%s", strings.TrimSpace(string(raw)))
-	}
-	return resp.first()
+	return &buf, w.FormDataContentType(), nil
 }
 
 func writeImagePart(w *multipart.Writer, field string, img ImageFile) error {
@@ -1209,33 +1210,14 @@ func imageTaskTimeout() time.Duration {
 }
 
 func (p *EasyAPIProvider) runImage(task *model.GenerationTask) {
-	// 各次请求、退避和下载共用一个截止时间。存储可能不响应取消，
-	// 到期单独结束任务，迟到的产物由入库事务的状态检查拦住。
 	ctx, cancel := context.WithTimeout(context.Background(), imageTaskTimeout())
 	defer cancel()
-	stop := context.AfterFunc(ctx, func() {
-		if err := service.FailTask(task.Id, "图片生成超时，预扣积分已退回，请稍后重试或切换模型"); err != nil && !errors.Is(err, model.ErrTaskStatus) {
-			common.SysError(fmt.Sprintf("easyapi: expire image task %d failed: %v", task.Id, err))
-		}
-	})
-	// ctx.Done 关闭时，超时回调可能尚未启动。此时不能用 stop 把退分也取消掉。
-	defer func() {
-		if ctx.Err() == nil {
-			stop()
-		}
-	}()
-	body, err := p.renderImage(ctx, task)
-	if err != nil {
-		if ctx.Err() == nil {
-			_ = service.FailTask(task.Id, err.Error())
-		}
-		return
-	}
-	defer body.Close()
-	p.finishWithAssetContext(ctx, task, body, ".png", "image/png", model.AssetTypeImage)
+	receipt := &mediaReceipt{}
+	remote, err := p.submitImage(ctx, task, receipt)
+	p.recordSubmission(task, remote, receipt, err)
 }
 
-func (p *EasyAPIProvider) renderImage(ctx context.Context, task *model.GenerationTask) (io.ReadCloser, error) {
+func (p *EasyAPIProvider) submitImage(ctx context.Context, task *model.GenerationTask, receipt *mediaReceipt) (string, error) {
 	params := parseParams(task.Params)
 	size := params.str("size")
 	if size == "" {
@@ -1248,7 +1230,7 @@ func (p *EasyAPIProvider) renderImage(ctx context.Context, task *model.Generatio
 	mode := price.EffectiveImageInput()
 	refs, mask, err := imageTaskRefs(task)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	styleURLs := stylePresetImageURLs(task)
 	if mask != nil {
@@ -1256,14 +1238,20 @@ func (p *EasyAPIProvider) renderImage(ctx context.Context, task *model.Generatio
 		styleURLs = nil
 	}
 	quality := imageQuality(price, params)
-	var url, b64 string
+	var body io.Reader
+	ct := "application/json"
+	generate := func(urls []string) error {
+		data, err := json.Marshal(imageBody(task.Model, task.Prompt, size, quality, urls, schemaScalars(task.Model, params)))
+		body = bytes.NewReader(data)
+		return err
+	}
 	switch {
 	case len(refs) == 0 && len(styleURLs) == 0 && mask != nil:
 		err = errors.New("局部修改缺少原图")
 	case len(refs) == 0 && len(styleURLs) == 0 || mode == model.ImageInputNone:
 		// 不支持参考图的模型：用户直接提交的参考图在创建接口已拒绝，走到这里的只有主体库并入的参考图，保留提示词里的主体描述。
 		// 风格库的参考图同样不送，提示词里已经拼了风格片段。
-		url, b64, err = p.generateImageContext(ctx, task.Model, task.Prompt, size, quality, nil, schemaScalars(task.Model, params))
+		err = generate(nil)
 	case mode == model.ImageInputEdits:
 		files := make([]ImageFile, 0, len(refs)+len(styleURLs))
 		for _, a := range refs {
@@ -1291,7 +1279,7 @@ func (p *EasyAPIProvider) renderImage(ctx context.Context, task *model.Generatio
 			}
 		}
 		if err == nil {
-			url, b64, err = p.editImageContext(ctx, task.Model, task.Prompt, size, quality, files, maskFile, schemaScalars(task.Model, params))
+			body, ct, err = editBody(task.Model, task.Prompt, size, quality, files, maskFile, schemaScalars(task.Model, params))
 		}
 	default:
 		urls := make([]string, 0, len(refs)+len(styleURLs))
@@ -1310,24 +1298,21 @@ func (p *EasyAPIProvider) renderImage(ctx context.Context, task *model.Generatio
 			err = fmt.Errorf("模型 %s 不支持蒙版局部修改，请换 gpt-image 系模型", task.Model)
 		}
 		if err == nil {
-			url, b64, err = p.generateImageContext(ctx, task.Model, task.Prompt, size, quality, urls, schemaScalars(task.Model, params))
+			err = generate(urls)
 		}
 	}
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	if b64 != "" {
-		data, decErr := base64.StdEncoding.DecodeString(b64)
-		if decErr != nil {
-			return nil, errors.New("图片数据解码失败")
-		}
-		return io.NopCloser(bytes.NewReader(data)), nil
-	}
-	body, err := openResultContext(ctx, url)
+	raw, err := p.doWithReceipt(ctx, p.client, http.MethodPost, "/v1/images/tasks", body, ct, receipt)
 	if err != nil {
-		return nil, fmt.Errorf("下载图片失败：%w", err)
+		return "", err
 	}
-	return body, nil
+	state, err := parseImageTask(raw)
+	if err != nil {
+		return "", err
+	}
+	return state.TaskId, nil
 }
 
 // ===== 视频 =====
@@ -1353,9 +1338,9 @@ const (
 // normalizeVideoStatus 各家状态字归一化。
 func normalizeVideoStatus(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "queued", "pending", "submitted", "not_start", "waiting", "in_queue":
+	case "not_started", "queued", "pending", "submitted", "not_start", "waiting", "in_queue":
 		return videoStatusQueued
-	case "processing", "in_progress", "running", "generating", "started":
+	case "transferring", "processing", "in_progress", "running", "generating", "started":
 		return videoStatusRunning
 	case "succeeded", "success", "completed", "complete", "finished", "done":
 		return videoStatusSucceeded
@@ -1394,7 +1379,7 @@ func parseVideosAPIResponse(raw []byte) (*videosAPIData, error) {
 		obj = inner
 	}
 	data := &videosAPIData{
-		JobId:       firstNonEmpty(anyString(obj["job_id"]), anyString(obj["id"]), anyString(obj["task_id"])),
+		JobId:       firstNonEmpty(anyString(obj["job_id"]), anyString(obj["task_id"]), anyString(obj["id"])),
 		Status:      firstNonEmpty(anyString(obj["status"]), anyString(obj["state"])),
 		DownloadUrl: videoResultUrl(obj),
 		Message:     videoErrorMessage(obj),
@@ -1547,6 +1532,9 @@ var videoMetadataKeys = []string{"negative_prompt", "camera_fixed", "watermark"}
 
 // CreateVideosAPITask 调用 POST /v1/videos，返回任务 job_id。
 func (p *EasyAPIProvider) CreateVideosAPITask(modelName, prompt string, inputRefs []InputReference, params taskParams) (string, error) {
+	return p.submitVideo(modelName, prompt, inputRefs, params, &mediaReceipt{})
+}
+func (p *EasyAPIProvider) submitVideo(modelName, prompt string, inputRefs []InputReference, params taskParams, receipt *mediaReceipt) (string, error) {
 	body := map[string]any{
 		"model":  modelName,
 		"prompt": prompt,
@@ -1635,13 +1623,20 @@ func (p *EasyAPIProvider) CreateVideosAPITask(modelName, prompt string, inputRef
 			delete(body, "metadata")
 		}
 	}
-	raw, err := p.callRaw(http.MethodPost, "/v1/videos", body)
-	if err != nil && body["generate_audio"] != nil && strings.Contains(err.Error(), "generate_audio") {
+	submit := func() ([]byte, error) {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		return p.doWithReceipt(context.Background(), p.client, http.MethodPost, "/v1/videos", bytes.NewReader(data), "application/json", receipt)
+	}
+	raw, err := submit()
+	if err != nil && receipt.status == 400 && body["generate_audio"] != nil && strings.Contains(err.Error(), "generate_audio") {
 		// 网关对多数模型（实测 sora-2 / hailuo-02）不收 generate_audio，直接 400；
 		// 这些模型本来就原生出声或不出声，去掉开关重提一次比让用户看到 400 好。
 		common.SysLog(fmt.Sprintf("gateway rejected generate_audio for %s, retrying without it", modelName))
 		delete(body, "generate_audio")
-		raw, err = p.callRaw(http.MethodPost, "/v1/videos", body)
+		raw, err = submit()
 	}
 	if err != nil {
 		return "", err
@@ -1653,6 +1648,7 @@ func (p *EasyAPIProvider) CreateVideosAPITask(modelName, prompt string, inputRef
 	// 先看失败再看 ID：失败响应常常没有 ID，别把失败原因吞成「未返回任务 ID」
 	if normalizeVideoStatus(data.Status) == videoStatusFailed {
 		common.SysLog(fmt.Sprintf("gateway video create failed (%s): %s", modelName, truncateForLog(string(raw))))
+		receipt.rejected = true
 		return "", errors.New(videoFailMessage(data.Message, data.Status))
 	}
 	if data.JobId == "" {
@@ -1714,107 +1710,14 @@ func (p *EasyAPIProvider) openVideoContent(remoteId string) (io.ReadCloser, erro
 	return checkResultResponse(res)
 }
 
-// runVideo 提交视频任务：素材经 input_references 传给网关，成功后轮询下载成片。
 func (p *EasyAPIProvider) runVideo(task *model.GenerationTask) {
 	refs, err := ExtractInputReferences(task)
-	if err != nil {
-		_ = service.FailTask(task.Id, err.Error())
-		return
+	receipt := &mediaReceipt{}
+	var remote string
+	if err == nil {
+		remote, err = p.submitVideo(task.Model, task.Prompt, refs, parseParams(task.Params), receipt)
 	}
-	remoteId, err := p.CreateVideosAPITask(task.Model, task.Prompt, refs, parseParams(task.Params))
-	if err != nil {
-		_ = service.FailTask(task.Id, err.Error())
-		return
-	}
-	_ = model.SetTaskProviderRef(task.Id, remoteId)
-	_ = model.SetTaskProgress(task.Id, 10)
-	p.pollVideo(task.Id, remoteId, time.Now().Add(easyAPIPollTimeout))
-}
-
-// ResumeVideoTasks 进程重启后恢复仍在网关执行的视频任务轮询（provider_task_id 非空的 running 任务）。
-// 超过 easyAPIPollTimeout 的由后台超时任务标失败退积分，这里不再接手。
-func (p *EasyAPIProvider) ResumeVideoTasks() {
-	tasks, err := model.GetRunningTasksWithProviderRef(model.TaskTypeVideo)
-	if err != nil || len(tasks) == 0 {
-		return
-	}
-	for _, t := range tasks {
-		started := time.Unix(t.StartedAt, 0)
-		if t.StartedAt <= 0 {
-			started = time.Now()
-		}
-		deadline := started.Add(easyAPIPollTimeout)
-		if !deadline.After(time.Now()) {
-			continue
-		}
-		common.SysLog(fmt.Sprintf("easyapi: resume polling video task #%d (%s)", t.Id, t.ProviderTaskId))
-		go p.pollVideo(t.Id, t.ProviderTaskId, deadline)
-	}
-}
-
-// pollVideo 轮询 /v1/videos 任务直到成功 / 失败 / 超时；任务被用户取消则停止。
-func (p *EasyAPIProvider) pollVideo(taskId int, remoteId string, deadline time.Time) {
-	unknownLogged := false
-	notFound := 0
-	for time.Now().Before(deadline) {
-		time.Sleep(easyAPIPollInterval)
-		if t, err := model.GetTaskById(taskId); err != nil || t.Status != model.TaskStatusRunning {
-			return
-		}
-		state, err := p.QueryVideosAPITask(remoteId)
-		if err != nil {
-			common.SysError("easyapi video poll failed: " + err.Error())
-			// 网关连续明确回 404：任务 ID 不存在（发布前旧端点提交的任务等），别白等到 30 分钟超时
-			if isGatewayNotFound(err) {
-				notFound++
-				if notFound >= videoNotFoundLimit {
-					_ = service.FailTask(taskId, "网关查不到这个视频任务，积分已全额退回，请重新生成")
-					return
-				}
-			} else {
-				notFound = 0
-			}
-			continue
-		}
-		notFound = 0
-		switch state.Status {
-		case videoStatusQueued:
-			_ = model.SetTaskProgress(taskId, 20)
-		case videoStatusRunning:
-			_ = model.SetTaskProgress(taskId, videoRunningProgress(state.Progress))
-		case videoStatusSucceeded:
-			task, err := model.GetTaskById(taskId)
-			if err != nil {
-				return
-			}
-			if task.Status != model.TaskStatusRunning {
-				return
-			}
-			var body io.ReadCloser
-			var getErr error
-			if state.Url != "" {
-				body, getErr = openResult(state.Url)
-			} else {
-				body, getErr = p.openVideoContent(remoteId)
-			}
-			if getErr != nil {
-				_ = service.FailTask(taskId, "下载视频失败："+getErr.Error())
-				return
-			}
-			p.finishWithAsset(task, body, ".mp4", "video/mp4", model.AssetTypeVideo)
-			body.Close()
-			return
-		case videoStatusFailed:
-			_ = service.FailTask(taskId, videoFailMessage(state.Error, state.RawStatus))
-			return
-		default:
-			if !unknownLogged {
-				common.SysError(fmt.Sprintf("easyapi video poll: unknown status %q for task #%d, keep waiting", state.RawStatus, taskId))
-				unknownLogged = true
-			}
-		}
-	}
-	_ = service.FailTask(taskId, "视频生成超时")
+	p.recordSubmission(task, remote, receipt, err)
 }
 
 // ===== 语音 =====
@@ -2299,6 +2202,16 @@ func (p *EasyAPIProvider) doRawWith(client *http.Client, method, path string, re
 }
 
 func (p *EasyAPIProvider) doRawContext(ctx context.Context, client *http.Client, method, path string, reader io.Reader, contentType string) ([]byte, error) {
+	return p.doWithReceipt(ctx, client, method, path, reader, contentType, nil)
+}
+
+func (p *EasyAPIProvider) doWithReceipt(ctx context.Context, client *http.Client, method, path string, reader io.Reader, contentType string, receipt *mediaReceipt) ([]byte, error) {
+	if receipt != nil {
+		// 307/308 会让 net/http 在新地址再次提交可能计费的 POST。
+		once := *client
+		once.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &once
+	}
 	var payload []byte
 	if reader != nil {
 		var err error
@@ -2319,9 +2232,20 @@ func (p *EasyAPIProvider) doRawContext(ctx context.Context, client *http.Client,
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
 		}
+		if receipt != nil {
+			*receipt = mediaReceipt{sent: true}
+		}
 		res, err := client.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("请求网关失败：%w", err)
+		}
+		if receipt != nil {
+			receipt.status = res.StatusCode
+			receipt.requestID = res.Header.Get("X-EasyAPI-Request-Id")
+			if res.StatusCode >= 300 && res.StatusCode < 400 {
+				res.Body.Close()
+				return nil, errors.New("网关提交地址重定向，无法确认受理状态")
+			}
 		}
 		data, err := io.ReadAll(io.LimitReader(res.Body, easyAPIDownloadLimit))
 		res.Body.Close()
@@ -2331,7 +2255,7 @@ func (p *EasyAPIProvider) doRawContext(ctx context.Context, client *http.Client,
 		if res.StatusCode < 400 {
 			return data, nil
 		}
-		if gatewayShouldRetry(res.StatusCode) && attempt < gatewayRetryMax {
+		if gatewayShouldRetry(res.StatusCode) && (receipt == nil || res.StatusCode == 429) && attempt < gatewayRetryMax {
 			delay := gatewayRetryDelay(res.Header.Get("Retry-After"), attempt+1)
 			common.SysLog(fmt.Sprintf("gateway %d %s: retry %d/%d after %s", res.StatusCode, path, attempt+1, gatewayRetryMax, delay))
 			select {

@@ -24,6 +24,29 @@ type taskInput struct {
 	Role    string `json:"role"`
 }
 
+// 已保存的旧错误也不能把对象地址、上传请求或内部存储错误交给用户。
+func publicTaskError(t *model.GenerationTask) string {
+	if t.Type == model.TaskTypeImage || t.Type == model.TaskTypeVideo {
+		msg := strings.ToLower(t.ErrorMsg)
+		if strings.Contains(msg, "oss put") || strings.Contains(msg, "http://") || strings.Contains(msg, "https://") || strings.Contains(msg, "写入资产失败") || strings.Contains(msg, "保存生成结果失败") {
+			return "未能交付生成结果，请稍后重试"
+		}
+	}
+	return t.ErrorMsg
+}
+
+func deliveryPhase(t *model.GenerationTask) string {
+	if t.Status == model.TaskStatusRunning {
+		switch t.DeliveryState {
+		case model.DeliverySaving, model.DeliveryStored:
+			return "saving"
+		case model.DeliveryConfirming:
+			return "confirming"
+		}
+	}
+	return ""
+}
+
 // taskView 任务响应视图（params/inputs 以 JSON 返回）。
 func taskView(t *model.GenerationTask) map[string]any {
 	params := t.Params
@@ -60,7 +83,8 @@ func taskView(t *model.GenerationTask) map[string]any {
 		"result_expired":  t.ResultExpired,
 		"result_removed":  t.ResultRemoved,
 		"result_text":     t.ResultText,
-		"error_msg":       t.ErrorMsg,
+		"error_msg":       publicTaskError(t),
+		"delivery_phase":  deliveryPhase(t),
 		"points_frozen":   t.PointsFrozen,
 		"cost_points":     t.CostPoints,
 		"created_at":      t.CreatedAt,

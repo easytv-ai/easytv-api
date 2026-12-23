@@ -980,6 +980,43 @@ func CompleteTask(taskId, assetId int, resultUrl, resultText string) error {
 	})
 }
 
+func logSettlement(tx *gorm.DB, t *model.GenerationTask) error {
+	if t.PointsFrozen <= 0 {
+		return nil
+	}
+	payer := t.PayerId
+	if payer == 0 {
+		payer = t.UserId
+	}
+
+	return tx.Create(&model.PointLog{
+		UserId:       payer,
+		Type:         model.PointLogSettle,
+		Amount:       0,
+		BalanceAfter: model.GetPointsBalance(tx, payer),
+		BizType:      model.PointsBizTask,
+		BizNo:        t.TaskNo,
+		Reason:       fmt.Sprintf("生成完成，结算 %d 积分", t.PointsFrozen),
+		CreatedAt:    common.GetTimestamp(),
+	}).Error
+}
+
+// CompleteDelivery 在原入库事务里校验租约并解除调度。无法确认提交结果时，按任务状态恢复。
+func CompleteDelivery(task *model.GenerationTask, asset *model.Asset) error {
+	if task.Status != model.TaskStatusRunning || task.DeliveryState != model.DeliveryStored {
+		return model.ErrTaskStatus
+	}
+	return completeTask(task.Id, func(tx *gorm.DB, t *model.GenerationTask) error {
+		if err := model.UpdateDelivery(tx, task, map[string]any{"delivery_state": "delivered", "delivery_next": 0, "delivery_object": ""}); err != nil {
+			return err
+		}
+		if err := asset.InsertTx(tx); err != nil {
+			return err
+		}
+		return model.SetTaskSucceededTx(tx, task.Id, asset.Id, asset.Url, "", t.PointsFrozen)
+	})
+}
+
 // CompleteTaskWithAsset 媒体任务成功：资产入库与任务置成功在同一事务里。
 // 任务已经不在进行中（用户取消了 / 超时判失败，积分已退）时整体回滚并返回 model.ErrTaskStatus，
 // 已上传的对象保留供对账，未成功提交的结果不进入资产库。
@@ -1010,6 +1047,9 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 		if err := succeed(tx, t); err != nil {
 			return err
 		}
+		if err := logSettlement(tx, t); err != nil {
+			return err
+		}
 		if model.StorageTrackingEnabled(tx) {
 			var settleErr error
 			usage, settleErr = model.SettleUsage(tx, t)
@@ -1038,24 +1078,6 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 		Track(usage.AuthorId, "skill_revenue", map[string]any{"skill_id": usage.SkillId, "task_id": usage.TaskId, "points": usage.Share})
 	} else if !model.StorageTrackingEnabled(model.DB) {
 		RecordSkillRevenue(t)
-	}
-	if t.PointsFrozen > 0 {
-		payer := t.PayerId
-		if payer == 0 {
-			payer = t.UserId
-		}
-		_ = model.DB.Transaction(func(tx *gorm.DB) error {
-			return tx.Create(&model.PointLog{
-				UserId:       payer,
-				Type:         model.PointLogSettle,
-				Amount:       0,
-				BalanceAfter: model.GetPointsBalance(tx, payer),
-				BizType:      model.PointsBizTask,
-				BizNo:        t.TaskNo,
-				Reason:       fmt.Sprintf("生成完成，结算 %d 积分", t.PointsFrozen),
-				CreatedAt:    common.GetTimestamp(),
-			}).Error
-		})
 	}
 	// 记录模型调用完成审计
 	recordTaskAudit(t, "model.api_call.complete", "生成任务完成", t.PointsFrozen, true)
@@ -1100,12 +1122,46 @@ func FailTask(taskId int, msg string) error {
 }
 
 func failTask(taskId int, msg, interruptedRunner string) error {
-	err := model.DB.Transaction(func(tx *gorm.DB) error {
-		update := tx
+	return failGuarded(taskId, func(tx *gorm.DB) error {
 		if interruptedRunner != "" {
-			update = interruptedImages(tx, interruptedRunner)
+			tx = interruptedImages(tx, interruptedRunner)
 		}
-		if err := model.SetTaskFailedTx(update, taskId, msg); err != nil {
+		return model.SetTaskFailedTx(tx, taskId, msg)
+	})
+}
+
+// RejectSubmission 只处理尚未确认受理的明确拒绝，不能覆盖已经拿到任务号的请求。
+func RejectSubmission(id int, requestID, msg string) error {
+	return failGuarded(id, func(tx *gorm.DB) error {
+		res := tx.Model(&model.GenerationTask{}).Where("id = ? AND status = ? AND delivery_state = ?", id, model.TaskStatusRunning, model.DeliverySubmitting).
+			Updates(map[string]any{"status": model.TaskStatusFailed, "error_msg": msg, "finished_at": common.GetTimestamp(), "delivery_state": model.DeliveryRejected, "delivery_next": 0, "provider_request_id": requestID})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return model.ErrTaskStatus
+		}
+		return nil
+	})
+}
+
+// 退款和任务终态在同一事务。过期的租约不能覆盖其他进程已提交的结果。
+func FailDelivery(t *model.GenerationTask, state, msg string) error {
+	if t.Status != model.TaskStatusRunning {
+		return model.ErrTaskStatus
+	}
+	return failGuarded(t.Id, func(tx *gorm.DB) error {
+		next := int64(0)
+		if (state != model.DeliveryRejected && t.ProviderTaskId != "") || t.ProviderRequestId != "" {
+			next = common.GetTimestamp() + 60
+		}
+		return model.UpdateDelivery(tx, t, map[string]any{"status": model.TaskStatusFailed, "error_msg": msg, "finished_at": common.GetTimestamp(), "delivery_state": state, "delivery_next": next, "delivery_object": ""})
+	})
+}
+
+func failGuarded(taskId int, markFailed func(*gorm.DB) error) error {
+	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := markFailed(tx); err != nil {
 			return err
 		}
 		t, err := refundTaskPointsTx(tx, taskId, "生成失败退回")
@@ -1395,7 +1451,9 @@ func ExpireStaleTasks() {
 		return
 	}
 	for _, t := range list {
-		if err := FailTask(t.Id, "生成超时，已自动终止并退回积分"); err != nil {
+		if err := failGuarded(t.Id, func(tx *gorm.DB) error {
+			return model.SetTaskFailedTx(tx.Where("delivery_state = '' AND status = ?", t.Status), t.Id, "生成超时，已自动终止并退回积分")
+		}); err != nil {
 			common.SysError(fmt.Sprintf("task: expire %s failed: %v", t.TaskNo, err))
 			continue
 		}

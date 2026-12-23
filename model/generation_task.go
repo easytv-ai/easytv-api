@@ -38,21 +38,30 @@ type GenerationTask struct {
 	Status         string `json:"status" gorm:"type:varchar(20);index;default:'pending';comment:pending/running/succeeded/failed/cancelled"`
 	Progress       int    `json:"progress" gorm:"default:0;comment:进度 0-100"`
 	ProviderTaskId string `json:"provider_task_id" gorm:"size:100;index;comment:网关侧任务 ID，重启后据此恢复轮询"`
-	ImageRunner    string `json:"-" gorm:"size:32;default:'';comment:同步图片生成进程标记"`
-	ResultExpired  bool   `json:"result_expired,omitempty" gorm:"default:false"`
-	ResultRemoved  bool   `json:"result_removed,omitempty" gorm:"-"`
-	ResultAssetId  int    `json:"result_asset_id" gorm:"default:0;comment:结果资产ID"`
-	ResultUrl      string `json:"result_url" gorm:"type:varchar(1000);default:'';comment:结果地址"`
-	ResultText     string `json:"result_text" gorm:"type:text;comment:文本结果（text 任务）"`
-	ErrorMsg       string `json:"error_msg" gorm:"type:varchar(500);default:'';comment:失败原因"`
-	MaxCharge      *int   `json:"-" gorm:"-"` // 仅在本次提交中限制可冻结积分
-	PointsFrozen   int    `json:"points_frozen" gorm:"default:0;comment:预扣积分（创建时扣，失败退回）"`
-	PayerId        int    `json:"payer_id" gorm:"default:0;comment:实际扣积分的账户（团队成员为 owner）"`
-	TeamId         int    `json:"team_id" gorm:"index;default:0;comment:所在团队空间（0 个人空间，API.md 20），扣费与产物归属按它"`
-	CostPoints     int    `json:"cost_points" gorm:"default:0;comment:消耗积分"`
-	CreatedAt      int64  `json:"created_at" gorm:"bigint;comment:创建时间（Unix 秒）"`
-	StartedAt      int64  `json:"started_at" gorm:"bigint;default:0;comment:开始时间"`
-	FinishedAt     int64  `json:"finished_at" gorm:"bigint;default:0;comment:结束时间"`
+	// 图像、视频生成只提交一次。DeliveryNext 是下次处理时间，领取时原子地换为租约截止时间。
+	DeliveryState     string  `json:"-" gorm:"size:24;default:''"`
+	DeliveryTag       string  `json:"-" gorm:"size:32;default:'';index:idx_delivery_due,priority:1"`
+	DeliveryNext      int64   `json:"-" gorm:"default:0;index:idx_delivery_due,priority:2"`
+	DeliveryUntil     int64   `json:"-" gorm:"default:0"`
+	DeliveryObject    string  `json:"-" gorm:"type:text"`
+	ProviderRequestId string  `json:"-" gorm:"size:100;default:''"`
+	ProviderCostUSD   float64 `json:"-" gorm:"type:decimal(20,10);default:0"`
+	DeliveryPoints    int     `json:"-" gorm:"default:0"`
+	ImageRunner       string  `json:"-" gorm:"size:32;default:'';comment:同步图片生成进程标记"`
+	ResultExpired     bool    `json:"result_expired,omitempty" gorm:"default:false"`
+	ResultRemoved     bool    `json:"result_removed,omitempty" gorm:"-"`
+	ResultAssetId     int     `json:"result_asset_id" gorm:"default:0;comment:结果资产ID"`
+	ResultUrl         string  `json:"result_url" gorm:"type:varchar(1000);default:'';comment:结果地址"`
+	ResultText        string  `json:"result_text" gorm:"type:text;comment:文本结果（text 任务）"`
+	ErrorMsg          string  `json:"error_msg" gorm:"type:varchar(500);default:'';comment:失败原因"`
+	MaxCharge         *int    `json:"-" gorm:"-"` // 仅在本次提交中限制可冻结积分
+	PointsFrozen      int     `json:"points_frozen" gorm:"default:0;comment:预扣积分（创建时扣，失败退回）"`
+	PayerId           int     `json:"payer_id" gorm:"default:0;comment:实际扣积分的账户（团队成员为 owner）"`
+	TeamId            int     `json:"team_id" gorm:"index;default:0;comment:所在团队空间（0 个人空间，API.md 20），扣费与产物归属按它"`
+	CostPoints        int     `json:"cost_points" gorm:"default:0;comment:消耗积分"`
+	CreatedAt         int64   `json:"created_at" gorm:"bigint;comment:创建时间（Unix 秒）"`
+	StartedAt         int64   `json:"started_at" gorm:"bigint;default:0;comment:开始时间"`
+	FinishedAt        int64   `json:"finished_at" gorm:"bigint;default:0;comment:结束时间"`
 	// ProgressAt 最近一次开始执行或进度前进的时间，创作指标据此找「长时间没有进展」的任务（API.md 17）
 	ProgressAt int64 `json:"progress_at" gorm:"bigint;default:0;comment:最近一次进度前进时间"`
 }
@@ -161,11 +170,12 @@ func GetTaskById(id int) (*GenerationTask, error) {
 
 // TaskFilter 任务列表过滤条件。
 type TaskFilter struct {
-	UserId   int
-	CanvasId int
-	Status   string
-	Type     string
-	Keyword  string
+	DeliveryReview bool
+	UserId         int
+	CanvasId       int
+	Status         string
+	Type           string
+	Keyword        string
 	// Active 只取 pending / running
 	Active bool
 	// 用户侧空间（API.md 20）：Space=true 时加 team_id = TeamId（0 即个人空间）
@@ -176,6 +186,9 @@ type TaskFilter struct {
 // GetTasks 任务列表（用户侧 UserId > 0；管理端可 0）。
 func GetTasks(filter TaskFilter, pageInfo *common.PageInfo) (list []*GenerationTask, total int64, err error) {
 	query := DB.Model(&GenerationTask{})
+	if filter.DeliveryReview {
+		query = DeliveryReviewQuery(query)
+	}
 	if filter.UserId > 0 {
 		query = query.Where("user_id = ?", filter.UserId)
 	}
@@ -329,12 +342,6 @@ func SetTaskRunningWithImageRunner(id int, runner string) error {
 	return transitTask(id, []string{TaskStatusPending}, fields)
 }
 
-// SetTaskProgress 更新进度（仅 running）。
-// SetTaskProviderRef 记录网关侧任务 ID（视频等异步任务创建成功后写入）。
-func SetTaskProviderRef(id int, ref string) error {
-	return DB.Model(&GenerationTask{}).Where("id = ?", id).Update("provider_task_id", ref).Error
-}
-
 // SetTaskInputs 改写已入库任务的输入素材。首帧里夹着视频时，抽成图片后写回，前端才能把图填进首帧槽。
 func SetTaskInputs(id int, inputs string) error {
 	if id <= 0 {
@@ -343,13 +350,7 @@ func SetTaskInputs(id int, inputs string) error {
 	return DB.Model(&GenerationTask{}).Where("id = ?", id).Update("inputs", inputs).Error
 }
 
-// GetRunningTasksWithProviderRef 仍在网关执行、且记录了网关任务 ID 的 running 任务（重启后恢复轮询用）。
-func GetRunningTasksWithProviderRef(taskType string) ([]*GenerationTask, error) {
-	var list []*GenerationTask
-	err := DB.Where("type = ? AND status = ? AND provider_task_id <> ''", taskType, TaskStatusRunning).Find(&list).Error
-	return list, err
-}
-
+// SetTaskProgress 更新进度（仅 running）。
 func SetTaskProgress(id, progress int) error {
 	if progress < 0 {
 		progress = 0
@@ -432,7 +433,12 @@ func transitTask(id int, from []string, fields map[string]any) error {
 }
 
 func transitTaskTx(tx *gorm.DB, id int, from []string, fields map[string]any) error {
-	result := tx.Model(&GenerationTask{}).Where("id = ? AND status IN ?", id, from).Updates(fields)
+	q := tx.Model(&GenerationTask{}).Where("id = ?", id).Where("status IN ?", from)
+	if fields["status"] == TaskStatusFailed {
+		// 旧的提交者或扫描器不能给已被交付队列领取的任务退款。
+		q = q.Where("delivery_state = ''")
+	}
+	result := q.Updates(fields)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -444,7 +450,7 @@ func transitTaskTx(tx *gorm.DB, id int, from []string, fields map[string]any) er
 
 // GetStaleTasks 超时任务：pending 早于 pendingBefore、running 早于 runningBefore（按创建/开始时间）。
 func GetStaleTasks(pendingBefore, runningBefore int64, limit int) (list []*GenerationTask, err error) {
-	err = DB.Where("(status = ? AND created_at < ?) OR (status = ? AND started_at > 0 AND started_at < ?) OR (status = ? AND started_at = 0 AND created_at < ?)",
+	err = DB.Where("delivery_state = ''").Where("((status = ? AND created_at < ?) OR (status = ? AND started_at > 0 AND started_at < ?) OR (status = ? AND started_at = 0 AND created_at < ?))",
 		TaskStatusPending, pendingBefore, TaskStatusRunning, runningBefore, TaskStatusRunning, runningBefore).
 		Order("id asc").Limit(limit).Find(&list).Error
 	return list, err

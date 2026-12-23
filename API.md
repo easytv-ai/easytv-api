@@ -124,6 +124,7 @@
 | status | string | `pending` → `running` → `succeeded` / `failed` / `cancelled` |
 | progress | int | 0-100 |
 | image_runner | string(32) | 同步图片任务的进程标记，仅内部使用，接口不返回 |
+| delivery_phase | string | 运行中的图片和视频可返回 `confirming`（正在确认结果）或 `saving`（正在保存并核验结果），其他情况为空串 |
 | result_asset_id | int | 成功后写入的 asset |
 | result_url | string(1000) | 冗余，前端直接展示 |
 | result_text | text | 文本任务的生成结果（text 类型没有 asset） |
@@ -131,7 +132,7 @@
 | cost_points | int | 扣减积分（provider 回填） |
 | created_at / started_at / finished_at | int64 | |
 
-**生成只走 EasyAPI 网关**（`service/providers/easyapi.go`），不直连任何模型厂商：文本 `POST /v1/chat/completions`、图片 `POST /v1/images/generations`、语音 `POST /v1/audio/speech`、视频 `POST /v1/videos` + `GET /v1/videos/{job_id}` 轮询（素材用 `input_references[{type,url,role}]` 数组，支持 `first_frame`/`last_frame`/`reference_image` 图、`reference_video`、`reference_audio`（画布 inputs 的 `reference` / `character` / `scene` / `style` / `subject` 出网关时写成 `reference_image`，与模型广场 playground 一致），任务完成后从响应 `download_url` 下载成片；网关任务 ID 记入 `generation_task.provider_task_id`，进程重启后自动恢复轮询）。可用模型清单 = **`model_price` 表（status=1）单一数据源**，通过 `GET /generation/models` 下发给前端；管理端 `GET /admin/gateway/fetch-models` 从网关拉取模型与定价（含建议积分：2026-12-02 起按 `ceil(人民币成本 / 0.04)`，无毛利系数、无附加积分；网关 `billing_expr` 为 v1 美元时先 ×汇率折人民币、v2 已是人民币；有表达式的模型用真实表达式求值折成参数分档，图片按输入图/输出尺寸档、视频按分辨率/参考视频/参考图/音频、音频统一积分/秒、文本折固定积分/次；无法求值的表达式返回 `warning` 且 `suggest_points=0` 需手填），`POST /admin/gateway/models/import` 导入 `model_price` 并定价（请求可带 `reprice=true` 显式按新规则重算已有模型单价/单位/分档，默认不覆盖手填价）。`POST /user/task` 的 `model` 不在清单里时返回 `模型暂未接入`，不落库。`params` 透传约定：`ratio` / `aspect_ratio`（比例，视频走顶层字段，`ratio` 为旧参数名兼容）、`resolution`（出网关时按该模型参数表枚举的原样写法，例如 `720P` 或 `720p`；参数表没声明时才用小写）、`duration`（秒）、`size`（直接指定尺寸）、`generate_audio`（是否生成音频）、`seed`（随机种子）、`voice`（语音音色）、`negative_prompt`（进 metadata）。`inputs` 素材角色：`first_frame`（首帧图）、`last_frame`（尾帧图）、`reference`（外观参考图，不作首帧）、`reference_video`（参考视频）、`reference_audio`（参考音频）。**文本任务（type=text）也可带图片**：`inputs` 里 `image` / `reference` 等图片角色的素材（最多 4 张）按 OpenAI 视觉格式随消息发给模型（`content` = `text` + `image_url` 数组；公网地址直接给 URL，本地存储转 data URL），用于画布「反推提示词」与智能编辑「智能识别」，需选能看图的文本模型（如 gpt-4o-mini）；不带图片时与原来一样只发文字。网关地址/令牌经 setting（`EasyAPIGatewayBaseUrl`/`EasyAPIGatewayKey`/`EasyAPIGatewayEnabled`）在 `/admin/gateway/config` 热更新；定价接口不在同域名时另填 `EasyAPIGatewayPricingBaseUrl`（`pricing_base_url`），`fetch-models` 会从网关分辨率倍率表推出视频模型的 `resolutions` 一并导入（已有值不覆盖）。
+**生成只走 EasyAPI 网关**（`service/providers/easyapi.go`），不直连任何模型厂商：文本 `POST /v1/chat/completions`、图片生成任务 `POST /v1/images/tasks` + `GET /v1/images/tasks/{task_id}`、语音 `POST /v1/audio/speech`、视频 `POST /v1/videos` + `GET /v1/videos/{job_id}` 轮询（素材用 `input_references[{type,url,role}]` 数组，支持 `first_frame`/`last_frame`/`reference_image` 图、`reference_video`、`reference_audio`（画布 inputs 的 `reference` / `character` / `scene` / `style` / `subject` 出网关时写成 `reference_image`，与模型广场 playground 一致），任务完成后从响应 `download_url` 下载成片；网关任务 ID 记入 `generation_task.provider_task_id`，进程重启后自动恢复轮询）。可用模型清单 = **`model_price` 表（status=1）单一数据源**，通过 `GET /generation/models` 下发给前端；管理端 `GET /admin/gateway/fetch-models` 从网关拉取模型与定价（含建议积分：2026-12-02 起按 `ceil(人民币成本 / 0.04)`，无毛利系数、无附加积分；网关 `billing_expr` 为 v1 美元时先 ×汇率折人民币、v2 已是人民币；有表达式的模型用真实表达式求值折成参数分档，图片按输入图/输出尺寸档、视频按分辨率/参考视频/参考图/音频、音频统一积分/秒、文本折固定积分/次；无法求值的表达式返回 `warning` 且 `suggest_points=0` 需手填），`POST /admin/gateway/models/import` 导入 `model_price` 并定价（请求可带 `reprice=true` 显式按新规则重算已有模型单价/单位/分档，默认不覆盖手填价）。`POST /user/task` 的 `model` 不在清单里时返回 `模型暂未接入`，不落库。`params` 透传约定：`ratio` / `aspect_ratio`（比例，视频走顶层字段，`ratio` 为旧参数名兼容）、`resolution`（出网关时按该模型参数表枚举的原样写法，例如 `720P` 或 `720p`；参数表没声明时才用小写）、`duration`（秒）、`size`（直接指定尺寸）、`generate_audio`（是否生成音频）、`seed`（随机种子）、`voice`（语音音色）、`negative_prompt`（进 metadata）。`inputs` 素材角色：`first_frame`（首帧图）、`last_frame`（尾帧图）、`reference`（外观参考图，不作首帧）、`reference_video`（参考视频）、`reference_audio`（参考音频）。**文本任务（type=text）也可带图片**：`inputs` 里 `image` / `reference` 等图片角色的素材（最多 4 张）按 OpenAI 视觉格式随消息发给模型（`content` = `text` + `image_url` 数组；公网地址直接给 URL，本地存储转 data URL），用于画布「反推提示词」与智能编辑「智能识别」，需选能看图的文本模型（如 gpt-4o-mini）；不带图片时与原来一样只发文字。网关地址/令牌经 setting（`EasyAPIGatewayBaseUrl`/`EasyAPIGatewayKey`/`EasyAPIGatewayEnabled`）在 `/admin/gateway/config` 热更新；定价接口不在同域名时另填 `EasyAPIGatewayPricingBaseUrl`（`pricing_base_url`），`fetch-models` 会从网关分辨率倍率表推出视频模型的 `resolutions` 一并导入（已有值不覆盖）。
 
 **计费与透传的服务端口径（2026-12-12）**：
 - 音频按秒计费的秒数由服务端按「实际要合成的文本」估算（约 4 字 / 秒，分段停顿计入），客户端传的 `params.duration` 不采信；单个任务秒数上限 3600。
@@ -439,7 +440,7 @@
 | GET | `/admin/asset/storage-activity` | 查询[核验与清理](docs/asset-protection.md#管理端核验与清理)。可选 `id` 匹配资产或文件编号，`user_id` 匹配用户，`status` 筛选明细，`page` 和 `page_size` 分页。返回 `counts`、`released_bytes`、`total`、`items`、`retry_enabled`。明细含 `retryable`、`retry_at`（Unix 秒，无请求为 0） |
 | POST | `/admin/asset/storage-activity/retry` | AdminAuth。提交 `{items:[{status,id,reason,occurred_at}]}`，1 至 20 条。核验未通过传 `unverified` 和资产编号，清理待复核传 `purge_hold` 和文件编号，原因和时间取自原记录。返回 `queued`、`skipped`，暂停时另含 `paused:true`。仅申请重新检查，原有保护期、引用核验和清理队列仍生效 |
 | GET | `/admin/asset/reconciliation` | 分页核对 `uploading`、`unverified`、完成 15 分钟仍未绑定的 `unbound`、文件映射待核的 `unresolved` 和 `items`。单列 `legacy_queue` 数量，不计入 `total`，无自动修复和删除操作 |
-| GET | `/admin/task` | 全站任务，`user_id?, status?, type?` |
+| GET | `/admin/task` | 全站任务，`user_id?, status?, type?`。传 `delivery_review=1` 筛出已退分但上游费用待核实或已计费的任务。附全站 `review.{pending,billed,usd}`，仅汇总已核实的美元费用。管理端可见 `delivery_state,delivery_points,provider_task_id,provider_request_id,provider_cost_usd` |
 | PUT | `/admin/project/:id/status` | `{ status: 1 \| 2 }` 恢复或回收整个项目及其全部画布 |
 | DELETE | `/admin/canvas/:id` | 保护期暂停彻底删除 |
 | GET | `/admin/work` | 全站作品（含所有状态），`user_id?, status?, keyword?, category?, featured?, review_status?`；`featured=1` 时按 sort_order 升序 |
@@ -554,7 +555,9 @@
 | `OSS_BASE_URL` / `OSS_PREFIX` / `OSS_PUBLIC_READ` | 对外访问前缀（CDN 或自定义域名，默认 `https://<bucket>.<endpoint>`）、对象前缀（默认 `easytv`）、是否带 public-read ACL（默认 true）。大文件分片直传要求桶 CORS 允许创作端 Origin：Methods `PUT, GET, HEAD`，Headers `*` |
 | `FREE_CONCURRENT` | 未开通会员的并发路数（默认 1），见 6.9 |
 | `TASK_PENDING_TIMEOUT_MINUTES` / `TASK_RUNNING_TIMEOUT_MINUTES` | 任务超时阈值（默认 15 / 30 分钟），超时任务由后台标失败并退回预扣积分 |
-| `TASK_IMAGE_TIMEOUT_SECONDS` | 图片进入运行状态后的总时限，默认 180 秒，可设 1–180 秒。读取参考图、网关请求及重试、下载和保存共用这段时间。到期按失败退回预扣积分，迟到的结果不入库。视频仍沿用原有时限。 |
+| `TASK_IMAGE_TIMEOUT_SECONDS` | 图片提交时限，含参考图读取，默认 180 秒，可设 1–180 秒。已受理的生成、转存另计。 |
+| `TASK_IMAGE_CONFIRM_MINUTES` / `TASK_VIDEO_CONFIRM_MINUTES` | 取得网关任务号后的确认时限，图片默认 40 分钟，视频默认 120 分钟，范围 5–4320。 |
+| `TASK_SAVE_MINUTES` | 首次确认成功后的转存及核验时限，默认 30 分钟，范围 5–180。 |
 | `EASYAPI_KEY` | 网关令牌，**已迁移为 DB setting `EasyAPIGatewayKey`**（`/admin/gateway/config` 热更新）；env 仅作首次启动回退。缺省时 `GET /generation/models` 为空，所有生成返回"暂未接入" |
 | `EASYAPI_BASE_URL` | 网关地址，**已迁移为 setting `EasyAPIGatewayBaseUrl`**，默认 `https://api.easyapi.com` |
 | `EASYAPI_TEXT_MODELS` / `EASYAPI_IMAGE_MODELS` / `EASYAPI_VIDEO_MODELS` / `EASYAPI_AUDIO_MODELS` | **已停用**。启动时忽略旧清单，即使 `model_price` 为空也不会自动添加模型。请在管理后台手动新建定价（`POST /admin/model-price`）或从网关导入（`POST /admin/gateway/models/import`）。仅拉取网关清单不会写入定价表。 |
@@ -825,7 +828,9 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 - 会员：`active` —到期→ `expired`；续费从 `expired` 回到 `active`。
 - 积分：入账写批次 + `grant` 日志；任务创建 `freeze`（批次 remaining 不动，钱包 `frozen` 增）；成功 `settle`（真正从批次扣，`frozen` 减）；失败 `unfreeze`。
 - 后台任务（`service.RunBillingJobs`，每 10 分钟）：关闭超时订单、会员过期、会员月发积分、过期批次清零写 `expire` 日志。
-- 任务超时（`service.ExpireStaleTasks`，每 2 分钟）：pending 超过 15 分钟或 running 超过 30 分钟的任务置 `failed`（error_msg「生成超时」），预扣积分退回；前端轮询看到 failed 即按失败处理。
+- 通用超时扫描（`service.ExpireStaleTasks`，每 2 分钟）处理未进入交付队列的任务，pending 超过 15 分钟或 running 超过 30 分钟后失败退分。已领取的图片和视频按专用时限处理。
+- 生成请求明确被拒时退回预扣。提交结果不明且无任务号时不重发，等待 5 分钟后退回（提交中崩溃为 10 分钟）。已取得任务号时持久化轮询，图片 3 分钟、视频 30 分钟后进入确认阶段。上游明确失败或最终仍无法确认时退回。成功后分步重试下载、上传和访问校验，保存期结束仍不能交付则退回。入库、任务成功、结算流水在同一事务内提交。
+- 退款后不再交付或扣回。对可追踪的异常按请求号查询 `GET /v1/generation?id=...`，约 73 小时内重查迟到账单。无账单时保留待核实状态，不能推断免费。
 
 ### 6.4 前端页面 ↔ 接口
 
@@ -1327,7 +1332,7 @@ F7 原本还有两项没做：技能模板的团队共享、项目评论批注�
 - 非文本任务创建前校验云存储空间，已满返回「云存储空间不足…」。
 - 团队成员月度额度：已用 = 本月已结算 + 该成员进行中任务的预扣；校验在预扣事务里锁成员行。报错文案改为「本月团队额度不足（上限 N 积分，已用及进行中 M，本次需要 K）…」。
 - 置失败 / 取消与退回预扣积分在同一事务提交；`ExpireStaleTasks` 每轮先补退「已失败 / 已取消但 points_frozen > 0」的任务。
-- 正常生成中的图片不能取消退分。API 重启时，进程取得同一日志目录、`WORKER_TAG` 和端口对应的独占锁后，只将上次进程仍在 `running`、没有网关任务号且没有结果资产的同步图片任务标为失败，并退回预扣积分。不会自动重新请求模型。
+- 运行中的图片和视频不能取消退分。相同 `WORKER_TAG` 的进程可接管已过期的交付租约，只恢复查询和保存，不重新生成。旧版同步图片仍按原进程锁恢复规则处理。
 - 重启恢复依赖日志目录中的 `.image-runner-*` 文件。应保留本机的标记和锁文件，不应复制到其他实例。没有标记的历史任务仍由原有全局超时机制处理，联调实例不运行全局超时扫描。
 - 媒体产物下载校验 2xx，拒绝 HTML/JSON 错误页，总超时 10 分钟，超过 512MB 报错，资产写入 `size`。资产入库与任务置成功使用同一事务。任务已取消或超时时拒绝迟到的产物入库，保护期保留持久文件待核验。
 - 视频 `input_references` 角色映射：`character` / `scene` / `style` → `reference`（image），`voice` → `reference_audio`，`mask` 在视频任务里忽略。原来这些角色一律报「不支持的素材角色」。主体库并入的参考图角色由 `image` 改为 `subject`（见 11.5；旧版视频接口会把 `image` 当首帧）；团队共享主体的参考图属于队友，provider 取素材时允许同团队资产。
@@ -1349,7 +1354,7 @@ F7 原本还有两项没做：技能模板的团队共享、项目评论批注�
 
 原来图片任务只调 `/v1/images/generations` 且不读 `inputs`，「智能修改 / 局部修改 / 参考图」实际只凭提示词重新出图。现在：
 
-- `model_price` 新增 `image_input varchar(10)`：`none` 不支持；`edits` 走 `POST /v1/images/edits`（multipart：`model / prompt / n=1 / size / quality`，一张原图用 `image`、多张用 `image[]`，可选 `mask`）；`url` 在 `/v1/images/generations` 里带 `image`（单张字符串、多张数组）。空串按模型名推断：`gpt-image*` / `chatgpt-image*` → edits；`seedream* / seededit* / qwen-image* / gemini*-image / nano-banana* / *kontext*` → url；其他 none。管理端定价表单可覆盖。
+- `model_price` 新增 `image_input varchar(10)`：`none` 不支持；`edits` 走 `POST /v1/images/tasks`（multipart：`model / prompt / n=1 / size / quality`，一张原图用 `image`、多张用 `image[]`，可选 `mask`）；`url` 在 `/v1/images/tasks` 里带 `image`（单张字符串、多张数组）。空串按模型名推断：`gpt-image*` / `chatgpt-image*` → edits；`seedream* / seededit* / qwen-image* / gemini*-image / nano-banana* / *kontext*` → url；其他 none。管理端定价表单可覆盖。
 - `GET /generation/models` 图片模型附 `image_input`（生效值）。
 - `POST /user/task`：`type=image` 带 `inputs` 而模型是 `none` 时返回「模型 X 不支持参考图或图片编辑…」。主体库并入的参考图遇到 none 模型会被丢弃，只保留提示词里的主体描述。
 - 图片任务 inputs 角色：`image / reference / first_frame / character / scene / style` 当原图或参考图（最多 10 张，必须是图片资产，可用同团队主体素材）；`mask` 为蒙版，只有 edits 方式支持。
@@ -1573,7 +1578,7 @@ worker 每轮：
 - **参数走顶层字段**：`ratio` / `aspect_ratio`、`resolution`、`size`、`duration`、`generate_audio`（画布 / 向导传的 `audio` 视为同义）、`seed` 均放请求体顶层；`metadata` 只透传白名单 `negative_prompt` / `camera_fixed` / `watermark`，`count` / `mode` / `edit` 等前端业务字段不发给网关（部分渠道会把 metadata 合并进上游请求体，多余字段会被拒）。
 - **响应格式（2026-09-14 补）**：创建与查询都兼容两种格式——包裹格式 `{code,msg,data:{job_id,status,download_url,message}}` 与直通格式 `{id,status,progress,error:{message}}`；`code`/`id` 字符串或数字均可。成片地址依次取 `download_url` / `url` / `video_url` / `result_url` / `metadata.url`，都没有时带网关令牌取 `GET /v1/videos/{job_id}/content`。异步失败原因与同步报错共用人话规则（时长 / 分辨率 / 首帧尺寸 / 内容审核）。
 - **进度与扩展名**：网关给了 `progress` 就用（压在 30–95），没给停在 30；成片固定按 `.mp4` 落盘。
-- **上线注意**：发布前确认网关 `/v1/videos` 支持生产在用的每个视频模型（模型 ID 可能与旧端点不同）；发布瞬间仍在旧端点跑的任务无法恢复轮询（新端点查不到旧 task_id），若网关对旧 task_id 回 404，轮询连续 5 次（约 40 秒）即判失败并全额退分；网关回其他错误时仍走 30 分钟超时退款，建议避开有在跑视频任务时发布。
+- **上线注意**：先确认网关支持 `/v1/images/tasks`（JSON、multipart 和查询）、`/v1/videos`、`X-EasyAPI-Request-Id` 与 `/v1/generation` 账单查询。先排空旧版同步任务，停止旧版超时扫描，再执行 `generation_task` 自动迁移并启动新版本。勿混跑旧扫描器。保留原 `WORKER_TAG`，确认临时目录空间和结果地址可读。
 
 ## 19. 后台「控制台」（2026-09-14，参照 EasyAPI 后台）
 

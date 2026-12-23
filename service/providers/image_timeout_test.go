@@ -49,7 +49,7 @@ func TestImageTimeoutDuringRetryRefunds(t *testing.T) {
 		mock.ExpectQuery("SELECT .* FROM .model_price.").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 		mock.ExpectBegin()
 		mock.ExpectExec("UPDATE .generation_task. SET .*WHERE id = ").
-			WithArgs("图片生成超时，预扣积分已退回，请稍后重试或切换模型", sqlmock.AnyArg(), "failed", 41, "pending", "running").
+			WithArgs(0, "rejected", "图片提交超时，预扣积分已退回，请稍后重试", sqlmock.AnyArg(), "", "failed", 41, "running", "submitting").
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery("SELECT .* FROM .generation_task. WHERE id = ").WillReturnRows(
 			sqlmock.NewRows([]string{"id", "user_id", "payer_id", "points_frozen", "task_no", "type"}).
