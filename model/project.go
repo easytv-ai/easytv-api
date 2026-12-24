@@ -224,8 +224,21 @@ func considerCover(best map[int]coverCandidate, projectId, assetId int, typ, url
 // 封面与资产库共用来源校验。仅选同空间的可见来源或已收录素材，排除已过期结果。
 // 选择最新 ID 与读取 URL 在一条 SQL 内完成，避免换空间后又按孤立 ID 取回另一空间的文件。
 func collectAssetCovers(best map[int]coverCandidate, projectIds []int, expected map[int]*Project) {
+	// 来源项目是算出来的列，不能直接按它走索引。先把素材收窄到这些项目所在的空间
+	// （与关联条件等价：同团队，或个人空间里同一作者），否则会对全站素材逐个反查。
+	owners, teams := []int{0}, []int{0}
+	for _, id := range projectIds {
+		if p := expected[id]; p == nil {
+			continue
+		} else if p.TeamId > 0 {
+			teams = append(teams, p.TeamId)
+		} else {
+			owners = append(owners, p.UserId)
+		}
+	}
 	ranked := DB.Model(&Asset{}).Joins(assetOriginJoin).
 		Select("src_id, src_owner, src_team, MAX(asset.id) AS candidate_id").
+		Where("((asset.team_id>0 AND asset.team_id IN ?) OR (asset.team_id=0 AND asset.user_id IN ?))", teams, owners).
 		Where("src_id IN ?", projectIds).
 		Where("COALESCE(source_remove_reason,'') <> 'expired' AND (source_removed_at IS NULL OR COALESCE(library_category,'')<>'')").
 		Where("COALESCE(purpose,'')<>'auxiliary'").

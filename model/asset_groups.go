@@ -4,13 +4,20 @@ import "easytv-api/common"
 
 // 部分旧生成记录仅在任务或画布保留了项目编号。优先用记录本身的来源，
 // 仅在缺失时反查同一用户和空间的任务。最终还需关联项目核验当前归属。
+// 反查分成两段：记了任务编号的按主键取，没记的按结果素材取（两种情况互斥）。
+// 写成一个 OR 时两个索引都用不上，每个素材要扫一遍该用户的全部任务。
 const assetOriginID = `COALESCE(NULLIF(asset.project_id,0),NULLIF(asset.origin_project_id,0),
- CASE WHEN asset.source='generated' THEN (
+ CASE WHEN asset.source='generated' THEN COALESCE((
  SELECT COALESCE(NULLIF(t.project_id,0),c.project_id) FROM generation_task t
  LEFT JOIN canvas c ON c.id=t.canvas_id
- WHERE t.user_id=asset.user_id AND t.team_id=asset.team_id
- AND (t.id=asset.task_id OR (COALESCE(asset.task_id,0)=0 AND t.result_asset_id=asset.id))
- AND (t.project_id>0 OR c.project_id>0) ORDER BY t.id DESC LIMIT 1)
+ WHERE t.id=asset.task_id AND asset.task_id>0
+ AND t.user_id=asset.user_id AND t.team_id=asset.team_id
+ AND (t.project_id>0 OR c.project_id>0)),(
+ SELECT COALESCE(NULLIF(t.project_id,0),c.project_id) FROM generation_task t
+ LEFT JOIN canvas c ON c.id=t.canvas_id
+ WHERE COALESCE(asset.task_id,0)=0 AND t.result_asset_id=asset.id
+ AND t.user_id=asset.user_id AND t.team_id=asset.team_id
+ AND (t.project_id>0 OR c.project_id>0) ORDER BY t.id DESC LIMIT 1))
  WHEN asset.source='compose' THEN (
  SELECT c.project_id FROM compose_job j JOIN canvas c ON c.id=j.canvas_id
  WHERE j.user_id=asset.user_id AND j.team_id=asset.team_id AND c.project_id>0
