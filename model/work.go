@@ -6,6 +6,7 @@ import (
 	"easytv-api/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Work 作品：从资产发布出来的成片，公开信息流的数据源。见 API.md 1.5。
@@ -482,6 +483,27 @@ func SetWorkStatus(id, status int, remark string) error {
 func AdminUpdateWork(id int, fields map[string]any) error {
 	if err := immutableWorkMedia(fields); err != nil {
 		return err
+	}
+	// 「加入精选」不传排序。按全部精选（含暂时下架）的最大权重追加，
+	// 不依赖管理页的筛选和分页，也不让过期的候选卡片重排已有精选。
+	if len(fields) == 1 && fields["featured"] == 1 {
+		return DB.Transaction(func(tx *gorm.DB) error {
+			var work Work
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,featured").
+				Where("id = ? AND status = ?", id, WorkStatusPublished).First(&work).Error; err != nil {
+				return wrapNotFound(err)
+			}
+			if work.Featured == 1 {
+				return nil
+			}
+			var last int
+			if err := tx.Model(&Work{}).Select("COALESCE(MAX(sort_order), 0)").Where("featured = ?", 1).Scan(&last).Error; err != nil {
+				return err
+			}
+			return updateOne(tx.Model(&work), map[string]any{
+				"featured": 1, "sort_order": last + 1, "updated_at": common.GetTimestamp(),
+			})
+		})
 	}
 	fields["updated_at"] = common.GetTimestamp()
 	return updateOne(DB.Model(&Work{}).Where("id = ?", id), fields)

@@ -11,6 +11,37 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
+func TestFeaturePublishedWorkKeepsReservedOrder(t *testing.T) {
+	m := publicationMock(t)
+	for _, state := range []string{"new", "already featured", "unlisted"} {
+		m.ExpectBegin()
+		rows := sqlmock.NewRows([]string{"id", "featured"})
+		switch state {
+		case "new":
+			rows.AddRow(9, 0)
+		case "already featured":
+			rows.AddRow(9, 1)
+		}
+		m.ExpectQuery("SELECT id,featured FROM .work. WHERE .*id = . AND status = .*FOR UPDATE").
+			WithArgs(9, 1).WillReturnRows(rows)
+		if state == "new" {
+			m.ExpectQuery("SELECT COALESCE.*MAX.*sort_order.*FROM .work. WHERE featured = . AND .work...deleted_at. IS NULL").
+				WithArgs(1).WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(11))
+			m.ExpectExec("UPDATE .work. SET .featured.=.,.sort_order.=.,.updated_at.=. WHERE").
+				WithArgs(1, 12, sqlmock.AnyArg(), 9).WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+		if state == "unlisted" {
+			m.ExpectRollback()
+		} else {
+			m.ExpectCommit()
+		}
+		err := model.AdminUpdateWork(9, map[string]any{"featured": 1})
+		if state == "unlisted" && !errors.Is(err, model.ErrNotFound) || state != "unlisted" && err != nil {
+			t.Fatalf("%s: %v", state, err)
+		}
+	}
+}
+
 func TestLegacyProcessRequiresRepublishConsent(t *testing.T) {
 	m := publicationMock(t)
 	w := &model.Work{Id: 8, UserId: 2, Status: model.WorkStatusUnlisted, ShowProcess: true, CanvasId: 7}

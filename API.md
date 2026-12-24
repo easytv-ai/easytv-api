@@ -573,7 +573,7 @@
 | web `/settings?tab=notify` 通知偏好 | `GET/PUT /user/notification/prefs` |
 | web 消息中心 | `GET /notice` + `GET /user/notification`（打开即 `POST /user/notification/read` 全部已读）；侧栏铃铛角标为未读数 |
 | web `/agent` 分类标签、发布弹窗分类 | `GET /category?scope=skill`、`GET /category?scope=work`（接口失败回退前端内置标签） |
-| manage `/showcase` 精选成片 | `GET /admin/work?featured=1`、`PUT /admin/work/:id`（featured / sort_order / category / cover）、`PUT /admin/work/:id/status`；「加入精选」从 `GET /admin/work?status=1` 挑作品 |
+| manage `/showcase` 精选成片 | 默认 `GET /admin/work?featured=1&status=1`，下架保留精选和排序，同一作品重新上架自动恢复。切换 `status=2` 可管理下架作品。「加入精选」从 `GET /admin/work?status=1&featured=0` 挑选，`PUT /admin/work/:id` 单独提交 `{"featured":1}` 时仅接受已上架作品，按全部精选最大排序值加一，重复加入不改排序。移出精选传 `{"featured":0}`。 |
 | manage `/community-audit` 社区审核 | 作品：`GET /admin/work?review_status=`、`PUT /admin/work/:id/review`；举报：`GET /admin/work-report`、`PUT /admin/work-report/:id/status` |
 | manage `/category` 内容分类 | `GET/POST/PUT/DELETE /admin/category` |
 | web `/agent`、画布对话面板 | `GET /skill` |
@@ -1311,6 +1311,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | `model_price` 新增 | `frame_match tinyint default 0` | 1 = 图生视频的首帧图必须与输出尺寸完全一致（sora 系）。置 1 后服务端在提交前把首帧裁成输出尺寸并换成新资产 |
 
 - `GET /generation/models` 每行新增 `durations: [int]` 与 `resolutions: [string]`（未声明时为 `[]`）。
+- `GET /generation/models` 和 `GET /generation/models/detail` 的已定价文本模型可返回 `input_modalities`（如 `["text","image","video"]`）。取网关 `params.text.input`，如有 `endpoint_params.openai.input` 则优先使用该端点的声明。字段缺失表示能力未知，`["text"]` 表示仅支持文字。前端以明确声明为准，缺失时才使用配置和兼容规则。
 - `POST /user/task` 在预扣积分之后、入库之前校验（`service.CheckModelParams`）：声明了而请求值不在列表里，返回「<model> 只支持 4 / 8 / 12 秒，当前请求 10 秒」或「<model> 只支持 512P / 768P / 1080P，当前请求 720P」，**不建任务、不扣分**。请求里没带该参数（图片任务等）一律放过。
 - `POST /admin/model-price` 另接受 `price_factors`（参数分档倍率表，JSON 对象字符串，≤ 8KB，格式不对返回「参数分档格式无效」）；`PUT` 同样支持，省略保留原值，`{}` 清空。`manual=true` 保留手动倍率，显式网关重算可替换。画质键为 `low/medium/high/xhigh/max`，尺寸键为 `0.5K/1K/2K/4K`。
 - `POST / PUT /admin/model-price` 接受 `durations` 与 `resolutions`，服务端分别用 `model.NormalizeDurations`（去空白、去非法、去重、升序，上限 600 秒）与 `model.NormalizeResolutions`（去空白、大写、去重、保序）清洗。

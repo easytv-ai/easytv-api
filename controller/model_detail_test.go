@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,6 +18,33 @@ func viewJSON(t *testing.T, view map[string]any) string {
 		t.Fatalf("marshal: %v", err)
 	}
 	return string(raw)
+}
+
+func TestTextInputModalities(t *testing.T) {
+	for _, tc := range []struct {
+		params string
+		want   []string
+	}{
+		{`{"text":{"input":["text"," Image ","image","video","audio"]}}`, []string{"text", "image", "video", "audio"}},
+		{`{"text":{"input":["text","image"],"endpoint_params":{"openai":{"input":["text"]}}}}`, []string{"text"}},
+		{`{"text":{"input":["text"],"endpoint_params":{"openai":{"input":["text","image"]}}}}`, []string{"text", "image"}},
+		{`{"text":{"output":["image"]},"video":{"input":["image"]}}`, nil},
+		{`{"text":{"input":["","unknown"]}}`, nil},
+		{`{"text":{"input":"image"}}`, nil},
+		{`{}`, nil},
+	} {
+		detail := &providers.GatewayModelDetail{Params: json.RawMessage(tc.params)}
+		info := service.ModelInfo{Type: model.TaskTypeText, Model: "custom"}
+		price := &model.ModelPrice{Type: info.Type, Model: info.Model}
+		row := map[string]any{}
+		applyModelOptions(row, price, providers.FactsFromDetail(detail))
+		for _, view := range []map[string]any{row, buildModelDetailView(info, price, detail)} {
+			got, present := view["input_modalities"].([]string)
+			if present != (tc.want != nil) || !slices.Equal(got, tc.want) {
+				t.Errorf("%s: input_modalities = %v, want %v", tc.params, got, tc.want)
+			}
+		}
+	}
 }
 
 // TestBuildModelDetailViewMerged 网关可用时：展示元数据（网关）与积分定价（本地）合并，口径见 API.md 28.1。

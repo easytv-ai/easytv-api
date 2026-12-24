@@ -82,6 +82,41 @@ func TestGenerationModelsEmpty(t *testing.T) {
 	}
 }
 
+func TestAuthorRelistsFeaturedWork(t *testing.T) {
+	mock := initMockDB(t)
+	r := initTestRouter()
+	for _, step := range []struct {
+		from, to int
+		body     string
+	}{
+		{1, 2, `{"status":2}`},
+		{2, 1, `{"status":1}`},
+	} {
+		expectAuthUser(mock)
+		mock.ExpectQuery("SELECT .* FROM .work. WHERE .*id = . AND user_id = .").
+			WithArgs(7, 1).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "status", "featured", "sort_order", "published_at", "snapshot_id"}).
+				AddRow(7, 1, step.from, 1, 11, 1700000000, 5))
+		// 精确限定写入字段和原作品 ID，不能清空精选、改排序或另建作品。
+		mock.ExpectBegin()
+		write := mock.ExpectExec("UPDATE .work. SET .status.=.,.updated_at.=. WHERE .*id = . AND user_id = .")
+		if step.to == 1 {
+			write.WithArgs(1, sqlmock.AnyArg(), 7, 1, -1, 1)
+		} else {
+			write.WithArgs(2, sqlmock.AnyArg(), 7, 1, -1)
+		}
+		write.WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+		_, resp := do(t, r, "PUT", "/user/work/7", step.body, authHeaders())
+		if resp["success"] != true {
+			t.Fatalf("status=%d response=%v", step.to, resp)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestPublicWorksFeed 公开信息流只查已发布作品，并附带作者。
 func TestPublicWorksFeed(t *testing.T) {
 	mock := initMockDB(t)

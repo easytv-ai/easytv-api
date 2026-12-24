@@ -207,10 +207,12 @@ func iconFromDetail(detail *GatewayModelDetail) string {
 	return ""
 }
 
-// ModelFacts 列表接口要的一次性结论：展示图标 + 网关这条通道能不能收参考视频。
+// ModelFacts 列表和详情共用的图标与输入能力。
 type ModelFacts struct {
 	Icon  string
 	Video *service.VideoRequestSpec
+	// TextInputs 为空表示网关未声明，只有 ["text"] 才表示明确仅支持文字。
+	TextInputs []string
 	// VideoReference 能收 reference_video；VideoReferenceKnown=false 时网关没给输入素材表，
 	// 调用方回退到按模型名推断（见 model.InferAbilities）。
 	VideoReference      bool
@@ -224,10 +226,40 @@ func FactsFromDetail(detail *GatewayModelDetail) ModelFacts {
 		return facts
 	}
 	fields, _ := ParseGatewayParams(detail.Params)
+	facts.TextInputs = textInputModalities(detail.Params)
 	facts.Video = gatewayVideoSpec(detail.Model, detail.Params)
 	facts.VideoReference = fields.VideoReference
 	facts.VideoReferenceKnown = fields.VideoReferenceKnown
 	return facts
+}
+
+// 对话使用 /v1/chat/completions，openai 端点声明优先于 text 分类的通用输入。
+func textInputModalities(raw json.RawMessage) []string {
+	var params struct {
+		Text struct {
+			Input          []string `json:"input"`
+			EndpointParams struct {
+				OpenAI struct {
+					Input []string `json:"input"`
+				} `json:"openai"`
+			} `json:"endpoint_params"`
+		} `json:"text"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &params) != nil {
+		return nil
+	}
+	input := params.Text.Input
+	if override := params.Text.EndpointParams.OpenAI.Input; len(override) > 0 {
+		input = override
+	}
+	var result []string
+	for _, value := range input {
+		switch kind := strings.ToLower(strings.TrimSpace(value)); kind {
+		case "text", "image", "video", "audio":
+			result = appendUnique(result, kind)
+		}
+	}
+	return result
 }
 
 // WithVideoReference 按网关给的结论调整能力清单：能收就补上 video_reference，不能收就摘掉。
@@ -275,7 +307,7 @@ var modelFactsState = struct {
 	inflight: map[string]*modelFactsCall{},
 }
 
-// ModelFactsOf 给 GET /generation/models 用：按模型返回图标，以及网关这条通道能不能收参考视频。
+// ModelFactsOf 给 GET /generation/models 用：按模型返回图标和输入能力。
 // 网关列表（/pricing）没有这些，只在 /pricing/detail。这里按模型缓存，同一个名字并发只打一次网关，
 // 模型菜单不必再由浏览器逐个打详情。
 func ModelFactsOf(names []string) map[string]ModelFacts {
@@ -329,7 +361,7 @@ func loadModelFacts(name string) ModelFacts {
 	if err == nil {
 		facts = FactsFromDetail(detail)
 		ttl = modelIconCacheTTL
-		if facts.Video != nil {
+		if facts.Video != nil || len(facts.TextInputs) > 0 {
 			ttl = gatewayDetailCacheTtl
 		}
 	}
