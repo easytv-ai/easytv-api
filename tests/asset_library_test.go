@@ -58,7 +58,7 @@ func TestAssetLibrarySearchScope(t *testing.T) {
 	// 未关联含归档。当前项目名按空间限定，历史快照和任务提示词仅搜索本人记录。
 	where := "FROM `asset` LEFT JOIN .*src_team=asset.team_id.*WHERE team_id = .*library_category <> ''.*CASE .*src_follow=1.*END=0.*name LIKE .*src_name LIKE .*project_id=0 AND user_id=.*origin_project_name LIKE .*FROM `generation_task` WHERE user_id = .*team_id = .*prompt LIKE "
 	mock.ExpectQuery("SELECT count.*"+where).
-		WithArgs(3, "%story%", "%story%", 1, "%story%", 1, 3, "%story%").
+		WithArgs(3, "%story%", "%story%", "%story%", "%story%", 1, "%story%", 1, 3, "%story%", "%story%", "%story%").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery("SELECT .*" + where + " .*ORDER BY size desc, id desc").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "team_id"}).AddRow(9, 2, 3))
@@ -120,13 +120,27 @@ func TestAssetLibraryRename(t *testing.T) {
 	}
 	authAssetTeam(mock)
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE `asset` SET `name`=.* WHERE .*user_id = .*team_id = .*id = .*deleted_at.*IS NULL").
-		WithArgs("夜景", 1, 3, 7).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE `asset` SET `original_name`=COALESCE.*`name_manual`=.*`name`=.* WHERE .*user_id = .*team_id = .*id = .*deleted_at.*IS NULL").
+		WithArgs(true, "夜景", 1, 3, 7).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	_, resp := do(t, r, "PUT", "/user/asset/7", `{"name":" 夜景 ","url":"ignored"}`, teamHeaders("3"))
 	checkAssetResult(t, mock, resp, true)
 	if resp["data"].(map[string]any)["name"] != "夜景" {
 		t.Fatalf("名称错误: %v", resp)
+	}
+}
+
+func TestAssetNamesScope(t *testing.T) {
+	mock := initMockDB(t)
+	r := initTestRouter()
+	authAssetTeam(mock)
+	mock.ExpectQuery("SELECT .*node_version.* FROM .asset. WHERE team_id = .*id IN .*auxiliary.*expired.*deleted_at.*IS NULL").
+		WithArgs(3, 9, 11).WillReturnRows(sqlmock.NewRows([]string{"id", "name", "node_version"}).AddRow(9, "靠岸 · V02.mp4", 2))
+	_, resp := do(t, r, "POST", "/user/asset/names", `{"ids":[9,9,11]}`, teamHeaders("3"))
+	checkAssetResult(t, mock, resp, true)
+	rows := resp["data"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["node_version"] != float64(2) {
+		t.Fatalf("unexpected media names %v", rows)
 	}
 }
 

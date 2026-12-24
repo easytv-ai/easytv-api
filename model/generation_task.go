@@ -20,6 +20,7 @@ type GenerationTask struct {
 	ProjectId      int    `json:"project_id" gorm:"default:0;comment:所属项目ID"`
 	CanvasId       int    `json:"canvas_id" gorm:"index;index:idx_task_canvas_node,priority:1;default:0;comment:所属画布ID"`
 	NodeId         string `json:"node_id" gorm:"type:varchar(64);index:idx_task_canvas_node,priority:2;default:'';comment:画布节点ID"`
+	NodeName       string `json:"-" gorm:"size:64;default:''"`
 	SkillId        int    `json:"skill_id" gorm:"index;default:0;comment:使用的技能 ID（T26 作者分成）"`
 	SkillPins      string `json:"-" gorm:"type:text"` // 服务端选中的技能版本与指令指纹；重试不可静默换版
 	ParentTaskId   int    `json:"parent_task_id" gorm:"index;default:0;comment:续写来源任务（F4）"`
@@ -237,15 +238,18 @@ func LatestSucceededNodeTaskId(canvasId int, nodeId, taskType string) int {
 
 // NodeCandidate 某个画布节点生成成功过的产物（镜头候选，见 API.md 12.1）。
 type NodeCandidate struct {
-	TaskId    int     `json:"task_id"`
-	NodeId    string  `json:"node_id"`
-	AssetId   int     `json:"asset_id"`
-	Url       string  `json:"url"`
-	CoverUrl  string  `json:"cover_url"`
-	Duration  float64 `json:"duration"`
-	Model     string  `json:"model"`
-	Prompt    string  `json:"prompt"`
-	CreatedAt int64   `json:"created_at"`
+	Name        string  `json:"name,omitempty"`
+	NodeVersion int     `json:"node_version,omitempty"`
+	NameManual  bool    `json:"name_manual,omitempty"`
+	TaskId      int     `json:"task_id"`
+	NodeId      string  `json:"node_id"`
+	AssetId     int     `json:"asset_id"`
+	Url         string  `json:"url"`
+	CoverUrl    string  `json:"cover_url"`
+	Duration    float64 `json:"duration"`
+	Model       string  `json:"model"`
+	Prompt      string  `json:"prompt"`
+	CreatedAt   int64   `json:"created_at"`
 	// Type 任务类型，节点候选接口（API.md 39.2）用
 	Type string `json:"type"`
 	// Review 审片结论（API.md 25.5），nil = 待审
@@ -260,7 +264,7 @@ func GetNodeCandidates(userIds []int, canvasId int, nodeIds []string, perNode in
 	}
 	var rows []NodeCandidate
 	err := DB.Table("generation_task AS t").
-		Select("t.id AS task_id, t.node_id, t.result_asset_id AS asset_id, a.url, a.cover_url, a.duration, t.model, t.prompt, t.finished_at AS created_at, t.type").
+		Select("t.id AS task_id, t.node_id, t.result_asset_id AS asset_id, a.name, a.node_version, a.name_manual, a.url, a.cover_url, a.duration, t.model, t.prompt, t.finished_at AS created_at, t.type").
 		Joins("JOIN asset AS a ON a.id = t.result_asset_id AND a.deleted_at IS NULL AND a.source_removed_at IS NULL").
 		Where("t.user_id IN ? AND t.canvas_id = ? AND t.node_id IN ? AND t.status = ? AND t.result_asset_id > 0", userIds, canvasId, nodeIds, TaskStatusSucceeded).
 		Order("t.id desc").Limit(len(nodeIds) * perNode * 2).Scan(&rows).Error

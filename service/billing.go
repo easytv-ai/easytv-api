@@ -1021,7 +1021,7 @@ func logSettlement(tx *gorm.DB, t *model.GenerationTask) error {
 // 已上传的对象保留供对账，未成功提交的结果不进入资产库。
 func CompleteTaskWithAsset(taskId int, asset *model.Asset) error {
 	return completeTask(taskId, func(tx *gorm.DB, t *model.GenerationTask) error {
-		if err := asset.InsertTx(tx); err != nil {
+		if err := model.InsertGenerationAsset(tx, t, asset); err != nil {
 			return err
 		}
 		return model.SetTaskSucceededTx(tx, taskId, asset.Id, asset.Url, "", t.PointsFrozen)

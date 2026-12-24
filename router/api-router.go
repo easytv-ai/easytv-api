@@ -184,6 +184,7 @@ func SetApiRouter(router *gin.Engine) {
 
 				// 资产
 				selfRoute.GET("/asset", controller.GetMyAssets)
+				selfRoute.POST("/asset/names", controller.GetMyAssetNames)
 				selfRoute.GET("/asset/groups", controller.GetMyAssetGroups)
 				selfRoute.GET("/asset/cleanup-preview", controller.PreviewAssetCleanup)
 				selfRoute.POST("/asset/cleanup", controller.ConfirmAssetCleanup)

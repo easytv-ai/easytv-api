@@ -55,6 +55,21 @@ func listAssets(c *gin.Context, grouped bool) {
 		common.ApiErrorMsg(c, "无效的保留状态或项目筛选")
 		return
 	}
+	if !grouped {
+		filter.GroupVersions = c.Query("group_versions") == "1"
+		filter.VersionsOf = queryInt(c, "versions_of", 0)
+		if filter.VersionsOf < 0 || filter.GroupVersions && filter.VersionsOf != 0 {
+			common.ApiErrorMsg(c, "无效的版本筛选")
+			return
+		}
+		if filter.Keyword != "" {
+			for _, s := range strings.Split(c.Query("alias_ids"), ",") {
+				if id := queryIntFromString(s); id > 0 && len(filter.AliasIDs) < 200 {
+					filter.AliasIDs = append(filter.AliasIDs, id)
+				}
+			}
+		}
+	}
 	if filter.LibraryCategory != "" && (!filter.IsLibrary() || !model.ValidLibraryCategory(filter.LibraryCategory)) {
 		common.ApiErrorMsg(c, "无效的资产分类")
 		return
@@ -355,6 +370,22 @@ func UploadAsset(c *gin.Context) {
 	if asset.Type == model.AssetTypeVideo {
 		go service.EnsureAssetCover(asset)
 	}
+}
+
+func GetMyAssetNames(c *gin.Context) {
+	var req struct {
+		IDs []int `json:"ids"`
+	}
+	if c.ShouldBindJSON(&req) != nil || len(req.IDs) == 0 || len(req.IDs) > 200 {
+		common.ApiErrorMsg(c, "无效的资产列表")
+		return
+	}
+	rows, err := model.AssetNames(c.GetInt("id"), teamIdOf(c), normalizeAssetIds(req.IDs))
+	if err != nil {
+		respondModelError(c, err, "查询失败")
+		return
+	}
+	common.ApiSuccess(c, rows)
 }
 
 // RenameMyAsset 只修改展示名，不移动存储文件。

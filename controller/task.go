@@ -206,6 +206,7 @@ func CreateTask(c *gin.Context) {
 		Inputs    []taskInput     `json:"inputs"`
 		CanvasId  int             `json:"canvas_id"`
 		NodeId    string          `json:"node_id"`
+		NodeName  string          `json:"node_name"`
 		ProjectId int             `json:"project_id"`
 		SkillId   int             `json:"skill_id"`
 		// 主体库引用与多语言
@@ -379,6 +380,7 @@ func CreateTask(c *gin.Context) {
 		ProjectId: projectId,
 		CanvasId:  req.CanvasId,
 		NodeId:    trimLimit(req.NodeId, 64),
+		NodeName:  trimLimit(req.NodeName, 40),
 		SkillId:   req.SkillId,
 		Type:      req.Type,
 		Provider:  provider.Name(),

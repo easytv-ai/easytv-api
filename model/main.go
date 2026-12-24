@@ -223,7 +223,10 @@ func migrateDB(legacy bool) error {
 	if err := backfillRechargeInvoiceable(); err != nil {
 		return err
 	}
-	return backfillProjectSourceWork()
+	if err := backfillProjectSourceWork(); err != nil {
+		return err
+	}
+	return backfillAssetNames(DB)
 }
 
 // backfillRechargeInvoiceable 历史充值单从未写过可开票金额：未开票且待支付/成功的按实付补上。

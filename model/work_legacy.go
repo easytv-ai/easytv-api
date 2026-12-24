@@ -105,6 +105,11 @@ func freezeBeforeCanvasEdit(tx *gorm.DB, userID, canvasID, version int, fields m
 			return 0, err
 		}
 	}
+	if graph, ok := fields["graph"].(string); ok && graph != cv.Graph {
+		if err := syncNodeNames(tx, canvasID, cv.Graph, graph); err != nil {
+			return 0, err
+		}
+	}
 	return len(works), nil
 }
 

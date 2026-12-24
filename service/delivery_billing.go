@@ -69,7 +69,7 @@ func CompleteDelivery(task *model.GenerationTask, asset *model.Asset, bill *Deli
 		} else if err := applyDeliveryCharge(tx, task, t, bill); err != nil {
 			return err
 		}
-		if err := asset.InsertTx(tx); err != nil {
+		if err := model.InsertGenerationAsset(tx, t, asset); err != nil {
 			return err
 		}
 		return model.SetTaskSucceededTx(tx, task.Id, asset.Id, asset.Url, "", t.CostPoints)

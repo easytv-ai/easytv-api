@@ -416,6 +416,12 @@
 
 `GET /user/asset` 的筛选与排序
 
+- 画布生成结果按 `node_canvas_id`、`node_key`、素材类型分配 `node_version`，从 1 开始，以成功交付顺序为准。显示名示例为「纸船靠岸 · V02.mp4」。`node_base` 是自动短名，`node_name` 是当前来源节点名，`original_name` 保留可追溯的原名。`POST /user/task` 可传 `node_name`（40 字以内的自动命名建议），已保存的手动节点标题优先。节点历史候选也返回 `name`、`node_version` 和 `name_manual`。
+- 保存画布时，同源生成版本随标题更新。通过 `PUT /user/asset/:id` 手动命名的素材标记 `name_manual=true`，后续只同步来源节点名。上传、引入和其他画布的素材不受影响。改名不移动文件，不改变 URL 或时间轴已剪入版本。
+- `group_versions=1` 在应用筛选后按来源分组分页，返回每组最新资产和 `version_count`，`total` 是组数。传 `versions_of=<该组资产ID>` 展开该组，两个参数互斥。关键词覆盖原名、当前名、节点名和本人的模型、任务号、提示词；可附 `alias_ids`（逗号分隔，最多 200 个）合并本画布别名命中的 ID，仍受相同空间及来源过滤。
+- `POST /user/asset/names` 接收 `{"ids":[1,2]}`（1–200 个），按当前空间返回可见素材的名称、版本、来源、时长和封面。不可见、辅助和已过期素材跳过。
+- 主节点常规迁移按画布回填旧生成结果，仅认同一空间、所有者、产物 ID、类型和地址均一致的成功任务。旧名不同于任务号文件名时视作手动命名。重复运行跳过已编号结果。仅做结构升级时可沿用 `SKIP_LEGACY_BACKFILLS=true`，正常启动完成回填后再开放生成。
+
 - 不传 `project_id` 时不限项目，传正数查询活跃项目。传 0 合并未关联和原项目已删除的来源。回收站组用 `project_state=trashed` 查询。列表对非活跃关联返回 `project_id=0`，通过 `origin_project_id` 和 `origin_project_name` 展示可见来源。`deleted` 对应「原项目已删除」，若 `project_recovering=true` 则优先提示项目仍在回收站。
 - 清理筛选 `unassigned` 包含未关联项目及原项目已删除的素材，`archived` 只包含原项目已删除的素材，`unused` 限于 `unassigned` 范围，`unused_project` 限于活跃项目。后两项从创建、最后解绑及取消收录中最晚的时间起算，须满当前后台配置的对应来源天数。预览的 `retention_policy` 返回 `generated_days`（生成）、`upload_days`（上传和引入）、`compose_days`（成片）。确认时按最新配置重新核验，不改变已登记的自动过期期限。多个筛选取并集，按记录 ID 去重。预览字段包括 `id,name,type,source,size,created_at,filters,project_id,origin_project_name,project_state`，图片和视频另有 `url` 和可选的 `cover_url`。仍可恢复项目、已收录、有引用或无法核验的素材不进入候选列表。大小为记录字节数，文件释放须另行核验。
 - 默认或传 `source=library` 时只取主动收录的记录。可选 `category` 为 `character`、`scene`、`prop`、`style`、`video`、`audio`、`other`。团队共享同一团队空间中的收录结果。普通分类更新在行锁内校验旧值，重复提交相同结果幂等。取消收录并确认清理文件时必须仍匹配原分类，否则返回 `reason=library_changed`。

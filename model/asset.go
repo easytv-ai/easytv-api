@@ -7,6 +7,7 @@ import (
 	"easytv-api/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Asset 资产：用户上传的素材与生成任务的产物。见 API.md 1.3。
@@ -24,24 +25,32 @@ type Asset struct {
 	Protected          bool   `json:"protected" gorm:"-"`
 	InUse              bool   `json:"in_use" gorm:"-"`
 
-	OutputKey   *string `json:"-" gorm:"type:char(64);uniqueIndex;default:null"`
-	FileId      int     `json:"-" gorm:"index;default:null"`
-	CoverFileId int     `json:"-" gorm:"index;default:null"`
-	Id          int     `json:"id" gorm:"comment:资产ID"`
-	UserId      int     `json:"user_id" gorm:"index;comment:所有者用户ID"`
-	ProjectId   int     `json:"project_id" gorm:"index;default:0;comment:所属项目ID（可 0）"`
-	TeamId      int     `json:"team_id" gorm:"index;default:0;comment:所属团队空间ID（0 个人空间，API.md 20）"`
-	Type        string  `json:"type" gorm:"type:varchar(20);index;comment:类型：image/video/audio/text/other"`
-	Name        string  `json:"name" gorm:"type:varchar(200);comment:文件名"`
-	Url         string  `json:"url" gorm:"type:varchar(1000);comment:访问地址"`
-	CoverUrl    string  `json:"cover_url" gorm:"type:varchar(1000);default:'';comment:封面（视频自动抽帧）"`
-	StorageKey  string  `json:"storage_key" gorm:"type:varchar(500);default:'';comment:存储路径"`
-	Mime        string  `json:"mime" gorm:"type:varchar(100);default:'';comment:MIME"`
-	Size        int64   `json:"size" gorm:"default:0;comment:字节数"`
-	Width       int     `json:"width" gorm:"default:0;comment:宽（图片/视频）"`
-	Height      int     `json:"height" gorm:"default:0;comment:高（图片/视频）"`
-	Duration    float64 `json:"duration" gorm:"default:0;comment:时长秒（音视频）"`
-	Source      string  `json:"source" gorm:"type:varchar(20);default:'upload';comment:来源：upload/generated"`
+	OutputKey    *string `json:"-" gorm:"type:char(64);uniqueIndex;default:null"`
+	FileId       int     `json:"-" gorm:"index;default:null"`
+	CoverFileId  int     `json:"-" gorm:"index;default:null"`
+	Id           int     `json:"id" gorm:"comment:资产ID"`
+	UserId       int     `json:"user_id" gorm:"index;comment:所有者用户ID"`
+	ProjectId    int     `json:"project_id" gorm:"index;default:0;comment:所属项目ID（可 0）"`
+	TeamId       int     `json:"team_id" gorm:"index;default:0;comment:所属团队空间ID（0 个人空间，API.md 20）"`
+	Type         string  `json:"type" gorm:"type:varchar(20);index;comment:类型：image/video/audio/text/other"`
+	Name         string  `json:"name" gorm:"type:varchar(200);comment:文件名"`
+	OriginalName string  `json:"original_name,omitempty" gorm:"size:200;default:''"`
+	NameManual   bool    `json:"name_manual,omitempty" gorm:"default:false"`
+	NodeCanvasId int     `json:"node_canvas_id,omitempty" gorm:"index:idx_asset_node,priority:1;default:0"`
+	NodeKey      string  `json:"node_key,omitempty" gorm:"size:64;index:idx_asset_node,priority:2;default:''"`
+	NodeVersion  int     `json:"node_version,omitempty" gorm:"default:0"`
+	NodeBase     string  `json:"node_base,omitempty" gorm:"size:64;default:''"`
+	NodeName     string  `json:"node_name,omitempty" gorm:"size:64;default:''"`
+	VersionCount int     `json:"version_count,omitempty" gorm:"-"`
+	Url          string  `json:"url" gorm:"type:varchar(1000);comment:访问地址"`
+	CoverUrl     string  `json:"cover_url" gorm:"type:varchar(1000);default:'';comment:封面（视频自动抽帧）"`
+	StorageKey   string  `json:"storage_key" gorm:"type:varchar(500);default:'';comment:存储路径"`
+	Mime         string  `json:"mime" gorm:"type:varchar(100);default:'';comment:MIME"`
+	Size         int64   `json:"size" gorm:"default:0;comment:字节数"`
+	Width        int     `json:"width" gorm:"default:0;comment:宽（图片/视频）"`
+	Height       int     `json:"height" gorm:"default:0;comment:高（图片/视频）"`
+	Duration     float64 `json:"duration" gorm:"default:0;comment:时长秒（音视频）"`
+	Source       string  `json:"source" gorm:"type:varchar(20);default:'upload';comment:来源：upload/generated"`
 	// 来源保留生产方式。用途随跨空间副本传递，收录分类只属于当前空间中的这条记录。
 	Purpose         string `json:"purpose,omitempty" gorm:"type:varchar(16);default:null"`
 	LibraryCategory string `json:"library_category,omitempty" gorm:"type:varchar(20);default:null"`
@@ -211,7 +220,12 @@ func RequireOwnedSpaceAsset(userId, teamId, id int) error {
 }
 
 func RenameAsset(userId, teamId, id int, name string) error {
-	result := ownedSpaceAssets(userId, teamId).Where("id = ?", id).Update("name", name)
+	// MySQL 单表更新从左至右求值，先记原名。
+	result := ownedSpaceAssets(userId, teamId).Where("id = ?", id).Clauses(clause.Set{
+		{Column: clause.Column{Name: "original_name"}, Value: gorm.Expr("COALESCE(NULLIF(original_name,''),asset.name)")},
+		{Column: clause.Column{Name: "name_manual"}, Value: true},
+		{Column: clause.Column{Name: "name"}, Value: name},
+	}).Updates(map[string]any{})
 	if result.Error == nil && result.RowsAffected == 0 {
 		// MySQL 写入相同名称不计作修改。
 		return RequireOwnedSpaceAsset(userId, teamId, id)
@@ -231,6 +245,9 @@ type AssetFilter struct {
 	Source          string
 	LibraryCategory string
 	Keyword         string
+	GroupVersions   bool
+	VersionsOf      int
+	AliasIDs        []int
 	// 用户侧空间（API.md 20）：Space=true 时 TeamId=0 只取 team_id=0（配合 UserId），TeamId>0 取该团队全部资产（忽略 UserId）
 	Space  bool
 	TeamId int
@@ -273,16 +290,37 @@ func assetListQuery(filter AssetFilter) *gorm.DB {
 		like := "%" + filter.Keyword + "%"
 		// 团队成员共享产物，但不能通过关键词探查其他成员的任务提示词。
 		tasks := DB.Model(&GenerationTask{}).Select("id").
-			Where("user_id = ? AND team_id = ? AND prompt LIKE ?", filter.UserId, filter.TeamId, like)
-		query = query.Where("(name LIKE ? OR src_name LIKE ? OR (project_id=0 AND user_id=? AND origin_project_name LIKE ?) OR task_id IN (?))", like, like, filter.UserId, like, tasks)
+			Where("user_id = ? AND team_id = ? AND (prompt LIKE ? OR model LIKE ? OR task_no LIKE ?)", filter.UserId, filter.TeamId, like, like, like)
+		query = query.Where("(name LIKE ? OR original_name LIKE ? OR node_name LIKE ? OR src_name LIKE ? OR (project_id=0 AND user_id=? AND origin_project_name LIKE ?) OR task_id IN (?) OR asset.id IN ?)", like, like, like, like, filter.UserId, like, tasks, filter.AliasIDs)
 	}
 	return query
 }
 
 func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, total int64, err error) {
 	query := assetListQuery(filter)
-	if err = query.Count(&total).Error; err != nil {
-		return nil, 0, err
+	var counts map[int]int
+	if filter.GroupVersions {
+		counts, total, err = versionPage(filter, pageInfo)
+		if err != nil || len(counts) == 0 {
+			return []*Asset{}, total, err
+		}
+		ids := make([]int, 0, len(counts))
+		for id := range counts {
+			ids = append(ids, id)
+		}
+		query = query.Where("asset.id IN ?", ids)
+	} else {
+		if filter.VersionsOf > 0 {
+			var ref Asset
+			if e := assetListQuery(filter).Select("asset.node_canvas_id,asset.node_key,asset.type").Where("asset.id=? AND node_version>0", filter.VersionsOf).Take(&ref).Error; e != nil {
+				return nil, 0, wrapNotFound(e)
+			}
+			query = query.Where("node_canvas_id=? AND BINARY node_key=? AND type=?", ref.NodeCanvasId, ref.NodeKey, ref.Type)
+		}
+		if err = query.Count(&total).Error; err != nil {
+			return nil, 0, err
+		}
+		query = query.Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx())
 	}
 	order := "created_at desc, id desc"
 	switch filter.Sort {
@@ -295,11 +333,12 @@ func GetAssets(filter AssetFilter, pageInfo *common.PageInfo) (list []*Asset, to
 	}
 	var rows []assetListRow
 	if err = query.Select("asset.*, src_name, src_id, src_deleted IS NOT NULL AS recovering, " + assetGroupKey + " AS bucket").
-		Order(order).Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&rows).Error; err != nil {
+		Order(order).Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	list = make([]*Asset, 0, len(rows))
 	for i := range rows {
+		rows[i].VersionCount = counts[rows[i].Id]
 		list = append(list, rows[i].displayAsset(filter.UserId))
 	}
 	if err := decorateLifecycle(list, filter); err != nil {
