@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"net/mail"
 	"strings"
@@ -70,7 +71,7 @@ func PushNotification(userId int, typ, title, content, link string) {
 		return
 	}
 	// 邮件同步：仅 work 类型（作品审核/下架/举报成立）且用户开启了 email_enabled 偏好时发邮件。
-	// 异步发送，失败不影响主流程；未配置 SMTP 或联调模式（EMAIL_VERIFICATION_ENABLED=false）下仅打印日志。
+	// 异步发送，失败不影响主流程；发信开关没开时直接跳过。
 	if typ == NotificationTypeWork {
 		asyncPushEmail(userId, n.Title, n.Content, n.Link)
 	}
@@ -96,11 +97,14 @@ func asyncPushEmail(userId int, title, content, link string) {
 				common.SysError(fmt.Sprintf("notification email panic: %v", r))
 			}
 		}()
-		body := content
-		if link != "" {
-			body += "\n" + link
+		layout := common.EmailLayout{Title: title, BodyHTML: common.EmailParagraphs(content)}
+		if strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") {
+			layout.CTAText, layout.CTAURL = "查看详情", link
+		} else if base := common.CurrentEmailConfig().WebBase; link != "" && base != "" {
+			layout.CTAText, layout.CTAURL = "查看详情", base+"/"+strings.TrimLeft(link, "/")
 		}
-		if e := common.SendEmail(u.Username, "[EasyTV] "+title, body); e != nil {
+		e := common.SendEmail(u.Username, "[EasyTV] "+title, common.RenderEmail(layout))
+		if e != nil && !errors.Is(e, common.ErrEmailDisabled) {
 			common.SysError("notification email send failed: " + e.Error())
 		}
 	}()

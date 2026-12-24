@@ -19,7 +19,7 @@ import (
 
 // ===== 注册 =====
 
-// RegisterRequest 注册请求：邮箱 + 密码 + 验证码（EmailVerificationEnabled 时必填）。
+// RegisterRequest 注册请求：邮箱 + 密码 + 验证码（必填）。
 type RegisterRequest struct {
 	Username         string `json:"username"`
 	Password         string `json:"password"`
@@ -45,16 +45,14 @@ func Register(c *gin.Context) {
 		common.ApiErrorMsg(c, "密码长度需为 8-32 位")
 		return
 	}
-	// 邮箱验证码校验
-	if common.EmailVerificationEnabled {
-		if req.VerificationCode == "" {
-			common.ApiErrorMsg(c, "请填写邮箱验证码")
-			return
-		}
-		if !common.VerifyCodeWithKey(email, req.VerificationCode, common.EmailVerificationPurpose) {
-			common.ApiErrorMsg(c, "验证码错误或已过期")
-			return
-		}
+	// 邮箱验证码校验：不论发信开关是否打开都要验，否则没开通邮件时任何人都能拿别人的邮箱注册
+	if req.VerificationCode == "" {
+		common.ApiErrorMsg(c, "请填写邮箱验证码")
+		return
+	}
+	if !common.VerifyCodeWithKey(email, req.VerificationCode, common.EmailVerificationPurpose) {
+		common.ApiErrorMsg(c, "验证码错误或已过期")
+		return
 	}
 	if model.IsEmailAlreadyTaken(email) {
 		common.ApiErrorMsg(c, "该邮箱已被注册")
@@ -216,16 +214,7 @@ func SendEmailVerification(c *gin.Context) {
 			return
 		}
 	}
-	code := common.GenerateNumericVerificationCode(6)
-	common.RegisterVerificationCodeWithKey(email, code, action)
-	subject := "EasyTV 邮箱验证码"
-	body := fmt.Sprintf("您好，您的验证码：%s，%d 分钟内有效。", code, common.VerificationValidMinutes)
-	if err := common.SendEmail(email, subject, body); err != nil {
-		common.SysError("send verification email failed: " + err.Error())
-		common.ApiErrorMsg(c, "验证码发送失败")
-		return
-	}
-	common.ApiSuccess(c, nil)
+	sendVerificationCodeEmail(c, email, action)
 }
 
 // SendPasswordResetEmail 发送重置密码邮件（GET /reset_password?email=xxx）。
@@ -239,16 +228,64 @@ func SendPasswordResetEmail(c *gin.Context) {
 		common.ApiErrorMsg(c, "该邮箱未注册")
 		return
 	}
+	sendVerificationCodeEmail(c, email, common.PasswordResetPurpose)
+}
+
+// sendVerificationCodeEmail 生成验证码、发信并回应。发不出去时把刚登记的验证码作废，
+// 并区分「没开通」和「发送失败」：前者是配置问题，重试没用，要让用户换手机号登录。
+func sendVerificationCodeEmail(c *gin.Context, email string, purpose string) {
 	code := common.GenerateNumericVerificationCode(6)
-	common.RegisterVerificationCodeWithKey(email, code, common.PasswordResetPurpose)
-	subject := "EasyTV 重置密码"
-	body := fmt.Sprintf("您的 EasyTV 重置密码验证码是：%s，%d 分钟内有效。", code, common.VerificationValidMinutes)
-	if err := common.SendEmail(email, subject, body); err != nil {
-		common.SysError("send reset password email failed: " + err.Error())
-		common.ApiErrorMsg(c, "邮件发送失败")
+	common.RegisterVerificationCodeWithKey(email, code, purpose)
+	subject, content := verificationCodeMessage(common.EmailLangFromHeader(c.GetHeader("Accept-Language")), purpose, code)
+	err := common.SendEmailMessage(email, subject, common.EmailMessage{HTML: content})
+	if err == nil {
+		common.ApiSuccess(c, nil)
 		return
 	}
-	common.ApiSuccess(c, nil)
+	common.DeleteKey(email, purpose)
+	if errors.Is(err, common.ErrEmailDisabled) {
+		common.ApiErrorMsg(c, "邮件服务暂未开通，请使用手机号登录或联系客服")
+		return
+	}
+	common.SysError(fmt.Sprintf("send verification email failed (purpose %s): %s", purpose, err.Error()))
+	common.ApiErrorMsg(c, "验证码发送失败，请稍后重试")
+}
+
+// verificationCodeMessage 按用途和语言给出验证码邮件的标题与正文。
+func verificationCodeMessage(lang string, purpose string, code string) (subject, content string) {
+	brand := common.SystemName
+	zh := lang != common.EmailLangEn
+	var title, intro, ignore string
+	switch purpose {
+	case common.PasswordResetPurpose:
+		subject, title = brand+" Password Reset Verification Code", "Reset your password"
+		intro = fmt.Sprintf("You are resetting your %s password. Enter the code below to continue:", brand)
+		ignore = "If you did not request this, ignore this email and your password will stay unchanged."
+		if zh {
+			subject, title = brand+" 密码重置验证码", "重置密码"
+			intro = fmt.Sprintf("您正在重置 %s 的登录密码，请在页面中输入以下验证码：", brand)
+			ignore = "如果不是本人操作，请忽略本邮件，您的密码不会被更改。"
+		}
+	case common.WechatBindEmailPurpose:
+		subject, title = brand+" Email Binding Verification Code", "Bind your email"
+		intro = fmt.Sprintf("You are binding this email address to your %s account. Enter the code below to continue:", brand)
+		ignore = "If you did not request this, you can safely ignore this email."
+		if zh {
+			subject, title = brand+" 邮箱绑定验证码", "绑定邮箱"
+			intro = fmt.Sprintf("您正在把这个邮箱绑定到 %s 账号，请在页面中输入以下验证码：", brand)
+			ignore = "如果不是本人操作，请忽略本邮件。"
+		}
+	default:
+		subject, title = brand+" Email Verification Code", "Verify your email"
+		intro = fmt.Sprintf("You are verifying your email address for %s. Enter the code below to continue:", brand)
+		ignore = "If you did not request this, you can safely ignore this email."
+		if zh {
+			subject, title = brand+" 邮箱验证码", "邮箱验证"
+			intro = fmt.Sprintf("您正在进行 %s 邮箱验证，请在页面中输入以下验证码完成验证：", brand)
+			ignore = "如果不是本人操作，请忽略本邮件。"
+		}
+	}
+	return subject, common.VerificationCodeEmail(lang, title, intro, ignore, code)
 }
 
 // ResetPassword 重置密码（POST /user/reset）：邮箱 + 验证码 + 新密码。

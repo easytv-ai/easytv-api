@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/setting"
@@ -10,11 +11,12 @@ import (
 )
 
 // AdminGetSettings 全部设置（GET /admin/setting）。
-// 密钥类配置只下发占位值；短信项填实际生效值（含 env 基线）。
+// 密钥类配置只下发占位值；短信、邮件项填实际生效值（含 env 基线）。
 func AdminGetSettings(c *gin.Context) {
 	settings := model.GetAllSettings()
 	setting.MaskSecretSettings(settings)
 	setting.SmsSettingsForAdmin(settings)
+	setting.EmailSettingsForAdmin(settings)
 	common.ApiSuccess(c, gin.H{
 		"settings": settings,
 	})
@@ -50,6 +52,39 @@ func AdminUpdateSetting(c *gin.Context) {
 	}
 	if setting.IsSmsSettingKey(key) {
 		setting.LoadSmsConfigFromDB() // 立即生效，不等下一轮 60 秒同步
+	}
+	if setting.IsEmailSettingKey(key) {
+		setting.LoadEmailConfigFromDB()
+	}
+	common.ApiSuccess(c, nil)
+}
+
+// AdminSendTestEmail 用当前已保存的发信配置发一封测试邮件（POST /admin/setting/email/test，body: {"to": "..."}）。
+// 不看发信开关：先测通再打开。失败原因直接回给管理员，便于对着改配置。
+func AdminSendTestEmail(c *gin.Context) {
+	var req struct {
+		To string `json:"to"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorMsg(c, "无效的参数")
+		return
+	}
+	to := model.NormalizeEmail(req.To)
+	if to == "" || !model.IsEmailFormat(to) {
+		common.ApiErrorMsg(c, "邮箱格式不正确")
+		return
+	}
+	setting.LoadEmailConfigFromDB()
+	content := common.RenderEmail(common.EmailLayout{
+		Title:    "测试邮件",
+		BodyHTML: common.EmailParagraphs("这是一封来自 "+common.SystemName+" 运营后台的测试邮件。", "能收到它，说明发信通道配置正确，可以打开发信开关了。"),
+	})
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 40*time.Second)
+	defer cancel()
+	if err := common.DeliverEmail(ctx, common.CurrentEmailConfig(), to, common.SystemName+" 测试邮件", common.EmailMessage{HTML: content}); err != nil {
+		common.SysError("send test email failed: " + err.Error())
+		common.ApiErrorMsg(c, "发送失败："+err.Error())
+		return
 	}
 	common.ApiSuccess(c, nil)
 }

@@ -92,7 +92,7 @@ go run . --port 8383
    docker compose logs --tail=20 api | grep 联调模式
    ```
 
-   英文界面（右上角切换语言）用邮箱注册 / 登录，邮箱验证码同样在日志里。
+   英文界面（右上角切换语言）用邮箱注册 / 登录，邮箱验证码同样在日志里（靠 `.env.example` 自带的 `EMAIL_CODE_LOG=true`；正式上线前删掉它，并在运营后台「系统设置 → 短信与邮件」配好发信通道）。
 3. **出第一条视频**：新建画布，加一个视频节点，写提示词，选模型，点生成。
 
 本地磁盘存储（缺省）下要知道的两件事：
@@ -131,7 +131,7 @@ go run . --port 8383
 
 | 领域 | 变量 / setting |
 | --- | --- |
-| 邮箱验证码 | `EMAIL_VERIFICATION_ENABLED`、`SMTP_HOST`、`SMTP_PORT`、`SMTP_USER`、`SMTP_PASS`、`SMTP_FROM`、`VERIFICATION_VALID_MINUTES` |
+| 邮件（验证码与通知） | `EMAIL_VERIFICATION_ENABLED`、`EMAIL_CODE_LOG`、`EMAIL_PROVIDER`（`smtp` / `resend` / `cloudflare`）、`SMTP_FROM`、`SMTP_HOST`、`SMTP_PORT`、`SMTP_USER`、`SMTP_PASS`、`RESEND_API_KEY`、`CLOUDFLARE_EMAIL_ACCOUNT_ID`、`CLOUDFLARE_EMAIL_API_TOKEN`、`VERIFICATION_VALID_MINUTES`；也可以在运营后台改 |
 | 短信验证码（SubMail） | `SMS_ENABLED`、`SUBMAIL_URL`、`SUBMAIL_APP_ID`、`SUBMAIL_APP_KEY`、`SUBMAIL_SIGN_TYPE`、`SMS_SIGNATURE` |
 | 模型网关 | setting `EasyAPIGatewayBaseUrl`、`EasyAPIGatewayKey`、`EasyAPIGatewayEnabled`（后台 → 系统 → 网关）。模型清单与单价在 `model_price` 表。 |
 | 阿里云 OSS | `OSS_BUCKET`、`OSS_ENDPOINT`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`、`OSS_BASE_URL`、`OSS_PREFIX`、`OSS_PUBLIC_READ` |

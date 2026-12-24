@@ -3,8 +3,10 @@ package tests
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"easytv-api/common"
@@ -116,10 +118,28 @@ func TestAnonymousEndpoints(t *testing.T) {
 		}
 	}
 
-	// 8. 验证码发送（EmailVerificationEnabled=false → 走内存兜底，接口可用）
+	// 8. 验证码发送：发信开关没开时明确报「未开通」，不能假装发送成功
 	code, resp = do(t, r, "GET", "/verification?email=new@example.com", "", nil)
+	if code != http.StatusOK || resp["success"] != false || !strings.Contains(fmt.Sprint(resp["message"]), "未开通") {
+		t.Fatalf("verification without mail channel: code=%d resp=%v", code, resp)
+	}
+
+	// 9. DEBUG 联调模式：验证码打进日志，接口可用
+	common.DebugEnabled = true
+	code, resp = do(t, r, "GET", "/verification?email=new2@example.com", "", nil)
+	common.DebugEnabled = false
 	if code != http.StatusOK || resp["success"] != true {
-		t.Fatalf("verification: code=%d resp=%v", code, resp)
+		t.Fatalf("verification in debug mode: code=%d resp=%v", code, resp)
+	}
+
+	// 10. 注册必须带验证码，且验证码要对得上（发信开关没开也一样）
+	code, resp = do(t, r, "POST", "/user/register", `{"username":"new3@example.com","password":"12345678"}`, nil)
+	if code != http.StatusOK || resp["success"] != false || !strings.Contains(fmt.Sprint(resp["message"]), "验证码") {
+		t.Fatalf("register without code: code=%d resp=%v", code, resp)
+	}
+	code, resp = do(t, r, "POST", "/user/register", `{"username":"new3@example.com","password":"12345678","verification_code":"000000"}`, nil)
+	if code != http.StatusOK || resp["success"] != false || !strings.Contains(fmt.Sprint(resp["message"]), "验证码错误") {
+		t.Fatalf("register with wrong code: code=%d resp=%v", code, resp)
 	}
 }
 

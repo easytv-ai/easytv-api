@@ -23,6 +23,13 @@ var (
 	SmtpUser                 string
 	SmtpPass                 string
 	SmtpFrom                 string
+	// EmailCodeLogEnabled 发信开关没开时把验证码打进日志并照常回成功（自部署试用 / 本地联调）；线上不要开
+	EmailCodeLogEnabled = false
+	// 发信通道：smtp（缺省）/ resend / cloudflare；env 基线，实际生效值见 CurrentEmailConfig
+	EmailProvider            string
+	ResendApiKey             string
+	CloudflareEmailAccountId string
+	CloudflareEmailApiToken  string
 
 	// SubMail 短信配置（env 基线，启动后不再改动；实际生效值见 CurrentSmsConfig，DB setting 叠加在基线上）
 	SmsEnabled        = false
@@ -66,7 +73,12 @@ func InitEnv() {
 	SmtpPort = GetEnvOrDefault("SMTP_PORT", 465)
 	SmtpUser = GetEnvOrDefaultString("SMTP_USER", "")
 	SmtpPass = GetEnvOrDefaultString("SMTP_PASS", "")
-	SmtpFrom = GetEnvOrDefaultString("SMTP_FROM", "EasyTV <noreply@example.com>")
+	SmtpFrom = GetEnvOrDefaultString("SMTP_FROM", "")
+	EmailCodeLogEnabled = GetEnvOrDefaultBool("EMAIL_CODE_LOG", false)
+	EmailProvider = GetEnvOrDefaultString("EMAIL_PROVIDER", "")
+	ResendApiKey = GetEnvOrDefaultString("RESEND_API_KEY", "")
+	CloudflareEmailAccountId = GetEnvOrDefaultString("CLOUDFLARE_EMAIL_ACCOUNT_ID", "")
+	CloudflareEmailApiToken = GetEnvOrDefaultString("CLOUDFLARE_EMAIL_API_TOKEN", "")
 
 	SmsEnabled = GetEnvOrDefaultBool("SMS_ENABLED", false)
 	SmsTestAccounts = ParseSmsTestAccounts(GetEnvOrDefaultString("SMS_TEST_ACCOUNTS", ""))

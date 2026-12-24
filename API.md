@@ -265,7 +265,31 @@
 
 #### 1.9.1 用户通知偏好
 
-表 `user_notification_pref`（user_id 唯一）：`disabled_types` 逗号分隔的已关闭类型，`email_enabled` 邮件通知开关。写通知前先看全局类型开关，再看用户偏好，关闭的类型不写入。邮件同步：`work` 类型（作品审核 / 下架 / 举报成立）且用户开启 `email_enabled` 时，额外异步发一封 SMTP 邮件（未配置 SMTP 或 `EMAIL_VERIFICATION_ENABLED=false` 时仅打印日志）。
+表 `user_notification_pref`（user_id 唯一）：`disabled_types` 逗号分隔的已关闭类型，`email_enabled` 邮件通知开关。写通知前先看全局类型开关，再看用户偏好，关闭的类型不写入。邮件同步：`work` 类型（作品审核 / 下架 / 举报成立）且用户开启 `email_enabled` 时，额外异步发一封邮件（发信开关没开时跳过；发信配置见 1.9.2）。
+
+#### 1.9.2 邮件发信（验证码 / 通知共用）
+
+发信规范与网关站一致：三种通道（`smtp` / `resend` / `cloudflare`），每封信同时带纯文本与 HTML 两部分，统一外壳（`common/email_layout.go`），按请求的 `Accept-Language` 出中文或英文（`zh*` 或没带 → 中文）。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/verification?email=&action=` | 发邮箱验证码，`action`：`v` 注册（缺省）/ `r` 重置密码 / `b` 微信绑定邮箱。发信开关没开时返回 `success:false`、「邮件服务暂未开通…」，不再假装发送成功；发送失败时刚登记的验证码作废 |
+| GET | `/reset_password?email=` | 发重置密码验证码，行为同上 |
+| POST | `/user/register` | `verification_code` 必填且必须对得上，与发信开关无关 |
+| POST | `/admin/setting/email/test` | RootAuth。`{ to }`，用已保存的配置发一封测试邮件，不看发信开关；失败原因原样返回给管理员 |
+
+配置（`setting` 表，`PUT /admin/setting/:key` 热更新；env 为基线，DB 里填了的项覆盖，清空回落 env）：
+
+| key | 对应 env | 说明 |
+| --- | --- | --- |
+| `EmailVerificationEnabled` | `EMAIL_VERIFICATION_ENABLED` | 发信开关 |
+| `EmailProvider` | `EMAIL_PROVIDER` | `smtp`（缺省）/ `resend` / `cloudflare` |
+| `SMTPFrom` | `SMTP_FROM` | 发件人，三种通道共用，可带显示名 |
+| `SMTPServer` / `SMTPPort` / `SMTPAccount` / `SMTPToken` | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` | 465 隐式 TLS，其余端口自动 STARTTLS |
+| `ResendApiKey` | `RESEND_API_KEY` | |
+| `CloudflareEmailAccountId` / `CloudflareEmailApiToken` | `CLOUDFLARE_EMAIL_ACCOUNT_ID` / `CLOUDFLARE_EMAIL_API_TOKEN` | Cloudflare Email Sending |
+
+`GET /admin/setting` 里这些键下发的是实际生效值；`SMTPToken`、`ResendApiKey`、`CloudflareEmailApiToken` 只下发 `********`。`EMAIL_CODE_LOG=true`（仅 env）或 `DEBUG=true` 时，发信开关没开也回成功并把验证码打进日志，只给试用和联调用。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|

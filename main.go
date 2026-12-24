@@ -81,6 +81,7 @@ func main() {
 		return
 	}
 	setting.LoadSmsConfigFromDB()
+	setting.LoadEmailConfigFromDB()
 
 	// ===== 初始化 root 账号（首个管理员，供管理端登录）=====
 	if err := ensureRootUser(); err != nil {
@@ -222,6 +223,7 @@ func startBackgroundTasks() {
 				}
 			}
 			setting.LoadSmsConfigFromDB()
+			setting.LoadEmailConfigFromDB()
 			providers.RefreshProviderFromSettings()
 			service.ApplyStorageConfig()
 			service.ApplyMediaConfig()

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"net/mail"
 	"strings"
@@ -159,12 +160,14 @@ func sendLifecycleEmail(u *model.User, title, content string) {
 	if err != nil || !pref.EmailEnabled {
 		return
 	}
-	body := fmt.Sprintf(`<div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-size:15px;line-height:1.7;color:#171a21">
-<p>%s</p><p style="color:#5c6472">%s</p>
-<p><a href="%s/studio" style="display:inline-block;padding:10px 18px;background:#0f6e8c;color:#fff;border-radius:8px;text-decoration:none">回创作台看看</a></p>
-<p style="color:#9aa2af;font-size:12px">不想收到这类邮件？在 EasyTV 设置 → 通知里可以关闭。</p></div>`,
-		title, content, strings.TrimRight(setting.GetGrowthConfig().InviteBaseUrl, "/"))
-	if err := common.SendEmail(u.Username, "EasyTV · "+title, body); err != nil {
+	body := common.RenderEmail(common.EmailLayout{
+		Title:    title,
+		BodyHTML: common.EmailParagraphs(content),
+		CTAText:  "回创作台看看",
+		CTAURL:   strings.TrimRight(setting.GetGrowthConfig().InviteBaseUrl, "/") + "/studio",
+		NoteHTML: "不想收到这类邮件？在 EasyTV 设置 → 通知里可以关闭。",
+	})
+	if err := common.SendEmail(u.Username, "EasyTV · "+title, body); err != nil && !errors.Is(err, common.ErrEmailDisabled) {
 		common.SysError(fmt.Sprintf("lifecycle email failed user=%d: %v", u.Id, err))
 	}
 }

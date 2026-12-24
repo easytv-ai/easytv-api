@@ -170,6 +170,7 @@ func SetAdminRouter(router *gin.Engine) {
 		// 系统设置
 		rootRouter.GET("/setting", controller.AdminGetSettings)
 		rootRouter.PUT("/setting/:key", controller.AdminUpdateSetting)
+		rootRouter.POST("/setting/email/test", middleware.CriticalRateLimit(), controller.AdminSendTestEmail)
 
 		// 用户：注销 / 额度
 		rootRouter.DELETE("/user/:id", controller.AdminDeleteUser)

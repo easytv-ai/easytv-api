@@ -119,8 +119,10 @@ With the `full` profile running:
    pick models and import pricing. Any OpenAI-compatible gateway works.
 2. **Sign in to the studio.** Open `http://localhost:3005`. The Chinese UI signs
    in with a phone number and SMS code; the English UI (language switch, top
-   right) uses email. Without an SMS / SMTP provider configured, codes are not
-   sent — they are printed to the API log:
+   right) uses email. Without an SMS / email provider configured, codes are not
+   sent — they are printed to the API log (email codes only while
+   `EMAIL_CODE_LOG=true`, which `.env.example` ships with; remove it before going
+   live and set up sending under System settings → SMS & Email in the back office):
 
    ```bash
    docker compose logs --tail=20 api | grep 联调模式
@@ -171,7 +173,7 @@ without restart.
 
 | Area | Variables / settings |
 | --- | --- |
-| Email codes | `EMAIL_VERIFICATION_ENABLED`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `VERIFICATION_VALID_MINUTES` |
+| Email (codes and notifications) | `EMAIL_VERIFICATION_ENABLED`, `EMAIL_CODE_LOG`, `EMAIL_PROVIDER` (`smtp` / `resend` / `cloudflare`), `SMTP_FROM`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `RESEND_API_KEY`, `CLOUDFLARE_EMAIL_ACCOUNT_ID`, `CLOUDFLARE_EMAIL_API_TOKEN`, `VERIFICATION_VALID_MINUTES` — also editable in the back office |
 | SMS codes (SubMail) | `SMS_ENABLED`, `SUBMAIL_URL`, `SUBMAIL_APP_ID`, `SUBMAIL_APP_KEY`, `SUBMAIL_SIGN_TYPE`, `SMS_SIGNATURE` |
 | Model gateway | Settings `EasyAPIGatewayBaseUrl`, `EasyAPIGatewayKey`, `EasyAPIGatewayEnabled` (admin → System → Gateway). Model list and prices live in `model_price`. |
 | Aliyun OSS | `OSS_BUCKET`, `OSS_ENDPOINT`, `OSS_ACCESS_KEY_ID`, `OSS_ACCESS_KEY_SECRET`, `OSS_BASE_URL`, `OSS_PREFIX`, `OSS_PUBLIC_READ` |
