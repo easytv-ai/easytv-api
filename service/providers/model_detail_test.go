@@ -202,3 +202,19 @@ func TestFetchModelDetailToleratesMissingOptionalFields(t *testing.T) {
 		t.Fatalf("got %+v", detail)
 	}
 }
+
+func TestGatewayDetailLegacyH3Duration(t *testing.T) {
+	d := &GatewayModelDetail{Model: "minimax-h3-max", Params: []byte(`{"video":{"properties":{"duration":{"min":4,"max":15},"resolution":{"enum":["2K","768P"]}}}}`)}
+	spec := FactsFromDetail(d).Video
+	if spec == nil || spec.MinDuration != 5 || len(spec.Durations) != 11 || spec.Durations[0] != 5 {
+		t.Fatal(spec)
+	}
+	d.Params = []byte(`{"video":{"properties":{"duration":{"min":4,"max":15},"resolution":{"enum":["480P","768P"]}}}}`)
+	if got := FactsFromDetail(d).Video; got.MinDuration != 5 || len(got.Durations) != 11 {
+		t.Fatal(got)
+	}
+	d.Model = "minimax-h3"
+	if got := FactsFromDetail(d).Video; got.MinDuration != 4 || len(got.Durations) != 12 {
+		t.Fatal(got)
+	}
+}

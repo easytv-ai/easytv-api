@@ -61,6 +61,7 @@ type ModelPrice struct {
 	Label               string `json:"label" gorm:"type:varchar(100);default:'';comment:展示名"`
 	Unit                string `json:"unit" gorm:"type:varchar(20);default:'call';comment:second/image/call"`
 	PointsPerUnit       int    `json:"points_per_unit" gorm:"default:0;comment:标准价"`
+	AutoPrice           *bool  `json:"auto_price" gorm:"comment:标准价跟随网关，NULL 表示旧价待比对"`
 	MemberPointsPerUnit int    `json:"member_points_per_unit" gorm:"default:0;comment:会员价，0 同标准价"`
 	PromoPointsPerUnit  int    `json:"promo_points_per_unit" gorm:"default:0;comment:促销价（T18），0 无促销；有效期内取 min(标准价/会员价, 促销价)"`
 	PromoLabel          string `json:"promo_label" gorm:"type:varchar(20);default:'';comment:促销标签，如「首发 5 折」"`
@@ -69,7 +70,7 @@ type ModelPrice struct {
 	// Durations 该模型支持的时长（秒，逗号分隔，如 "4,8,12"）；空表示不限。
 	// 各家模型允许的秒数不一样，网关只会在提交时回 400 unsupported duration，
 	// 所以这里声明一次，前端限制选项、后端提交前拦下，避免白跑一趟。
-	Durations string `json:"durations" gorm:"type:varchar(60);default:'';comment:支持的时长秒数，逗号分隔，空=不限"`
+	Durations string `json:"durations" gorm:"type:varchar(2400);default:'';comment:支持的时长秒数，逗号分隔，空=不限"`
 	// Resolutions 该模型支持的分辨率（逗号分隔，如 "512P,768P,1080P"）；空表示不限。
 	// 和 Durations 同一个问题：创作台给的 480P/720P/1080P 三档不是每个模型都收。
 	Resolutions string `json:"resolutions" gorm:"type:varchar(120);default:'';comment:支持的分辨率，逗号分隔，空=不限"`
@@ -139,13 +140,24 @@ func InferImageInput(modelName string) string {
 	return ImageInputNone
 }
 
+// EffectiveDurationList 兼容万相 3.0 在旧 varchar(60) 截断的时长串。
+// 读报价和展示时只修复内存值，后台主动同步且网关确认完整档位时才写回。
+func (p *ModelPrice) EffectiveDurationList() string {
+	const truncated = "2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24"
+	if p.Type == TaskTypeVideo && p.Model == "wan3.0-video" && p.Durations == truncated {
+		return truncated + ",25,26,27,28,29,30"
+	}
+	return p.Durations
+}
+
 // AllowedDurations 解析 Durations；空或全非法返回 nil（表示不限）。
 func (p *ModelPrice) AllowedDurations() []int {
-	if strings.TrimSpace(p.Durations) == "" {
+	durations := p.EffectiveDurationList()
+	if strings.TrimSpace(durations) == "" {
 		return nil
 	}
 	out := []int{}
-	for _, part := range strings.Split(p.Durations, ",") {
+	for _, part := range strings.Split(durations, ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(part))
 		if err == nil && n > 0 {
 			out = append(out, n)
@@ -271,6 +283,7 @@ func (p *ModelPrice) EffectiveUnitPoints(isMember bool, now int64) int {
 
 // FillEffective 填充 promo_active / effective_* 展示字段。不改表上的促销四字段，避免管理端把活动价写回模型定价。
 func (p *ModelPrice) FillEffective(now int64) {
+	p.Durations = p.EffectiveDurationList()
 	p.EffectivePointsPerUnit = p.EffectiveUnitPoints(false, now)
 	p.EffectiveMemberPointsPerUnit = p.EffectiveUnitPoints(true, now)
 	listed := p.PointsPerUnit
@@ -597,13 +610,16 @@ func UpdateModelPriceFields(id int, fields map[string]any) error {
 	return updateOne(DB.Model(&ModelPrice{}).Where("id = ?", id), fields)
 }
 
-// UpdateGatewayPriceFields 网关刷新读取清单后，运营可能已经改过倍率。写回时再核对一次，避免覆盖手动设置。
+// UpdateGatewayPriceFields 拉取期间运营或其他实例可能改过定价，写回时核对原值。
 func UpdateGatewayPriceFields(previous *ModelPrice, fields map[string]any) error {
-	if _, ok := fields["price_factors"]; !ok {
-		return UpdateModelPriceFields(previous.Id, fields)
-	}
 	fields["updated_at"] = common.GetTimestamp()
-	query := DB.Model(&ModelPrice{}).Where("id = ? AND COALESCE(price_factors, '') = ?", previous.Id, previous.PriceFactors)
+	query := DB.Model(&ModelPrice{}).Where(map[string]any{
+		"id": previous.Id, "model": previous.Model, "type": previous.Type, "unit": previous.Unit,
+		"points_per_unit": previous.PointsPerUnit, "auto_price": previous.AutoPrice,
+	}).Where("COALESCE(price_factors, '') = ?", previous.PriceFactors)
+	if previous.Type == TaskTypeVideo {
+		query = query.Where("COALESCE(resolutions, '') = ?", previous.Resolutions)
+	}
 	return updateOne(query, fields)
 }
 
@@ -655,6 +671,34 @@ func AutoFillModelPriceLabels() (int64, error) {
 		filled++
 	}
 	return filled, nil
+}
+
+// AutoPriceSummary 统计尚未开启跟随的所有定价行，包括停用模型。零积分可能与手动价重叠。
+type AutoPriceSummary struct {
+	Total  int64 `json:"total"`
+	Manual int64 `json:"manual"`
+	Free   int64 `json:"free"`
+}
+
+func modelsWithoutAutoPrice() *gorm.DB {
+	return DB.Model(&ModelPrice{}).Where("auto_price IS NULL OR auto_price = ?", false)
+}
+
+func GetAutoPriceSummary() (AutoPriceSummary, error) {
+	var summary AutoPriceSummary
+	err := modelsWithoutAutoPrice().
+		Select("COUNT(*) AS total, COUNT(auto_price) AS manual, COUNT(CASE WHEN points_per_unit = 0 THEN 1 END) AS free").
+		Scan(&summary).Error
+	return summary, err
+}
+
+// EnableAllAutoPrices 只开启跟随，下一轮定时同步统一校验报价并更新标准价。
+func EnableAllAutoPrices() (int64, error) {
+	res := modelsWithoutAutoPrice().Updates(map[string]any{
+		"auto_price": true,
+		"updated_at": common.GetTimestamp(),
+	})
+	return res.RowsAffected, res.Error
 }
 
 // ClearModelPriceLabels 清空全部展示名（model_price.label）。

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"easytv-api/common"
 	"easytv-api/constant"
@@ -320,6 +321,42 @@ func ResetPassword(c *gin.Context) {
 	common.ApiSuccess(c, nil)
 }
 
+// ChangePassword 仅允许当前邮箱账号验证原密码后改密。
+func ChangePassword(c *gin.Context) {
+	var req struct {
+		Current string `json:"current_password"`
+		New     string `json:"new_password"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil || req.Current == "" {
+		common.ApiErrorMsg(c, "请填写当前密码和新密码")
+		return
+	}
+	if n := utf8.RuneCountInString(req.New); n < 8 || n > 20 || len(req.New) > 72 {
+		common.ApiErrorMsg(c, "新密码长度需为 8-20 位")
+		return
+	}
+	user, err := model.GetUserById(c.GetInt("id"))
+	if err != nil || !model.IsEmailFormat(user.Username) || user.Password == "" {
+		common.ApiErrorMsg(c, "请使用邮箱账号重置密码")
+		return
+	}
+	if !common.ValidatePasswordAndHash(req.Current, user.Password) {
+		common.ApiErrorCode(c, "当前密码不正确", "incorrect_password")
+		return
+	}
+	if req.Current == req.New {
+		common.ApiErrorCode(c, "新密码不能与当前密码相同", "same_password")
+		return
+	}
+	if err := user.ReplacePassword(req.New); err != nil {
+		common.ApiErrorMsg(c, "修改密码失败，请稍后重试")
+		return
+	}
+	model.RecordOperationAudit(c, user.Id, user.Username, user.Role,
+		model.AuditCategorySecurity, "user.change_password", "修改登录密码", nil)
+	common.ApiSuccess(c, nil)
+}
+
 // ===== 短信验证码登录 =====
 
 // smsResendIntervalKey 短信重发间隔 key 前缀。
@@ -442,6 +479,7 @@ func GetSelf(c *gin.Context) {
 		"data": map[string]any{
 			"id":               user.Id,
 			"username":         user.Username,
+			"has_password":     user.Password != "",
 			"nickname":         user.Nickname,
 			"role":             user.Role,
 			"status":           user.Status,

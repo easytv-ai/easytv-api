@@ -11,6 +11,36 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestAdminEnableAllAutoPrices(t *testing.T) {
+	mock := initMockDB(t)
+	r := gin.New()
+	r.GET("/summary", controller.AdminGetAutoPriceSummary)
+	r.POST("/enable", controller.AdminEnableAllAutoPrices)
+	const scope = " WHERE auto_price IS NULL OR auto_price = [?]$"
+	mock.ExpectQuery("SELECT COUNT.*COUNT.*points_per_unit = 0.* FROM .model_price." + scope).
+		WithArgs(false).WillReturnRows(sqlmock.NewRows([]string{"total", "manual", "free"}).AddRow(105, 85, 2))
+	code, resp := do(t, r, "GET", "/summary", "", nil)
+	data, _ := resp["data"].(map[string]any)
+	if code != 200 || resp["success"] != true || data["total"] != 105.0 || data["manual"] != 85.0 || data["free"] != 2.0 {
+		t.Fatalf("summary: %v", resp)
+	}
+	// 一次全表条件更新，不受分页或启停状态影响，重复开启不修改已有记录。
+	for _, n := range []int64{105, 0} {
+		mock.ExpectBegin()
+		mock.ExpectExec("UPDATE .model_price. SET .auto_price.=[?],.updated_at.=[?]"+scope).
+			WithArgs(true, sqlmock.AnyArg(), false).WillReturnResult(sqlmock.NewResult(0, n))
+		mock.ExpectCommit()
+		code, resp = do(t, r, "POST", "/enable", "{}", nil)
+		data, _ = resp["data"].(map[string]any)
+		if code != 200 || resp["success"] != true || data["enabled"] != float64(n) {
+			t.Fatalf("enable: %v", resp)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAdminAddsFirstModelPrice(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -41,6 +71,27 @@ func TestAdminAddsFirstModelPrice(t *testing.T) {
 	}
 }
 
+func TestGatewayImportRejectsUnpricedVideoOptions(t *testing.T) {
+	mock := initMockDB(t)
+	r := gin.New()
+	r.POST("/import", controller.AdminImportGatewayModels)
+	mock.ExpectQuery("SELECT .* FROM .model_price.").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "model", "type", "label", "unit", "resolutions"}).
+			AddRow(1, "old-video", "video", "旧模型", "second", "2K,768P"))
+	const body = `{"models":[
+		{"model":"old-video","type":"video","unit":"second","resolutions":"480P,768P","price_factors":"{\"resolution\":{\"480P\":1,\"768P\":1.5}}"},
+		{"model":"new-video","type":"video","unit":"second","points_per_unit":7,"resolutions":"2K,768P","price_factors":"{\"resolution\":{\"480P\":1,\"768P\":1.5}}"}
+	]}`
+	code, resp := do(t, r, "POST", "/import", body, nil)
+	data, _ := resp["data"].(map[string]any)
+	if code != 200 || data["skipped"] != 2.0 || data["created"] != 0.0 || data["updated"] != 0.0 {
+		t.Fatal(resp)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestImportGatewayReprice reprice=true 时覆盖已有模型单价/单位/分档；默认不覆盖。
 func TestImportGatewayReprice(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -52,7 +103,9 @@ func TestImportGatewayReprice(t *testing.T) {
 			AddRow(1, "kling-v1", "video", "可灵", "second", 22, 0, 1, ""),
 	)
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE .*COALESCE").WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), 1, "").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE .*auto_price. IS NULL.*COALESCE").
+		WithArgs(10, `{"resolution":{"720P":1}}`, "second", sqlmock.AnyArg(), 1, "kling-v1", 22, "video", "second", "", "").
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
 	w := httptest.NewRecorder()
@@ -91,7 +144,9 @@ func TestImportGatewayFactorGuards(t *testing.T) {
 			)
 			if tc.stale {
 				mock.ExpectBegin()
-				mock.ExpectExec("UPDATE .*COALESCE").WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), 1, tc.stored).WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectExec("UPDATE .*auto_price. IS NULL.*COALESCE").
+					WithArgs(`{"resolution":{"720P":2}}`, sqlmock.AnyArg(), 1, "kling-v1", 0, "video", "second", tc.stored, "").
+					WillReturnResult(sqlmock.NewResult(0, 0))
 				mock.ExpectCommit()
 			}
 			code, resp := do(t, r, "POST", "/admin/gateway/models/import", tc.body, nil)

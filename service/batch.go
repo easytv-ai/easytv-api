@@ -138,11 +138,6 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 		if it.Type == model.TaskTypeAudio {
 			params = WithAudioDuration(params, it.Prompt)
 		}
-		if err := checkVideoRequest(&model.GenerationTask{
-			UserId: userId, TeamId: teamId, Type: it.Type, Model: it.Model, Params: params, Inputs: string(inputsJSON),
-		}, len(it.Depends) > 0 || slots[it.NodeId] > 0); err != nil {
-			return nil, fmt.Errorf("节点 %s：%w", it.NodeId, err)
-		}
 		points, price, err := EstimateTaskPointsWithInputs(it.Type, it.Model, params, string(inputsJSON), isMember)
 		if err != nil {
 			if errors.Is(err, model.ErrNotFound) {
@@ -151,6 +146,11 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 			return nil, err
 		}
 		if it.Type == model.TaskTypeVideo {
+			task := &model.GenerationTask{UserId: userId, TeamId: teamId, Type: it.Type, Model: it.Model, Params: params, Inputs: string(inputsJSON)}
+			if err := checkVideoRequest(task, len(it.Depends) > 0 || slots[it.NodeId] > 0, price); err != nil {
+				return nil, fmt.Errorf("节点 %s：%w", it.NodeId, err)
+			}
+			params = task.Params
 			if err := CheckModelParams(price, params); err != nil {
 				return nil, fmt.Errorf("节点 %s：%w", it.NodeId, err)
 			}

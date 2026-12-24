@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -366,6 +367,12 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 	if price.Type != taskType {
 		return 0, nil, fmt.Errorf("模型 %s 不是 %s 类型", modelName, taskType)
 	}
+	return estimateAtPrice(price, paramsJSON, inputsJSON, isMember)
+}
+
+// 同一份策划案共用一次取到的模型定价，逐镜仍走任务的计费规则。
+func estimateAtPrice(price *model.ModelPrice, paramsJSON, inputsJSON string, isMember bool) (int, *model.ModelPrice, error) {
+	taskType, modelName := price.Type, price.Model
 	// 会员价 → 促销价：有效期内取 min(标准价/会员价, 促销价)
 	unitPrice := price.EffectiveUnitPoints(isMember, common.GetTimestamp())
 	var params map[string]any
@@ -441,7 +448,7 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 		units = seconds * count
 	}
 	hasVideo := inputsHaveReferenceVideo(inputsJSON)
-	hasImage := countInputImages(inputsJSON) > 0 || inputsHaveRole(inputsJSON, "first_frame")
+	images := countInputImages(inputsJSON)
 	hasAudioOut := paramBool(params, "audio") || paramBool(params, "generate_audio")
 	inputSeconds := 0
 	if hasVideo && price.NeedsReferenceSeconds() {
@@ -453,11 +460,19 @@ func EstimateTaskPointsWithInputs(taskType, modelName, paramsJSON, inputsJSON st
 	}
 	// 视频只给了 size（sora 系的写法）没给 resolution 时，按短边折成分辨率档，别让它落回基准价
 	resolution := paramString(params, "resolution")
-	if resolution == "" && taskType == model.TaskTypeVideo {
-		resolution = resolutionFromSize(paramString(params, "size"))
+	if taskType == model.TaskTypeVideo {
+		options := currentVideoOptions(price)
+		var err error
+		resolution, err = options.billResolution(modelName, resolution, paramString(params, "size"))
+		if err != nil {
+			return 0, nil, err
+		}
+		if n := paramInt(params, "duration", 0); n > 0 && len(options.Durations) != 0 && !slices.Contains(options.Durations, n) {
+			return 0, nil, fmt.Errorf("模型 %s 不支持输出 %d 秒，请调整生成时长", modelName, n)
+		}
 	}
-	factor := price.ChargeFactorForTask(resolution, seconds, hasVideo, inputSeconds, hasImage, hasAudioOut)
-	points = model.ScalePoints(unitPrice*units, factor)
+	factor := price.ChargeFactorForTask(resolution, seconds, hasVideo, inputSeconds, images, hasAudioOut)
+	points := model.ScalePoints(unitPrice*units, factor)
 	if unitPrice > 0 && points <= 0 {
 		return 0, nil, errors.New("计费参数无效")
 	}

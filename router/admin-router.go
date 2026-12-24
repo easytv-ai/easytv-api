@@ -210,6 +210,8 @@ func SetAdminRouter(router *gin.Engine) {
 		rootRouter.PUT("/billing/promo", controller.AdminUpdateBillingPromo)
 		rootRouter.POST("/model-price", controller.AdminCreateModelPrice)
 		rootRouter.PUT("/model-price/:id", controller.AdminUpdateModelPrice)
+		rootRouter.GET("/model-price/auto-price-summary", controller.AdminGetAutoPriceSummary)
+		rootRouter.POST("/model-price/enable-auto-price", controller.AdminEnableAllAutoPrices)
 		rootRouter.POST("/model-price/sync-gateway", controller.AdminSyncAllModelPricesGateway)
 		rootRouter.POST("/model-price/:id/sync-gateway", controller.AdminSyncModelPriceGateway)
 		rootRouter.POST("/model-price/clear-labels", controller.AdminClearModelPriceLabels)

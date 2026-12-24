@@ -11,6 +11,7 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
+	"easytv-api/service"
 	"easytv-api/setting"
 )
 
@@ -196,19 +197,22 @@ func iconFromDetail(detail *GatewayModelDetail) string {
 
 // ModelFacts 列表接口要的一次性结论：展示图标 + 网关这条通道能不能收参考视频。
 type ModelFacts struct {
-	Icon string
+	Icon  string
+	Video *service.VideoRequestSpec
 	// VideoReference 能收 reference_video；VideoReferenceKnown=false 时网关没给输入素材表，
 	// 调用方回退到按模型名推断（见 model.InferAbilities）。
 	VideoReference      bool
 	VideoReferenceKnown bool
 }
 
-func factsFromDetail(detail *GatewayModelDetail) ModelFacts {
+// FactsFromDetail 提取单个模型的参数与能力，列表和详情共用。
+func FactsFromDetail(detail *GatewayModelDetail) ModelFacts {
 	facts := ModelFacts{Icon: iconFromDetail(detail)}
 	if detail == nil {
 		return facts
 	}
 	fields, _ := ParseGatewayParams(detail.Params)
+	facts.Video = gatewayVideoSpec(detail.Model, detail.Params)
 	facts.VideoReference = fields.VideoReference
 	facts.VideoReferenceKnown = fields.VideoReferenceKnown
 	return facts
@@ -311,8 +315,11 @@ func loadModelFacts(name string) ModelFacts {
 	facts := ModelFacts{}
 	ttl := modelIconCacheErrTTL
 	if err == nil {
-		facts = factsFromDetail(detail)
+		facts = FactsFromDetail(detail)
 		ttl = modelIconCacheTTL
+		if facts.Video != nil {
+			ttl = gatewayDetailCacheTtl
+		}
 	}
 
 	modelFactsState.mu.Lock()

@@ -2,6 +2,22 @@ package controller
 
 import "testing"
 
+func TestModelPriceAutoPricePayload(t *testing.T) {
+	for _, tc := range []struct {
+		payload modelPricePayload
+		want    any
+	}{
+		{modelPricePayload{Label: new("Model")}, nil},
+		{modelPricePayload{PointsPerUnit: new(10)}, false},
+		{modelPricePayload{PointsPerUnit: new(10), AutoPrice: new(true)}, true},
+		{modelPricePayload{AutoPrice: new(false)}, false},
+	} {
+		if f, msg := tc.payload.fields(); msg != "" || f["auto_price"] != tc.want {
+			t.Errorf("unexpected price mode %v: %s", f, msg)
+		}
+	}
+}
+
 func TestPriceFactorPayload(t *testing.T) {
 	if f, msg := (&modelPricePayload{}).fields(); msg != "" || f["price_factors"] != nil {
 		t.Fatal("omitting factors should preserve pricing")

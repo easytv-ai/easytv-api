@@ -107,6 +107,7 @@ func SetApiRouter(router *gin.Engine) {
 			{
 				selfRoute.GET("/self", controller.GetSelf)
 				selfRoute.PUT("/self", controller.UpdateSelf)
+				selfRoute.POST("/self/password", middleware.CriticalRateLimit(), controller.ChangePassword)
 				selfRoute.GET("/self/groups", controller.GetSelfGroup)
 				selfRoute.POST("/self/mobile", middleware.CriticalRateLimit(), controller.BindMobile)
 				selfRoute.GET("/quota", controller.GetMyQuota)

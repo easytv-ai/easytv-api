@@ -78,7 +78,7 @@ func expectEmptyModelQuery(mock sqlmock.Sqlmock) {
 
 func near(got, want float64) bool { return got > want-0.0005 && got < want+0.0005 }
 
-// TestFetchGatewayModels /pricing 拉取：按秒 / 按次 / 按量各自折算（美元 × 汇率 7.3，毛利 3，积分/元 20）。
+// TestFetchGatewayModels /pricing 拉取：按秒 / 按次 / 按量各自折算（美元 × 汇率 7.3，每积分 0.04 元）。
 func TestFetchGatewayModels(t *testing.T) {
 	mock := initMockDB(t)
 	expectEmptyModelQuery(mock)
@@ -116,8 +116,8 @@ func TestFetchGatewayModels(t *testing.T) {
 	if m := byModel["seedance-2.0"]; m.Type != model.TaskTypeVideo || m.Unit != model.PriceUnitSecond || !near(m.PriceYuan, 0.6315) || m.SuggestPoints != 16 {
 		t.Fatalf("seedance-2.0: %+v", m)
 	}
-	// /pricing 的 model_discount 平台折扣不计入账单：与 kling-v1 同价，Discount 为 1
-	if m := byModel["kling-2.5"]; m.Discount != 1 || !near(m.PriceYuan, 0.365) || m.SuggestPoints != 10 {
+	// 公开折扣在人民币价格取整前生效。
+	if m := byModel["kling-2.5"]; m.Discount != 0.65 || !near(m.PriceYuan, 0.23725) || m.SuggestPoints != 6 {
 		t.Fatalf("kling-2.5: %+v", m)
 	}
 	for _, m := range models {
@@ -130,8 +130,8 @@ func TestFetchGatewayModels(t *testing.T) {
 	}
 }
 
-// TestFetchGatewayModelsPartnerDiscount 合作折扣（setting EasyAIPricingPartnerDiscount）计入成本。
-func TestFetchGatewayModelsPartnerDiscount(t *testing.T) {
+// TestFetchGatewayModelsIgnoresPartnerDiscount 遗留的合作折扣不影响公开报价。
+func TestFetchGatewayModelsIgnoresPartnerDiscount(t *testing.T) {
 	mock := initMockDB(t)
 	expectEmptyModelQuery(mock)
 	model.SetSettingCache("EasyAIPricingPartnerDiscount", "0.81")
@@ -147,8 +147,8 @@ func TestFetchGatewayModelsPartnerDiscount(t *testing.T) {
 		if m.Model != "kling-v1" {
 			continue
 		}
-		// $0.05/秒 × 0.81 = $0.0405 → ¥0.29565 → ceil(7.391)=8
-		if m.Discount != 0.81 || !near(m.PriceYuan, 0.2957) || m.SuggestPoints != 8 {
+		// 缺省 model_discount 按原价。
+		if m.Discount != 1 || !near(m.PriceYuan, 0.365) || m.SuggestPoints != 10 {
 			t.Fatalf("kling-v1 with partner discount: %+v", m)
 		}
 		return

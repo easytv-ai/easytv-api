@@ -248,9 +248,9 @@ func GetUserIdByAffCode(code string) int {
 	return id
 }
 
-// Update 全量更新用户。
+// Update 资料更新不回写读出时的密码和会话，避免覆盖并发改密。
 func (user *User) Update() error {
-	return DB.Save(user).Error
+	return DB.Model(user).Omit("Password", "AccessToken").Select("*").Updates(user).Error
 }
 
 // ===== access_token =====
@@ -409,11 +409,25 @@ func ResetUserPasswordByEmail(email string, password string) error {
 	if err != nil {
 		return err
 	}
+	return user.ReplacePassword(password)
+}
+
+// ReplacePassword 同时使旧会话失效。校验后若账号或密码已变更，拒绝覆盖。
+func (user *User) ReplacePassword(password string) error {
 	hashedPassword, err := common.Password2Hash(password)
 	if err != nil {
 		return err
 	}
-	return DB.Model(&User{}).Where("id = ?", user.Id).Update("password", hashedPassword).Error
+	result := DB.Model(&User{}).
+		Where("id = ? AND username = ? AND password = ?", user.Id, user.Username, user.Password).
+		Updates(map[string]any{"password": hashedPassword, "access_token": nil})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("账号或密码已变更")
+	}
+	return nil
 }
 
 // IsAdmin 判断用户是否为管理员。

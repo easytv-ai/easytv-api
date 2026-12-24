@@ -91,7 +91,7 @@ func TestIMSSubmit(t *testing.T) {
 			transcode := item.ProcessConfig.Transcode
 			p := transcode.OverwriteParams
 			if item.Output.Type != "OSS" || item.Output.Media != base+out.Key ||
-				p.Video["Width"] != strconv.Itoa(out.Width) || p.Video["Height"] != strconv.Itoa(out.Height) ||
+				p.Video["LongShortMode"] != "true" || p.Video["Width"] != strconv.Itoa(out.Height) || p.Video["Height"] != strconv.Itoa(out.Width) ||
 				p.Video["Bitrate"] != strconv.Itoa(out.Bitrate) || p.Video["Codec"] != "H.264" ||
 				p.Audio["Codec"] != "AAC" || p.TransConfig["IsCheckReso"] != "true" || p.TransConfig["IsCheckVideoBitrate"] != "true" {
 				t.Errorf("输出 %d 路径、画质或编码错误", i)

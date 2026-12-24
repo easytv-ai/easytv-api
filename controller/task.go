@@ -151,7 +151,7 @@ func GetGenerationModels(c *gin.Context) {
 		if m.Type == model.TaskTypeImage {
 			item["image_input"] = model.InferImageInput(m.Model)
 		}
-		abilities := model.InferAbilities(m.Model)
+		item["abilities"] = model.InferAbilities(m.Model)
 		// 最近 7 天健康（API.md 37）：样本够且失败率过高时 recent_warn=true，创作台给一句提醒
 		item["recent_total"], item["recent_fail_rate"], item["recent_warn"] = 0, 0.0, false
 		if h := health[m.Model]; h != nil {
@@ -179,26 +179,17 @@ func GetGenerationModels(c *gin.Context) {
 			item["effective_points_per_unit"] = p.EffectivePointsPerUnit
 			item["effective_member_points_per_unit"] = p.EffectiveMemberPointsPerUnit
 			item["campaign_promo_label"] = p.CampaignPromoLabel
-			if d := p.AllowedDurations(); len(d) > 0 {
-				item["durations"] = d
-			}
-			if r := p.AllowedResolutions(); len(r) > 0 {
-				item["resolutions"] = r
-			}
+			item["abilities"] = p.EffectiveAbilities()
+			applyModelOptions(item, p, facts)
 			if p.Factors != nil {
 				item["price_factors"] = p.Factors
 			}
 			if m.Type == model.TaskTypeImage {
 				item["image_input"] = p.EffectiveImageInput()
 			}
-			abilities = p.EffectiveAbilities()
+		} else if facts.VideoReferenceKnown {
+			item["abilities"] = providers.WithVideoReference(item["abilities"], facts.VideoReference)
 		}
-		// 参考视频以网关这条通道的 role 枚举为准（API.md 28.3）：网关说有就补上，说没有就摘掉。
-		// 按名推断只在该模型没给输入素材表时才用，免得把 wan3.0 这类新模型漏掉、或把 Kling 这类误放进来。
-		if facts.VideoReferenceKnown {
-			abilities = providers.WithVideoReference(abilities, facts.VideoReference)
-		}
-		item["abilities"] = abilities
 		items = append(items, item)
 	}
 	common.ApiSuccess(c, items)

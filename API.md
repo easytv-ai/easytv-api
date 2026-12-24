@@ -141,7 +141,7 @@
 - 语音转字幕 `prepared:true`（浏览器已抽音轨）按服务端量到的音轨时长预扣，`params.duration` 只在量不到时参与兜底；音轨超过 20 分钟拒绝；识别出的时长明显长于预扣时长时任务判失败并全额退回。
 - 风格 `ref_urls` 只收本站 `/upload/` 或公网 http(s) 地址；服务端拉取时拒绝回环 / 内网 / 链路本地地址（含跳转）。
 - 启动时刷新倍率表：网关没给倍率的模型保留原值，每次变更写系统日志。
-- 视频 `duration:-1`（智能时长）按该模型声明的最长一档预扣，没声明档位按 15 秒。
+- 视频 `duration:-1`（智能时长）使用 `smart_duration_seconds` 预扣，按后台配置的最长一档计算，未配置按 15 秒。网关补充的可选时长不改变预扣规则。
 - 图片高清（`edit:"upscale"`）的原图宽高取素材库里记的，客户端传的 `width` / `height` 只在素材没记尺寸时使用；没带原图时按普通生图计费。
 - 图片没传 `size` 时按实际提交网关的尺寸归档（`clarity:"2K"` 即 2K 档）；长边 ≥ 2048 也算 2K 档。风格库追加的参考图计入输入图数量。
 - 按参考视频秒数计费的模型：参考视频没记时长时服务端现量并回写，量不到则拒绝提交。
@@ -408,6 +408,7 @@
 | GET | `/user/skill/:id` | 我的 Skill 详情（含 `graph`），官方已上架技能也可读 | |
 | GET | `/user/skill/favorites` | 我的收藏 | `keyword? / category?` |
 | POST | `/user/skill/:id/favorite` | 收藏 / 取消收藏（切换） | 返回 `{ favorited, stars }` |
+| POST | `/user/self/password` | 邮箱账号修改密码 | `{ current_password, new_password }`，新密码 8–20 位且与原密码不同。原密码错误返回 `incorrect_password`，重复使用原密码返回 `same_password`。修改成功或通过 `/user/reset` 重置成功后旧令牌失效，需重新登录 |
 | POST | `/user/self/deactivate` | 自助注销 | `{ password }`（有密码的账号必填）。管理员不可自助注销；团队所有者需先移除其他成员。动作：作品下架、画布分享关闭、退出团队、邮箱 / 手机号 / 第三方绑定改为 `deleted-<id>-…` 释放、昵称改「已注销用户」、令牌失效、软删除。积分与会员作废不退款 |
 | GET | `/user/notification` | 站内通知 | `unread=1?`，见 1.9 |
 | POST | `/user/notification/read` | 标记已读 | `{ ids?: [] }` |
@@ -596,7 +597,7 @@
 | `EASYAPI_TEXT_MODELS` / `EASYAPI_IMAGE_MODELS` / `EASYAPI_VIDEO_MODELS` / `EASYAPI_AUDIO_MODELS` | **已停用**。启动时忽略旧清单，即使 `model_price` 为空也不会自动添加模型。请在管理后台手动新建定价（`POST /admin/model-price`）或从网关导入（`POST /admin/gateway/models/import`）。仅拉取网关清单不会写入定价表。 |
 | `UPLOAD_BASE_URL` | 素材对外地址前缀，**已迁移为 setting `UploadBaseUrl`**；图生视频素材需公网可访问（OSS `OSS_BASE_URL` / 七牛 `QiniuDomain` 已配则满足） |
 | 七牛（可选） | setting `QiniuAccessKey`/`QiniuSecretKey`/`QiniuBucketName`/`QiniuProjectCode`/`QiniuDomain`。直传凭证 `GET /user/qiniu/upload-token?key=...` 仅允许新建单个对象，可先调用 `GET /user/qiniu/key`。省略 key 时使用响应中的新 key。直传未核验前不能作为已登记的发布素材。 |
-| 定价换算 setting | `EasyAIPricingUsdRate`（汇率 7.3）/ `EasyAIPricingPartnerDiscount`（合作折扣，缺省 1）；`EasyAIPricingMarkupRate` / `EasyAIPricingPointsRate` **已废弃**（2026-12-02 起固定 1 积分 = ¥0.04，不再读取，保留键仅供回滚）；按量模型假设用量 `EasyAIPricingTextInputTokens` 等见 docs/ops |
+| 定价换算 setting | `EasyAIPricingUsdRate`（汇率 7.3）。导入和自动调价采用匿名 /pricing 的 model_discount（缺省 1）和分组倍率，折扣视频按各分辨率分别向上取整。旧设置 EasyAIPricingPartnerDiscount 已停用。`EasyAIPricingMarkupRate` / `EasyAIPricingPointsRate` **已废弃**（2026-12-02 起固定 1 积分 = ¥0.04，不再读取，保留键仅供回滚）；按量模型假设用量 `EasyAIPricingTextInputTokens` 等见 docs/ops |
 
 ## 5. 测试数据
 
@@ -672,6 +673,8 @@
 | status | int | 1 生效 / 2 停用 |
 
 估算规则：视频 `duration × count × 单价 × 分辨率倍率`，素材里有 `reference_video` 再乘参考视频倍率；`video_input_bill_seconds` 为真时（万相 3.0）不乘这一档，改为计费秒数 = 输出秒数 + 参考视频秒数，单价仍按输出分辨率；图片 `count × ceil(有效单价 × (image_output_tier[尺寸] × image_quality[画质] + image_input_ratio × 输入图片数))`；图片高清（`params.edit=upscale`）按原图 `width × height × scale²` 相对 400 万像素向上取整再乘单价，并不低于倍数面积比（2→1、4→4、6→9 倍单价），缺原图尺寸时只用面积比；文本、语音 `count × 单价`（count 缺省 1）。`points_per_unit` 是基准档单价（导入时的 720P，没有 720P 则最低档）。`price_factors` 是相对这一档的倍率：`resolution` 按分辨率，`video_input` / `video_input_ratio` 在有参考视频时再乘；空对象表示不区分，没写的档按 1。倍率来自网关报价，启动刷新保留 `manual=true` 的手动分档和运营填过的单价。`GET /generation/models` 与模型详情附带 `price_factors`。**创建任务时 count 只能是 1**（网关一次只落一个产物，见 11.1），批量由客户端拆成多条任务。**没有定价的模型不允许创建任务**（返回「模型未定价」）。
+
+视频报价中，`image_input_ratio` 表示每张输入图相对基准单价的固定附加费。每张加收 `有效基准单价 × image_input_ratio`，不随输出秒数或分辨率放大。若 `reference_image_without_video=true`，同时传入参考视频和图片时仅应用视频分支，跳过参考图倍率和图片附加费。
 
 #### order 订单
 
@@ -800,6 +803,15 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | GET | `/admin/wallet` | 每用户一行：`user_id, user_name, mobile, balance, frozen, plan_name, expires_at`，`keyword?` |
 | POST | `/admin/wallet/:user_id/adjust` | `{ delta, reason, valid_days? }`：正数新增批次，负数按最早过期扣减；写 log `operator_id` = 当前管理员 |
 | GET | `/admin/points/log` | 全站流水，`user_id?, type?, biz_type?` |
+
+**模型标准价自动同步**
+
+- 超级管理员可通过 `GET /admin/model-price/auto-price-summary` 查看尚未开启的模型总数 `total`、其中手动定价数 `manual` 和零积分数 `free`。零积分可与手动定价重叠。确认后调用 `POST /admin/model-price/enable-auto-price`（空对象）为所有已有模型开启跟随，包括停用、手动和待比对模型，不受筛选或分页影响。返回本次新开启数量 `enabled`。本次仅修改开关，下一轮有效报价可能使免费模型开始收费。之后仍可逐个关闭。
+- `POST /admin/model-price` 和 `PUT /admin/model-price/:id` 支持 `auto_price`。传 `true` 后，标准价跟随 EasyAPI。只改其他字段时省略标准价和开关。提交 `points_per_unit` 但未指定开关时视为手动定价。网关导入的新模型默认跟随，已有模型的一次性重算不改变开关。
+- 旧记录的 `auto_price` 为 `null`，首次取得同类型、同单位的有效报价时，仅在标准价与建议积分相等时开启跟随，其余保留手动价。可在后台“模型定价”中逐个调整。
+- 官方 EasyAPI 公开列表中缺少下列图像模型时，从 `https://api.easyai.com/pricing` 匿名补价。优先使用主站同名报价，保留手动倍率，补价失败时沿用原价。仅用于定价，生成路由不变。
+- 上述按量图片以每张 100 个输入 token 估算。按中画质或 1K 档，`gpt-image-2` 估算 1756 个输出 token，`gpt-image-2.5-sunburst` 和 `gpt-image-2.5-flare` 估算 439 个，`gemini-3.1-flash-lite-image` 和 `gemini-3.1-flash-image` 估算 1120 个图像输出 token。实际用量随生成参数变化。
+- 网关启用时，非联调实例启动后立即检查，此后每 5 分钟检查一次。按导入规则换算积分。网关异常、报价缺失或重复、建议积分非正、模型类型或计价单位不一致时保留原价。仅刷新已有模型，不改变上下架状态、自定义会员价和促销价。参数分档独立刷新，保留手动分档和网关未返回的倍率表。
 
 ### 6.7 团队版会员
 
@@ -1288,7 +1300,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 | 表 | 字段 | 说明 |
 |---|---|---|
-| `model_price` 新增 | `durations varchar(60) default ''` | 支持的时长秒数，逗号分隔（如 `4,8,12`）；**空串表示不限**，即老行为 |
+| `model_price` 新增 | `durations varchar(2400) default ''` | 支持的时长秒数，逗号分隔（如 `4,8,12`）；空串表示后台未额外限制。扩容不会恢复已有的截断值 |
 | `model_price` 新增 | `resolutions varchar(120) default ''` | 支持的分辨率，逗号分隔（如 `512P,768P,1080P`）；空串表示不限。大小写不敏感 |
 | `model_price` 新增 | `frame_match tinyint default 0` | 1 = 图生视频的首帧图必须与输出尺寸完全一致（sora 系）。置 1 后服务端在提交前把首帧裁成输出尺寸并换成新资产 |
 
@@ -2343,7 +2355,9 @@ POST /user/media/jobs
   "gateway_available": true, "pricing_version": "162c1496…d200e" } }
 ```
 
-- `model` / `provider` / `type` / `label` 与 `/generation/models` 同一来源（`model_price` status=1）；定价字段（`unit` / `points_per_unit` / `member_points_per_unit` / `promo_*` / `effective_*` / `durations` / `resolutions` / `image_input` / `abilities`）与列表每行同名同义，前端可复用同一套渲染。
+- `model` / `provider` / `type` / `label` 与 `/generation/models` 同一来源（`model_price` status=1）。定价字段、可选档位与能力列表在两个接口中含义相同。
+- 视频使用顶层 `resolutions`、`default_resolution`、`durations` 和 `smart_duration_seconds`。分辨率优先使用后台配置，未配置时采用网关枚举。带基准档的自动倍率表只允许已定价档，手动分档可省略倍率 1。正数时长取后台与网关限制的交集。无可用交集时返回 `priced=false` 并拒绝计费。嵌套 `params` 保留网关原文，用于读取其他参数及枚举大小写。
+- 在相邻的 easytv-web 仓库执行 `pnpm check:models`，默认只读本机 8383 端口的公开定价、列表和详情，调用本仓库 `go run ./cmd/model-check` 对照积分样本。仓库分开放置时可指定环境变量 `EASYTV_API_DIR`。接口字段或积分不符时返回非零状态，网关原文差异和倍率倒挂单独提示。
 - `description` / `tags` / `category` / `vendor` / `params` / `endpoints` / `supported_endpoint` / `supported_endpoint_types` 直接取自网关 `/pricing/detail`，字段名与网关一致。`params.<分类>.properties` 是参数表单的属性表（尺寸、质量、音色等）；端点用 `supported_endpoint_types`（端点类型）配 `supported_endpoint`（类型 → `path` / `method` 总表）判断。`endpoints` 是网关 `model.endpoints` 列的原样透传，形态由上游数据决定（2026-09-17 实测线上是端点类型数组，如 `["anthropic","openai"]`；运营配了自定义端点时是 `{"image-edit":{"path":…,"method":…}}` 对象），不做类型化，前端按需取用。
 - **不下发网关的成本口径**：`model_ratio` / `model_price` / `completion_ratio` / 各项 ratio / `model_discount` / `quota_type` / `billing_mode` / `billing_expr` / `enable_groups`；也不下发 `description_i18n` / `tags_i18n` 原始多语言表——切语言请带 `Accept-Language` 重新请求。
 - 语言：请求头 `Accept-Language` 原样转发给网关，`description` / `tags` / `category` 按该语言解析。

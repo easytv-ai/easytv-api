@@ -12,7 +12,7 @@ import (
 func setupExpressionPricingSettings(t *testing.T) {
 	t.Helper()
 	model.SetSettingCache("EasyAIPricingUsdRate", "7.3")
-	model.SetSettingCache("EasyAIPricingPartnerDiscount", "1")
+	model.SetSettingCache("EasyAIPricingPartnerDiscount", "0.81") // 遗留设置不应生效
 	model.SetSettingCache("EasyAIPricingTextInputTokens", "500")
 	model.SetSettingCache("EasyAIPricingTextOutputTokens", "1000")
 	model.SetSettingCache("EasyAIPricingImageTokens", "200")
@@ -45,6 +45,41 @@ func TestExpressionPricingVideoV2(t *testing.T) {
 	}
 	if basis == "" {
 		t.Fatal("basis missing")
+	}
+}
+
+func TestGatewayVideoUsesActivePricing(t *testing.T) {
+	setupExpressionPricingSettings(t)
+	m := gatewayPricingModel{
+		Model: "sample-video", Category: "Video", QuotaType: 2, ModelRatio: 0.1,
+		VideoRatios:          map[string]float64{"2k": 1, "768p": 2},
+		VideoPerSecondRatios: map[string]float64{"720": 1, "1080p": 2},
+		BillingMode:          "tiered_expr",
+		BillingExpr:          `v2:tier("per_second", seconds * (has_video_input() ? (resolution("480p") ? 160000 : (resolution("768p") ? 300000 : 100000)) : (resolution("480") ? 200000 : (resolution("768p") ? 500000 : 200000))))`,
+	}
+	q := buildGatewayModel(m, 1, false)
+	if q.Warning != "" || q.Resolutions != "480P,768P" || q.SuggestPoints != 5 ||
+		q.PriceFactors != `{"resolution":{"480P":1,"768P":2.5},"video_input":{"480P":0.8,"768P":0.6}}` {
+		t.Fatalf("absolute expression %+v", q)
+	}
+	m.BillingExpr = `v2:tier("per_second", seconds * (resolution("768p") ? 200000 : (resolution("480") ? 200000 : 200000)) * (has_video_input() ? (resolution("2K") ? 1.2 : 1) : 1))`
+	q = buildGatewayModel(m, 1, false)
+	if q.Resolutions != "480P,768P" || q.PriceFactors != `{"resolution":{"480P":1,"768P":1}}` {
+		t.Fatalf("same price or input-only tier %+v", q)
+	}
+	m.BillingExpr = `v2:tier("per_second", seconds * 200000)`
+	if q = buildGatewayModel(m, 1, false); q.Resolutions != "" || q.PriceFactors != "" {
+		t.Fatalf("flat expression reused obsolete tiers %+v", q)
+	}
+	m.BillingMode = ""
+	q = buildGatewayModel(m, 1, false)
+	if q.Resolutions != "720P,1080P" || q.PriceFactors != `{"resolution":{"1080P":2,"720P":1}}` || q.SuggestPoints != 19 {
+		t.Fatalf("per-second table %+v", q)
+	}
+	m.VideoPerSecondRatios = nil
+	q = buildGatewayModel(m, 1, false)
+	if q.Resolutions != "768P,2K" || q.PriceFactors != `{"resolution":{"2K":1,"768P":2}}` {
+		t.Fatalf("legacy video table %+v", q)
 	}
 }
 
@@ -118,5 +153,72 @@ func TestSplitDurationFactor(t *testing.T) {
 	scalar, add = splitDurationFactor(1.5, 1.5)
 	if math.Abs(scalar-1.5) > 1e-6 || add != 0 {
 		t.Fatalf("constant scalar=%v add=%v", scalar, add)
+	}
+}
+
+func TestVideoImageSurcharges(t *testing.T) {
+	setupExpressionPricingSettings(t)
+	m := gatewayPricingModel{Category: "Video", BillingMode: "tiered_expr", ModelDiscount: new(0.8),
+		BillingExpr: `v2:tier("per_second", seconds * (resolution("480p") ? 330000 : (resolution("768p") ? 500000 : 330000)) + (has_image_input() ? 500000 * media_count() : 0))`}
+	q := buildGatewayModel(m, 1, false)
+	p := model.ModelPrice{PriceFactors: q.PriceFactors}
+	// 480P 每秒 7 分，768P 每秒 10 分。两档每张附加 0.50 × 0.8 / 0.04 = 10 分。
+	for resolution, unit := range map[string]int{"480P": 7, "768P": 10} {
+		for _, n := range []int{0, 1, 2} {
+			got := model.ScalePoints(5*q.SuggestPoints, p.ChargeFactorForTask(resolution, 5, false, 0, n, false))
+			if got != unit*5+n*10 {
+				t.Fatalf("%s %d images: got %d, quote %+v", resolution, n, got, q)
+			}
+		}
+	}
+	m.BillingExpr = `v2:tier("base", seconds * 500000 * (has_video_input() ? 0.6 : (has_image_input() ? (1 + 1 / (24 * seconds)) : 1)))`
+	q = buildGatewayModel(m, 1, false)
+	p.PriceFactors = q.PriceFactors
+	for video, want := range map[bool]int{false: 51, true: 30} {
+		if got := model.ScalePoints(5*q.SuggestPoints, p.ChargeFactorForTask("", 5, video, 3, 1, false)); got != want {
+			t.Fatalf("video %v: got %d, quote %+v", video, got, q)
+		}
+	}
+}
+
+func TestPublicDiscountPerResolution(t *testing.T) {
+	setupExpressionPricingSettings(t)
+	for _, tc := range []struct {
+		name, expr, resolution string
+		discount, yuan         float64
+		base, tier             int
+	}{
+		{"minimax-h3", `v2:tier("per_second",seconds*(resolution("2k")?resolution_ratio("2k",1.6):(resolution("768p")?resolution_ratio("768p",1):1))*500000)`, "2K", .15, .075, 2, 3},
+		{"minimax-h3-max", `v2:tier("per_second",seconds*(resolution("768p")?resolution_ratio("768p",1.515151515152):(resolution("480p")?resolution_ratio("480p",1):1))*330000)`, "768P", .8, .264, 7, 10},
+		{"happywan", `v2:tier("per_second",seconds*(resolution("720p")?resolution_ratio("720p",2):(resolution("480p")?resolution_ratio("480p",1):1))*300000)`, "480P", .5, .30, 8, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := buildGatewayModel(gatewayPricingModel{Model: tc.name, Category: "Video", BillingMode: "tiered_expr", BillingExpr: tc.expr, ModelDiscount: &tc.discount}, 1, true)
+			if q.Warning != "" || q.Discount != tc.discount || q.SuggestPoints != tc.base || q.PriceYuan != tc.yuan {
+				t.Fatal(q)
+			}
+			p := model.ModelPrice{PriceFactors: q.PriceFactors}
+			for _, sec := range []int{1, 4, 10} {
+				if got := model.ScalePoints(sec*q.SuggestPoints, p.ChargeFactor(tc.resolution, sec, false, 0)); got != sec*tc.tier {
+					t.Fatalf("%ds got %d, want %d: %s", sec, got, sec*tc.tier, q.PriceFactors)
+				}
+			}
+		})
+	}
+}
+
+func TestPublicDiscountExpression(t *testing.T) {
+	setupExpressionPricingSettings(t)
+	m := gatewayPricingModel{Category: "Text", BillingMode: "tiered_expr", BillingExpr: `tier("base",100000)`, ModelDiscount: new(0.4)}
+	q := buildGatewayModel(m, 2, false)
+	if q.SuggestPoints != 15 || q.PriceYuan != .584 || q.Warning != "" {
+		t.Fatal(q)
+	}
+	for _, d := range []float64{0, -.1, 1.1} {
+		m.ModelDiscount = &d
+		q = buildGatewayModel(m, 1, false)
+		if q.SuggestPoints != 0 || (d != 0 && q.Warning == "") {
+			t.Fatal(q)
+		}
 	}
 }

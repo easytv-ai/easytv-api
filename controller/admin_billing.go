@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -383,6 +382,7 @@ type modelPricePayload struct {
 	Label               *string `json:"label"`
 	Unit                *string `json:"unit"`
 	PointsPerUnit       *int    `json:"points_per_unit"`
+	AutoPrice           *bool   `json:"auto_price"`
 	MemberPointsPerUnit *int    `json:"member_points_per_unit"`
 	Status              *int    `json:"status"`
 	// 促销价：promo_points_per_unit 置 0 即取消促销
@@ -403,45 +403,6 @@ type modelPricePayload struct {
 	Abilities *string `json:"abilities"`
 	// PriceFactors 不传时保留原值，空对象恢复默认。
 	PriceFactors *string `json:"price_factors"`
-}
-
-func validPriceFactors(raw string) bool {
-	if len(raw) > 8192 || !strings.HasPrefix(raw, "{") || !json.Valid([]byte(raw)) {
-		return false
-	}
-	var f model.PriceFactorTable
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&f) != nil {
-		return false
-	}
-	for _, v := range []float64{f.ImageInputRatio, f.VideoInputRatio, f.VideoInputAddSeconds, f.ReferenceImageRatio, f.ReferenceImageAddSeconds, f.AudioOutputRatio} {
-		if v < 0 || v > 1000 {
-			return false
-		}
-	}
-	for name, tiers := range map[string]map[string]float64{"quality": f.ImageQuality, "size": f.ImageOutputTier, "resolution": f.Resolution, "input": f.VideoInput} {
-		for k, v := range tiers {
-			if k == "" || v <= 0 || v > 1000 {
-				return false
-			}
-			switch name {
-			case "quality":
-				if model.ImageQualityForTask(k, "") != k {
-					return false
-				}
-			case "size":
-				if model.NormalizePriceImageTier(k, 0, 0) != k {
-					return false
-				}
-			default:
-				if model.NormalizePriceResolution(k) != k {
-					return false
-				}
-			}
-		}
-	}
-	return true
 }
 
 func (p *modelPricePayload) fields() (map[string]any, string) {
@@ -475,6 +436,11 @@ func (p *modelPricePayload) fields() (map[string]any, string) {
 			return nil, "单价不能为负"
 		}
 		f["points_per_unit"] = *p.PointsPerUnit
+		// 兼容旧客户端，显式提交标准价默认视为手动定价。
+		f["auto_price"] = false
+	}
+	if p.AutoPrice != nil {
+		f["auto_price"] = *p.AutoPrice
 	}
 	if p.MemberPointsPerUnit != nil {
 		if *p.MemberPointsPerUnit < 0 {
@@ -534,7 +500,7 @@ func (p *modelPricePayload) fields() (map[string]any, string) {
 	}
 	if p.PriceFactors != nil {
 		raw := strings.TrimSpace(*p.PriceFactors)
-		if raw != "" && !validPriceFactors(raw) {
+		if raw != "" && !model.ValidPriceFactors(raw) {
 			return nil, "参数分档格式无效"
 		}
 		f["price_factors"] = raw
@@ -606,6 +572,7 @@ func AdminCreateModelPrice(c *gin.Context) {
 	if v, ok := f["points_per_unit"].(int); ok {
 		p.PointsPerUnit = v
 	}
+	p.AutoPrice = new(req.AutoPrice != nil && *req.AutoPrice)
 	if v, ok := f["member_points_per_unit"].(int); ok {
 		p.MemberPointsPerUnit = v
 	}
@@ -641,6 +608,10 @@ func AdminCreateModelPrice(c *gin.Context) {
 		p.ImageInput = v
 	}
 	p.PriceFactors, _ = f["price_factors"].(string)
+	if p.Type == model.TaskTypeVideo && !providers.ResolutionsPriced(p, p.Resolutions) {
+		common.ApiErrorMsg(c, "分辨率缺少对应的计费倍率，请检查参数分档")
+		return
+	}
 	if err := p.Insert(); err != nil {
 		respondModelError(c, err, "创建失败（模型可能已定价）")
 		return
@@ -668,6 +639,26 @@ func AdminUpdateModelPrice(c *gin.Context) {
 	if len(f) == 0 {
 		common.ApiErrorMsg(c, "没有需要更新的字段")
 		return
+	}
+	if req.Resolutions != nil || req.PriceFactors != nil {
+		old, err := model.GetModelPriceById(id)
+		if err != nil {
+			respondModelError(c, err, "查询模型失败")
+			return
+		}
+		if v, ok := f["type"].(string); ok {
+			old.Type = v
+		}
+		if v, ok := f["resolutions"].(string); ok {
+			old.Resolutions = v
+		}
+		if v, ok := f["price_factors"].(string); ok {
+			old.PriceFactors = v
+		}
+		if old.Type == model.TaskTypeVideo && !providers.ResolutionsPriced(old, old.Resolutions) {
+			common.ApiErrorMsg(c, "分辨率缺少对应的计费倍率，请检查参数分档")
+			return
+		}
 	}
 	if err := model.UpdateModelPriceFields(id, f); err != nil {
 		respondModelError(c, err, "更新失败")
@@ -740,6 +731,25 @@ func AdminDeleteModelPrice(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, nil)
+}
+
+func AdminGetAutoPriceSummary(c *gin.Context) {
+	summary, err := model.GetAutoPriceSummary()
+	if err != nil {
+		respondModelError(c, err, "查询自动同步范围失败")
+		return
+	}
+	common.ApiSuccess(c, summary)
+}
+
+func AdminEnableAllAutoPrices(c *gin.Context) {
+	enabled, err := model.EnableAllAutoPrices()
+	if err != nil {
+		respondModelError(c, err, "批量开启价格自动同步失败")
+		return
+	}
+	common.SysLog(fmt.Sprintf("admin %d enabled automatic pricing for %d models", c.GetInt("id"), enabled))
+	common.ApiSuccess(c, gin.H{"enabled": enabled})
 }
 
 // AdminClearModelPriceLabels 清空全部模型展示名（POST /admin/model-price/clear-labels）。

@@ -78,13 +78,13 @@ func TestImageChargeFactor(t *testing.T) {
 // TestChargeFactorForTaskMedia 参考图与输出音频倍率。
 func TestChargeFactorForTaskMedia(t *testing.T) {
 	p := &ModelPrice{PriceFactors: `{"resolution":{"720P":1},"reference_image_ratio":1.1,"audio_output_ratio":1.333333}`}
-	if got := p.ChargeFactorForTask("720P", 5, false, 0, true, false); math.Abs(got-1.1) > 1e-9 {
+	if got := p.ChargeFactorForTask("720P", 5, false, 0, 1, false); math.Abs(got-1.1) > 1e-9 {
 		t.Fatalf("reference image = %v", got)
 	}
-	if got := p.ChargeFactorForTask("720P", 5, false, 0, false, true); math.Abs(got-1.333333) > 1e-6 {
+	if got := p.ChargeFactorForTask("720P", 5, false, 0, 0, true); math.Abs(got-1.333333) > 1e-6 {
 		t.Fatalf("audio output = %v", got)
 	}
-	if got := p.ChargeFactorForTask("720P", 5, false, 0, true, true); math.Abs(got-1.1*1.333333) > 1e-6 {
+	if got := p.ChargeFactorForTask("720P", 5, false, 0, 1, true); math.Abs(got-1.1*1.333333) > 1e-6 {
 		t.Fatalf("both = %v", got)
 	}
 }

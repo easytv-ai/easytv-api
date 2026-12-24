@@ -253,13 +253,15 @@ func priceTrimmedShots(b *model.GenerationBatch, items []*model.GenerationBatchI
 		if err := bindTrimmedShot(it, outputs); err != nil {
 			return 0, err
 		}
-		if err := checkVideoRequest(&model.GenerationTask{UserId: b.UserId, TeamId: b.TeamId, Type: it.Type, Model: it.Model, Params: it.Params, Inputs: it.Inputs}, len(it.ParseDepends()) > 0); err != nil {
-			return 0, err
-		}
-		estimate, _, err := EstimateTaskPointsWithInputs(it.Type, it.Model, it.Params, it.Inputs, member)
+		estimate, price, err := EstimateTaskPointsWithInputs(it.Type, it.Model, it.Params, it.Inputs, member)
 		if err != nil {
 			return 0, err
 		}
+		task := &model.GenerationTask{UserId: b.UserId, TeamId: b.TeamId, Type: it.Type, Model: it.Model, Params: it.Params, Inputs: it.Inputs}
+		if err := checkVideoRequest(task, len(it.ParseDepends()) > 0, price); err != nil {
+			return 0, err
+		}
+		it.Params = task.Params
 		it.Estimate = estimate
 		total += estimate
 	}

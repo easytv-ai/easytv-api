@@ -7,14 +7,17 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 
 	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/pkg/billingexpr"
+	"easytv-api/service"
 	"easytv-api/setting"
+
+	"github.com/expr-lang/expr/ast"
+	"github.com/expr-lang/expr/parser"
 )
 
 // ===== 网关模型 / 定价拉取（管理端 /admin/gateway/fetch-models 用）=====
@@ -27,7 +30,7 @@ import (
 //
 // 积分换算（2026-12-02 新口径，无毛利系数、无附加积分）：
 //   成本(人民币) / 0.04 向上取整。v1 先 ×USD汇率 折人民币，v2 已是人民币。
-//   合作折扣 partner_discount 与分组倍率 group_ratio 计入。
+//   使用公开报价的 model_discount 和 group_ratio。
 
 // pointsPriceCNY 每积分的基础价格（人民币）。
 const pointsPriceCNY = 0.04
@@ -45,7 +48,7 @@ type GatewayModel struct {
 	Type          string   `json:"type"`                     // 推断的任务类型 text / image / video / audio
 	Unit          string   `json:"unit"`                     // 建议计价单位 call / image / second
 	Ratio         float64  `json:"ratio"`                    // 网关原始倍率 / 单价
-	Discount      float64  `json:"discount"`                 // 计入的合作折扣，1 = 无折扣
+	Discount      float64  `json:"discount"`                 // 公开模型折扣，1 = 无折扣
 	CostUsd       float64  `json:"cost_usd"`                 // 每计价单位成本（美元）
 	PriceYuan     float64  `json:"price_yuan"`               // 每计价单位成本（元）
 	SuggestPoints int      `json:"suggest_points"`           // 建议积分 = ceil(人民币成本 / 0.04)；未定价 0
@@ -59,10 +62,12 @@ type GatewayModel struct {
 
 // gatewayPricingModel /pricing 的单条模型（只取需要的字段）。
 type gatewayPricingModel struct {
+	sourceGroupRatio          float64            // 跨站补价沿用来源站的公开分组倍率
 	Model                     string             `json:"model_name"`
 	Description               string             `json:"description"`
 	Category                  string             `json:"category"`
 	QuotaType                 int                `json:"quota_type"`
+	ModelDiscount             *float64           `json:"model_discount"` // nil 无折扣，0 明确免费
 	ModelRatio                float64            `json:"model_ratio"`
 	ModelPrice                float64            `json:"model_price"`
 	CompletionRatio           float64            `json:"completion_ratio"`
@@ -80,10 +85,10 @@ type gatewayPricingModel struct {
 
 // gatewayPricingResp /pricing 响应。
 type gatewayPricingResp struct {
-	Success     bool                  `json:"success"`
-	Data        []gatewayPricingModel `json:"data"`
-	GroupRatio  map[string]float64    `json:"group_ratio"`
-	UsableGroup map[string]string     `json:"usable_group"`
+	Success      *bool                 `json:"success"`
+	Data         []gatewayPricingModel `json:"data"`
+	GroupRatio   map[string]float64    `json:"group_ratio"`
+	PricingGroup string                `json:"pricing_group"`
 }
 
 // gatewayModelsResp /v1/models 响应（fallback，无定价）。
@@ -100,7 +105,7 @@ func FetchGatewayModels(baseUrl, apiKey string) ([]GatewayModel, error) {
 	if apiKey == "" {
 		return nil, errors.New("网关令牌未配置（EasyAPIGatewayKey 为空）")
 	}
-	models, err := fetchPricingModels(baseUrl, apiKey)
+	models, err := fetchPricingModels(baseUrl)
 	if err != nil || len(models) == 0 {
 		if err != nil {
 			common.SysLog("fetch gateway pricing failed, fallback to /v1/models: " + err.Error())
@@ -120,7 +125,9 @@ func gatewayGetLang(baseUrl, path, apiKey, lang string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 	if strings.TrimSpace(lang) != "" {
 		req.Header.Set("Accept-Language", lang)
 	}
@@ -139,12 +146,26 @@ func gatewayGetLang(baseUrl, path, apiKey, lang string) ([]byte, error) {
 	return data, nil
 }
 
-func fetchPricingModels(baseUrl, apiKey string) ([]GatewayModel, error) {
+func readGatewayPricing(baseUrl string) (*gatewayPricingResp, error) {
 	// 定价接口可能不在调用域名上（setting EasyAPIGatewayPricingBaseUrl），留空才用网关地址
 	if v := strings.TrimSpace(setting.GetSettingString(setting.EasyAPIGatewayPricingBaseUrl)); v != "" {
 		baseUrl = strings.TrimRight(v, "/")
 	}
-	data, err := gatewayGet(baseUrl, setting.GetGatewayPricingPath(), apiKey)
+	// 与模型广场使用同一份匿名报价，不带调用令牌或账户专属分组。
+	path := setting.GetGatewayPricingPath()
+	body, err := readPublicPrices(baseUrl, path)
+	if err != nil {
+		return nil, err
+	}
+	// 只给官方站补价格，不改变自建网关的模型列表，也不切换生成请求的路由。
+	if path == "/pricing" && (baseUrl == "https://token.easyapi.com" || baseUrl == "https://api.easyapi.com") {
+		supplementImagePrices(body, "https://api.easyai.com")
+	}
+	return body, nil
+}
+
+func readPublicPrices(baseUrl, path string) (*gatewayPricingResp, error) {
+	data, err := gatewayGet(baseUrl, path, "")
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +173,53 @@ func fetchPricingModels(baseUrl, apiKey string) ([]GatewayModel, error) {
 	if err := json.Unmarshal(data, &body); err != nil {
 		return nil, err
 	}
-	groupRatio := defaultGroupRatio(body)
+	// 旧版报价只返回 data，显式失败或空列表不能用于定价。
+	if (body.Success != nil && !*body.Success) || len(body.Data) == 0 {
+		return nil, errors.New("网关未返回有效报价")
+	}
+	return &body, nil
+}
+
+// EasyTV 现有手动分档的基准用量估算（中画质 / 1K），单价与折扣均由公开报价提供。
+// GPT 的图像输出记在 c，Gemini 单独记在 img_o，不重复计算。
+var imageOutputTokens = map[string]float64{
+	"gpt-image-2":                 1756,
+	"gpt-image-2.5-sunburst":      439,
+	"gpt-image-2.5-flare":         439,
+	"gemini-3.1-flash-lite-image": 1120,
+	"gemini-3.1-flash-image":      1120,
+}
+
+func supplementImagePrices(primary *gatewayPricingResp, baseURL string) {
+	missing := make(map[string]bool, len(imageOutputTokens))
+	for name := range imageOutputTokens {
+		missing[name] = true
+	}
+	for _, m := range primary.Data {
+		delete(missing, m.Model)
+	}
+	if len(missing) == 0 {
+		return
+	}
+	secondary, err := readPublicPrices(baseURL, "/pricing")
+	if err != nil {
+		common.SysError("EasyAI 图片补价失败，保留原价：" + err.Error())
+		return
+	}
+	for _, m := range secondary.Data {
+		if missing[m.Model] && inferGatewayType(m.Category, m.Endpoints, m.Model) == model.TaskTypeImage {
+			m.sourceGroupRatio = defaultGroupRatio(*secondary)
+			primary.Data = append(primary.Data, m)
+		}
+	}
+}
+
+func fetchPricingModels(baseUrl string) ([]GatewayModel, error) {
+	body, err := readGatewayPricing(baseUrl)
+	if err != nil {
+		return nil, err
+	}
+	groupRatio := defaultGroupRatio(*body)
 	existing := modelPriceExistingMap()
 	list := make([]GatewayModel, 0, len(body.Data))
 	for _, m := range body.Data {
@@ -164,30 +231,39 @@ func fetchPricingModels(baseUrl, apiKey string) ([]GatewayModel, error) {
 // buildGatewayModel 把网关报价折算成建议积分视图。
 // 有 billing_expr 时走真实表达式求值（v1/v2 货币口径 + 参数分档）；否则走旧倍率字段。
 func buildGatewayModel(m gatewayPricingModel, groupRatio float64, existing bool) GatewayModel {
+	if m.sourceGroupRatio > 0 {
+		groupRatio = m.sourceGroupRatio
+	}
 	est := estimateGatewayCost(m, groupRatio)
 	raw := m.ModelRatio
 	if m.QuotaType == 1 {
 		raw = m.ModelPrice
 	}
 	out := GatewayModel{
-		Model:       m.Model,
-		Label:       firstNonEmpty(m.Description, m.Model),
-		Category:    m.Category,
-		Endpoints:   m.Endpoints,
-		QuotaType:   m.QuotaType,
-		Type:        est.typ,
-		Unit:        est.unit,
-		Ratio:       raw,
-		Discount:    est.discount,
-		Resolutions: gatewayResolutions(est.typ, m),
-		Existing:    existing,
+		Model:     m.Model,
+		Label:     firstNonEmpty(m.Description, m.Model),
+		Category:  m.Category,
+		Endpoints: m.Endpoints,
+		QuotaType: m.QuotaType,
+		Type:      est.typ,
+		Unit:      est.unit,
+		Ratio:     raw,
+		Discount:  est.discount,
+		Existing:  existing,
+	}
+	if out.Discount < 0 || out.Discount > 1 {
+		out.Warning = "公开折扣超出 0 到 1 的范围"
+		return out
 	}
 	if strings.EqualFold(strings.TrimSpace(m.BillingMode), "tiered_expr") && strings.TrimSpace(m.BillingExpr) != "" {
 		points, factors, unit, basis, warn := buildExpressionPricing(m, groupRatio, est.typ)
 		out.BillingExpr = m.BillingExpr
 		out.Estimate = basis
+		if out.Discount < 1 {
+			out.Estimate += fmt.Sprintf("，公开折扣 %.3g", out.Discount)
+		}
 		out.Warning = warn
-		out.PriceFactors = factors
+		out.setPriceFactors(factors)
 		if unit != "" {
 			out.Unit = unit
 		}
@@ -203,15 +279,16 @@ func buildGatewayModel(m gatewayPricingModel, groupRatio float64, existing bool)
 	out.PriceYuan = roundTo(yuan, 4)
 	out.SuggestPoints = SuggestPoints(yuan)
 	out.Estimate = est.basis
-	out.PriceFactors = gatewayPriceFactors(m)
+	out.setPriceFactors(legacyPriceFactors(m, yuan/pointsPriceCNY))
 	return out
 }
 
-// defaultGroupRatio 当前令牌可用分组的倍率（缺省 default，缺失按 1）。
+// defaultGroupRatio 公开报价所用分组的倍率（缺省 default，缺失按 1）。
 func defaultGroupRatio(body gatewayPricingResp) float64 {
-	name := "default"
-	if g, ok := body.UsableGroup["default"]; ok && g != "" {
-		name = g
+	// EasyAPI 的 usable_group 值为展示名，实际计价分组由 pricing_group 指定。
+	name := body.PricingGroup
+	if name == "" {
+		name = "default"
 	}
 	if r, ok := body.GroupRatio[name]; ok && r > 0 {
 		return r
@@ -224,11 +301,23 @@ type gatewayCost struct {
 	usd, discount    float64
 }
 
+func (m gatewayPricingModel) publicDiscount() float64 {
+	if m.ModelDiscount == nil {
+		return 1
+	}
+	return *m.ModelDiscount
+}
+
 // estimateGatewayCost 按 quota_type 与任务类型把网关报价折算成「每计价单位的美元成本」。
 func estimateGatewayCost(m gatewayPricingModel, groupRatio float64) gatewayCost {
-	out := gatewayCost{typ: inferGatewayType(m.Category, m.Endpoints, m.Model), discount: setting.GetPricingPartnerDiscount()}
+	out := gatewayCost{typ: inferGatewayType(m.Category, m.Endpoints, m.Model), discount: m.publicDiscount()}
 	est := setting.GetPricingEstimate()
-	switch m.QuotaType {
+	ratios, _, _ := pricedVideoTables(m)
+	quotaType := m.QuotaType
+	if out.typ == model.TaskTypeVideo && quotaType != 1 && len(m.VideoPerSecondRatios) > 0 {
+		quotaType = 2
+	}
+	switch quotaType {
 	case 1: // 按次：model_price 美元 / 次
 		out.usd = m.ModelPrice
 		out.unit = model.PriceUnitCall
@@ -237,10 +326,6 @@ func estimateGatewayCost(m gatewayPricingModel, groupRatio float64) gatewayCost 
 		case model.TaskTypeImage:
 			out.unit = model.PriceUnitImage
 		case model.TaskTypeVideo:
-			ratios := m.VideoPerSecondRatios
-			if len(ratios) == 0 {
-				ratios = m.VideoRatios
-			}
 			if base, key := resolutionBase(ratios); key != "" {
 				out.usd *= base
 				out.basis += fmt.Sprintf(" × %s 倍率 %.4g", key, base)
@@ -249,11 +334,14 @@ func estimateGatewayCost(m gatewayPricingModel, groupRatio float64) gatewayCost 
 	case 2: // 按秒：model_ratio 美元 / 秒 × 分辨率倍率
 		out.unit = model.PriceUnitSecond
 		out.usd = m.ModelRatio
-		out.basis = fmt.Sprintf("按秒 $%.4g/秒", m.ModelRatio)
-		if m.VideoPerSecondRatio > 0 {
+		if out.typ == model.TaskTypeVideo && m.ModelPrice > 0 {
+			out.usd = m.ModelPrice
+		}
+		out.basis = fmt.Sprintf("按秒 $%.4g/秒", out.usd)
+		if len(ratios) == 0 && m.VideoPerSecondRatio > 0 {
 			out.usd *= m.VideoPerSecondRatio
 			out.basis += fmt.Sprintf(" × 倍率 %.4g", m.VideoPerSecondRatio)
-		} else if base, key := resolutionBase(m.VideoPerSecondRatios); key != "" {
+		} else if base, key := resolutionBase(ratios); key != "" {
 			out.usd *= base
 			out.basis += fmt.Sprintf(" × %s 倍率 %.4g", key, base)
 		}
@@ -269,12 +357,15 @@ func estimateGatewayCost(m gatewayPricingModel, groupRatio float64) gatewayCost 
 			out.unit = model.PriceUnitSecond
 			out.usd = perToken * est.VideoTokensPerSecond
 			out.basis = fmt.Sprintf("按量 $%.4g/百万 token，按 %.0f token/秒估算（按 seedance 实际扣费校准）", perMillion, est.VideoTokensPerSecond)
-			if base, key := resolutionBase(m.VideoRatios); key != "" && base != 1 {
+			if base, key := resolutionBase(ratios); key != "" && base != 1 {
 				out.usd *= base
 				out.basis += fmt.Sprintf(" × %s 倍率 %.4g", key, base)
 			}
 		case model.TaskTypeImage:
 			out.unit = model.PriceUnitImage
+			if tokens := imageOutputTokens[m.Model]; tokens > 0 {
+				est.ImageTokens = tokens
+			}
 			out.usd = perToken * (est.ImageInputTokens + est.ImageTokens*cr)
 			out.basis = fmt.Sprintf("按量 输入 $%.4g/百万 token、输出 ×%.4g，按每张 %.0f 输出 token 估算", perMillion, cr, est.ImageTokens)
 		case model.TaskTypeAudio:
@@ -287,9 +378,9 @@ func estimateGatewayCost(m gatewayPricingModel, groupRatio float64) gatewayCost 
 			out.basis = fmt.Sprintf("按量 输入 $%.4g/百万 token、输出 ×%.4g，按每次 %.0f 输入 + %.0f 输出 token 估算", perMillion, cr, est.TextInputTokens, est.TextOutputTokens)
 		}
 	}
-	if out.discount > 0 && out.discount < 1 {
+	if out.discount < 1 {
 		out.usd *= out.discount
-		out.basis += fmt.Sprintf("，合作折扣 %.3g", out.discount)
+		out.basis += fmt.Sprintf("，公开折扣 %.3g", out.discount)
 	}
 	if groupRatio > 0 && groupRatio != 1 {
 		out.usd *= groupRatio
@@ -326,54 +417,21 @@ func inferGatewayType(category string, endpoints []string, modelName string) str
 }
 
 // resolutionBase 分辨率倍率表取基准档：优先 720p，否则取最小值；空表返回 (1, "")。
-// resolutionOrder 分辨率排序权重（小在前）；不认识的排最后，按字面排。
-var resolutionOrder = map[string]int{"360P": 1, "480P": 2, "512P": 3, "540P": 4, "720P": 5, "768P": 6, "1080P": 7, "2K": 8, "4K": 9}
-
-// normalizeGatewayResolution 网关分辨率键（"720"/"720p"/"1080P"/"2k"）→ 统一成 "720P" / "2K"；认不出返回空。
-func normalizeGatewayResolution(key string) string {
-	return model.NormalizePriceResolution(key)
+// 档位只从本次实际定价的完整倍率表导出，不拼接已停用的旧表。
+// 折扣后按各档精确单价分别取整。先截断倍率或先取整基准价都会多收积分。
+// 例如基准 ¥0.075、2K ¥0.12 对应 2 分和 3 分，实际积分倍率为 1.5。
+func (m gatewayPricingModel) resolutionPointRatio(basePoints, ratio float64) float64 {
+	if base := ceilPoints(basePoints); m.publicDiscount() < 1 && base > 0 {
+		return float64(ceilPoints(basePoints*ratio)) / float64(base)
+	}
+	return roundTo(ratio, 6)
 }
 
-// gatewayResolutions 视频模型支持的分辨率：网关的分辨率倍率表（video_ratios / video_per_second_ratios）
-// 的键就是可选档位，去重排序后给管理端导入，省去人工录入。
-func gatewayResolutions(taskType string, m gatewayPricingModel) string {
-	if taskType != model.TaskTypeVideo {
-		return ""
+func (m *GatewayModel) setPriceFactors(raw string) {
+	m.PriceFactors = raw
+	if m.Type == model.TaskTypeVideo {
+		m.Resolutions = strings.Join(service.PricedResolutions(&model.ModelPrice{PriceFactors: raw}), ",")
 	}
-	seen := map[string]bool{}
-	list := []string{}
-	for _, ratios := range []map[string]float64{m.VideoPerSecondRatios, m.VideoRatios} {
-		for key := range ratios {
-			v := normalizeGatewayResolution(key)
-			if v == "" || seen[v] {
-				continue
-			}
-			seen[v] = true
-			list = append(list, v)
-		}
-	}
-	// 新表达式模型的分辨率档写在 billing_expr 里，旧倍率表为空时从表达式收集。
-	if len(list) == 0 && strings.TrimSpace(m.BillingExpr) != "" {
-		for _, key := range expressionResolutionKeys(m) {
-			v := normalizeGatewayResolution(key)
-			if v == "" || seen[v] {
-				continue
-			}
-			seen[v] = true
-			list = append(list, v)
-		}
-	}
-	sort.Slice(list, func(i, j int) bool {
-		oi, oj := resolutionOrder[list[i]], resolutionOrder[list[j]]
-		if oi != oj {
-			if oi == 0 || oj == 0 {
-				return oj == 0
-			}
-			return oi < oj
-		}
-		return list[i] < list[j]
-	})
-	return strings.Join(list, ",")
 }
 
 func resolutionBase(mp map[string]float64) (float64, string) {
@@ -418,7 +476,7 @@ func ceilPoints(v float64) int {
 var pricingSampleTime = time.Date(2026, 1, 5, 19, 0, 0, 0, time.UTC)
 
 // expressionPoints 求值网关表达式并折成积分（未取整）。
-// v1 系数为美元/1M，先 ×汇率；v2 已是人民币/1M。再 /0.04、乘合作折扣与分组倍率。
+// v1 系数为美元/1M，先 ×汇率；v2 已是人民币/1M。再 /0.04、乘分组倍率。公开折扣在分档计算后统一应用。
 func expressionPoints(expr string, params billingexpr.TokenParams, request billingexpr.RequestInput, groupRatio float64) (float64, error) {
 	out, _, err := billingexpr.RunExprWithRequestAt(expr, params, request, pricingSampleTime)
 	if err != nil {
@@ -429,7 +487,7 @@ func expressionPoints(expr string, params billingexpr.TokenParams, request billi
 	if version == billingexpr.DefaultExprVersion {
 		rate = setting.GetPricingUsdRate()
 	}
-	factor := rate / pointsPriceCNY * setting.GetPricingPartnerDiscount()
+	factor := rate / pointsPriceCNY
 	if groupRatio > 0 {
 		factor *= groupRatio
 	}
@@ -441,14 +499,15 @@ func expressionPoints(expr string, params billingexpr.TokenParams, request billi
 func buildExpressionPricing(m gatewayPricingModel, groupRatio float64, typ string) (points float64, factors, unit, basis, warn string) {
 	switch typ {
 	case model.TaskTypeImage:
-		return buildImageExpressionPricing(m, groupRatio)
+		points, factors, unit, basis, warn = buildImageExpressionPricing(m, groupRatio)
 	case model.TaskTypeVideo:
-		return buildVideoExpressionPricing(m, groupRatio)
+		points, factors, unit, basis, warn = buildVideoExpressionPricing(m, groupRatio)
 	case model.TaskTypeAudio:
-		return buildAudioExpressionPricing(m, groupRatio)
+		points, factors, unit, basis, warn = buildAudioExpressionPricing(m, groupRatio)
 	default:
-		return buildTextExpressionPricing(m, groupRatio)
+		points, factors, unit, basis, warn = buildTextExpressionPricing(m, groupRatio)
 	}
+	return points * m.publicDiscount(), factors, unit, basis, warn
 }
 
 func buildTextExpressionPricing(m gatewayPricingModel, groupRatio float64) (float64, string, string, string, string) {
@@ -466,6 +525,23 @@ func buildImageExpressionPricing(m gatewayPricingModel, groupRatio float64) (flo
 	baseReq := billingexpr.RequestInput{Video: &billingexpr.VideoInput{
 		ImageCount: 1, OutputImageCount: 1, OutputImageType: "1k", OutputWidth: 1024, OutputHeight: 1024,
 	}}
+	if tokens := imageOutputTokens[m.Model]; tokens > 0 {
+		vars := billingexpr.UsedVars(m.BillingExpr)
+		if vars["img_o"] || vars["c"] {
+			params := billingexpr.TokenParams{P: setting.GetPricingEstimate().ImageInputTokens, ImageCount: 1}
+			if vars["img_o"] {
+				params.ImgO = tokens
+			} else {
+				params.C = tokens
+			}
+			points, err := expressionPoints(m.BillingExpr, params, baseReq, groupRatio)
+			if err != nil || points <= 0 {
+				return 0, "", model.PriceUnitImage, "", "图像 token 报价无法自动换算"
+			}
+			basis := fmt.Sprintf("每张按 %.0f 输入、%.0f 输出 token 估算（中画质 / 1K）", params.P, tokens)
+			return points, "", model.PriceUnitImage, basis, ""
+		}
+	}
 	base, err := expressionPoints(m.BillingExpr, billingexpr.TokenParams{ImageCount: 1}, baseReq, groupRatio)
 	if err != nil || base <= 0 {
 		return 0, "", model.PriceUnitImage, "", "图片表达式无法自动换算"
@@ -497,14 +573,15 @@ func buildImageExpressionPricing(m gatewayPricingModel, groupRatio float64) (flo
 func buildVideoExpressionPricing(m gatewayPricingModel, groupRatio float64) (float64, string, string, string, string) {
 	resKeys := expressionResolutionKeys(m)
 	baseKey := pickBaseResolution(resKeys)
-	eval := func(res string, sec float64, video bool, image bool, audio bool) (float64, error) {
+	eval := func(res string, sec float64, video bool, images int, audio bool) (float64, error) {
 		req := billingexpr.RequestInput{Video: &billingexpr.VideoInput{
-			Seconds: sec, Resolution: res, HasVideoInput: video, HasImageInput: image, HasAudioOutput: audio,
+			Seconds: sec, Resolution: res, HasVideoInput: video, HasImageInput: images > 0, HasAudioOutput: audio,
+			ImageCount: images, InputImageCount: images,
 			ConfiguredResolutionTiers: resKeys,
 		}}
 		return expressionPoints(m.BillingExpr, billingexpr.TokenParams{ImageCount: 1}, req, groupRatio)
 	}
-	base, err := eval(baseKey, 1, false, false, false)
+	base, err := eval(baseKey, 1, false, 0, false)
 	if err != nil || base <= 0 {
 		return 0, "", model.PriceUnitSecond, "", "视频表达式无法自动换算"
 	}
@@ -512,39 +589,79 @@ func buildVideoExpressionPricing(m gatewayPricingModel, groupRatio float64) (flo
 	if len(resKeys) > 0 {
 		doc.Resolution = map[string]float64{}
 		for _, key := range resKeys {
-			p, err := eval(key, 1, false, false, false)
-			if err != nil || p <= 0 {
-				continue
+			p, err := eval(key, 1, false, 0, false)
+			if err != nil || p <= 0 || math.IsNaN(p) || math.IsInf(p, 0) {
+				return 0, "", model.PriceUnitSecond, "", key + " 无法自动换算价格"
 			}
 			rel := p / base
 			if math.Abs(rel-1) < 1e-6 {
 				rel = 1
 			}
-			doc.Resolution[model.NormalizePriceResolution(key)] = roundTo(rel, 6)
-		}
-		if !ratioMapMatters(doc.Resolution) {
-			doc.Resolution = nil
+			doc.Resolution[model.NormalizePriceResolution(key)] = m.resolutionPointRatio(base*m.publicDiscount(), rel)
 		}
 	}
-	// 参考视频倍率（可能含 1+N/秒 项）：与同秒数无输入基准相除，再用 5s/10s 两点分离常量与时长项。
-	base5, e5 := eval(baseKey, 5, false, false, false)
-	base10, e10 := eval(baseKey, 10, false, false, false)
-	if e5 == nil && e10 == nil && base5 > 0 && base10 > 0 {
-		if r5, err := eval(baseKey, 5, true, false, false); err == nil && r5 > 0 {
-			if r10, err := eval(baseKey, 10, true, false, false); err == nil && r10 > 0 {
-				scalar, add := splitDurationFactor(r5/base5, r10/base10)
-				if scalar > 0 && math.Abs(scalar-1) >= 1e-6 {
-					doc.VideoInputRatio = roundTo(scalar, 6)
-				}
-				if add > 0 {
-					doc.VideoInputAddSeconds = roundTo(add, 6)
-				}
-			}
+	// 参考视频可以逐档定价。取同一档的 5s/10s 两组价格，分离固定倍率和附加秒数。
+	if strings.Contains(m.BillingExpr, "has_video_input") {
+		tiers := resKeys
+		if len(tiers) == 0 {
+			tiers = []string{baseKey}
 		}
+		input := map[string]float64{}
+		var first float64
+		same := true
+		for i, key := range tiers {
+			b5, e1 := eval(key, 5, false, 0, false)
+			b10, e2 := eval(key, 10, false, 0, false)
+			v5, e3 := eval(key, 5, true, 0, false)
+			v10, e4 := eval(key, 10, true, 0, false)
+			if e1 != nil || e2 != nil || e3 != nil || e4 != nil || b5 <= 0 || b10 <= 0 || v5 <= 0 || v10 <= 0 {
+				return 0, "", model.PriceUnitSecond, "", key + " 参考视频价格无法自动换算"
+			}
+			scalar, add := splitDurationFactor(v5/b5, v10/b10)
+			scalar, add = roundTo(scalar, 6), roundTo(add, 6)
+			if scalar <= 0 || add < 0 || i > 0 && math.Abs(add-doc.VideoInputAddSeconds) > 1e-6 {
+				return 0, "", model.PriceUnitSecond, "", "参考视频附加时长无法统一换算，请手动配置"
+			}
+			if i == 0 {
+				first, doc.VideoInputAddSeconds = scalar, add
+			}
+			input[key] = scalar
+			same = same && scalar == first
+		}
+		if !same {
+			doc.VideoInput = input
+		} else if first != 1 {
+			doc.VideoInputRatio = first
+		}
+	}
+	if wanBillsReferenceSeconds(m.Model) && doc.VideoInput == nil && doc.VideoInputRatio == 0 && doc.VideoInputAddSeconds == 0 {
+		doc.VideoInputBillSeconds = true
+	}
+	base5, e5 := eval(baseKey, 5, false, 0, false)
+	base10, e10 := eval(baseKey, 10, false, 0, false)
+	if e5 == nil && e10 == nil && base5 > 0 && base10 > 0 {
 		// 参考图倍率。
-		if r5, err := eval(baseKey, 5, false, true, false); err == nil && r5 > 0 {
-			if r10, err := eval(baseKey, 10, false, true, false); err == nil && r10 > 0 {
+		if r5, err := eval(baseKey, 5, false, 1, false); err == nil && r5 > 0 {
+			if r10, err := eval(baseKey, 10, false, 1, false); err == nil && r10 > 0 {
 				scalar, add := splitDurationFactor(r5/base5, r10/base10)
+				// 用两张图和两种时长区分固定按张附加费与按秒倍率。
+				extra := r5 - base5
+				if extra > 0 && math.Abs(r10-base10-extra) < 1e-6 {
+					two, err := eval(baseKey, 5, false, 2, false)
+					if err == nil && math.Abs(two-base5-2*extra) < 1e-6 {
+						discount := m.publicDiscount()
+						if unit := ceilPoints(base * discount); unit > 0 {
+							doc.ImageInputRatio = extra * discount / float64(unit)
+							scalar, add = 1, 0
+						}
+					}
+				}
+				// 有些表达式只在没有参考视频时才进入图片分支。
+				if math.Abs(extra) > 1e-6 && strings.Contains(m.BillingExpr, "has_video_input") {
+					video, ev := eval(baseKey, 5, true, 0, false)
+					mixed, em := eval(baseKey, 5, true, 1, false)
+					doc.ReferenceImageWithoutVideo = ev == nil && em == nil && math.Abs(mixed-video) < 1e-6
+				}
 				if scalar > 0 && math.Abs(scalar-1) >= 1e-6 {
 					doc.ReferenceImageRatio = roundTo(scalar, 6)
 				}
@@ -554,7 +671,7 @@ func buildVideoExpressionPricing(m gatewayPricingModel, groupRatio float64) (flo
 			}
 		}
 		// 输出音频倍率。
-		if a, err := eval(baseKey, 5, false, false, true); err == nil && a > 0 && math.Abs(a/base5-1) >= 1e-6 {
+		if a, err := eval(baseKey, 5, false, 0, true); err == nil && a > 0 && math.Abs(a/base5-1) >= 1e-6 {
 			doc.AudioOutputRatio = roundTo(a/base5, 6)
 		}
 	}
@@ -598,23 +715,57 @@ func splitDurationFactor(r5, r10 float64) (scalar, add float64) {
 	return R, RA / R
 }
 
-// expressionResolutionKeys 从表达式里收集分辨率档位（去重、排序）。
+// 只收集无输入时的输出档。参考视频等分支可能有自己的分辨率表。
+// 价格统一交给 billingexpr 求值，兼容 resolution_ratio 和直接写单价的条件式。
 func expressionResolutionKeys(m gatewayPricingModel) []string {
-	res, _, _, _ := parseBillingVideoFactors(m.BillingExpr)
-	keys := make([]string, 0, len(res))
-	for k := range res {
-		keys = append(keys, k)
+	_, body := billingexpr.ParseExprVersion(m.BillingExpr)
+	tree, err := parser.Parse(body)
+	if err != nil {
+		return nil
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		oi, oj := resolutionOrder[keys[i]], resolutionOrder[keys[j]]
-		if oi != oj {
-			if oi == 0 || oj == 0 {
-				return oj == 0
+	seen := map[string]bool{}
+	var keys []string
+	var visit func(ast.Node)
+	visit = func(node ast.Node) {
+		switch n := node.(type) {
+		case *ast.ConditionalNode:
+			if call, ok := n.Cond.(*ast.CallNode); ok {
+				if id, ok := call.Callee.(*ast.IdentifierNode); ok {
+					switch id.Value {
+					case "has_video_input", "has_image_input", "has_audio_input", "has_audio_output":
+						visit(n.Exp2)
+						return
+					}
+				}
 			}
-			return oi < oj
+			visit(n.Cond)
+			visit(n.Exp1)
+			visit(n.Exp2)
+		case *ast.BinaryNode:
+			visit(n.Left)
+			visit(n.Right)
+		case *ast.UnaryNode:
+			visit(n.Node)
+		case *ast.BuiltinNode:
+			for _, arg := range n.Arguments {
+				visit(arg)
+			}
+		case *ast.CallNode:
+			if id, ok := n.Callee.(*ast.IdentifierNode); ok && id.Value == "resolution" && len(n.Arguments) == 1 {
+				if tier, ok := n.Arguments[0].(*ast.StringNode); ok {
+					if k := model.NormalizePriceResolution(tier.Value); k != "" && !seen[k] {
+						seen[k] = true
+						keys = append(keys, k)
+					}
+				}
+			}
+			for _, arg := range n.Arguments {
+				visit(arg)
+			}
 		}
-		return keys[i] < keys[j]
-	})
+	}
+	visit(tree.Node)
+	service.SortVideoResolutions(keys)
 	return keys
 }
 

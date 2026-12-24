@@ -55,6 +55,23 @@ func TestPlaybackSourceAndProfiles(t *testing.T) {
 	}
 }
 
+func TestPlaybackIMSCacheHint(t *testing.T) {
+	const key = "playback/v1/a/1/720p/index.m3u8"
+	const list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ALLOW-CACHE:%s\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:3.000000,\nindex-00001.ts\n#EXT-X-ENDLIST\n"
+	for _, hint := range []string{"YES", "NO", "YES:extra", "YES\n#EXT-X-KEY:URI=x"} {
+		segments, total, err := parsePlaybackList(&OSSStorage{}, key, []byte(fmt.Sprintf(list, hint)))
+		if hint != "YES" && hint != "NO" {
+			if err == nil {
+				t.Fatalf("accepted unexpected tag %q", hint)
+			}
+			continue
+		}
+		if err != nil || len(segments) != 1 || total != 3 || segments[0].key != "playback/v1/a/1/720p/index-00001.ts" {
+			t.Fatalf("IMS cache hint %q: %v %v", hint, segments, err)
+		}
+	}
+}
+
 func TestPlaybackListRejectsUnsafeOrIncompleteMedia(t *testing.T) {
 	s := &OSSStorage{BaseUrl: "https://media.example", Prefix: "a"}
 	head := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n"
@@ -152,8 +169,8 @@ func TestPlaybackEndToEnd(t *testing.T) {
 		t.Fatalf("missing segment %v", err)
 	}
 	t.Run("decode_and_publish", func(t *testing.T) {
-		if !FFmpegAvailable() {
-			t.Skip("requires ffmpeg for TS decode")
+		if !FFmpegAvailable() || !FFprobeAvailable() {
+			t.Skip("requires ffmpeg and ffprobe for TS checks")
 		}
 		data, err := exec.CommandContext(ctx, FFmpegBin(), "-loglevel", "error", "-f", "lavfi", "-i", "color=size=640x360:rate=24:duration=1", "-c:v", "libx264", "-threads", "1", "-f", "mpegts", "pipe:1").Output()
 		if err != nil {
@@ -163,6 +180,10 @@ func TestPlaybackEndToEnd(t *testing.T) {
 		objects["720p/0.ts"] = data
 		objects["720p/1.ts"] = data
 		mu.Unlock()
+		segments := []playbackSegment{{key: "playback/v1/abc/1/720p/0.ts"}}
+		if err := checkPlaybackSegments(ctx, store, segments, IMSOutput{Width: 360, Height: 640}); !errors.Is(err, errPlaybackOutput) {
+			t.Fatal("accepted landscape frames for a portrait rendition")
+		}
 		if err := step(); err != nil {
 			t.Fatal(err)
 		}

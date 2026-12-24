@@ -138,3 +138,15 @@ func TestBuildModelDetailViewDegraded(t *testing.T) {
 		}
 	}
 }
+
+func TestModelDetailVideoOptions(t *testing.T) {
+	price := &model.ModelPrice{Type: "video", Model: "any-model", Resolutions: "480P,768P", Durations: "5,10", PriceFactors: `{"resolution":{"480P":1,"768P":1.5}}`}
+	detail := &providers.GatewayModelDetail{Params: json.RawMessage(`{"video":{"input":["video"],"properties":{"resolution":{"default":"2K","enum":["2K","768P"]},"duration":{"enum":[-1,5,10,15]},"input_references":{"items":{"properties":{"role":{"enum":["reference_video"]}}}}}}}`)}
+	view := buildModelDetailView(service.ModelInfo{Type: "video", Model: price.Model}, price, detail)
+	raw := viewJSON(t, view)
+	for _, want := range []string{`"default_resolution":"480P"`, `"resolutions":["480P","768P"]`, `"durations":[5,10]`, `"smart_duration_seconds":10`, `"abilities":["video_reference"]`} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("missing %s: %s", want, raw)
+		}
+	}
+}

@@ -134,8 +134,9 @@ func (out IMSOutput) transcodeConfig() (map[string]any, error) {
 	params := map[string]any{
 		"Container": map[string]string{"Format": format},
 		"Video": map[string]string{
-			"Codec": "H.264", "PixFmt": "yuv420p", "LongShortMode": "false",
-			"Width": strconv.Itoa(out.Width), "Height": strconv.Itoa(out.Height), "Bitrate": strconv.Itoa(out.Bitrate),
+			// IMS 长短边模式按输入方向还原宽高，避免竖屏被压成横向编码再靠像素比例拉伸。
+			"Codec": "H.264", "PixFmt": "yuv420p", "LongShortMode": "true",
+			"Width": strconv.Itoa(max(out.Width, out.Height)), "Height": strconv.Itoa(min(out.Width, out.Height)), "Bitrate": strconv.Itoa(out.Bitrate),
 		},
 		// 输入分辨率或码率较低则沿用输入值。不要开启会导致任务失败的 *Fail 开关。
 		"TransConfig": map[string]string{"IsCheckReso": "true", "IsCheckVideoBitrate": "true", "AdjDarMethod": "rescale"},

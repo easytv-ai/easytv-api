@@ -13,18 +13,58 @@ import (
 // video_input_add_seconds > 0 时，参考视频倍率是 (1 + 该值/秒数) × video_input[分辨率]，对应网关表达式 1 + N/seconds。
 // video_input_bill_seconds 为真时，参考视频不另乘倍率：计费秒数 = 输出秒数 + 参考视频秒数，单价仍按输出分辨率。万相 3.0 走这条。
 type PriceFactorTable struct {
-	Manual                   bool               `json:"manual,omitempty"` // 手动分档不随网关自动刷新
-	Resolution               map[string]float64 `json:"resolution,omitempty"`
-	VideoInput               map[string]float64 `json:"video_input,omitempty"`
-	VideoInputRatio          float64            `json:"video_input_ratio,omitempty"`
-	VideoInputAddSeconds     float64            `json:"video_input_add_seconds,omitempty"`
-	VideoInputBillSeconds    bool               `json:"video_input_bill_seconds,omitempty"`
-	ReferenceImageRatio      float64            `json:"reference_image_ratio,omitempty"`
-	ReferenceImageAddSeconds float64            `json:"reference_image_add_seconds,omitempty"`
-	AudioOutputRatio         float64            `json:"audio_output_ratio,omitempty"`
-	ImageInputRatio          float64            `json:"image_input_ratio,omitempty"`
-	ImageQuality             map[string]float64 `json:"image_quality,omitempty"`
-	ImageOutputTier          map[string]float64 `json:"image_output_tier,omitempty"`
+	Manual                     bool               `json:"manual,omitempty"` // 手动分档不随网关自动刷新
+	Resolution                 map[string]float64 `json:"resolution,omitempty"`
+	VideoInput                 map[string]float64 `json:"video_input,omitempty"`
+	VideoInputRatio            float64            `json:"video_input_ratio,omitempty"`
+	VideoInputAddSeconds       float64            `json:"video_input_add_seconds,omitempty"`
+	VideoInputBillSeconds      bool               `json:"video_input_bill_seconds,omitempty"`
+	ReferenceImageRatio        float64            `json:"reference_image_ratio,omitempty"`
+	ReferenceImageAddSeconds   float64            `json:"reference_image_add_seconds,omitempty"`
+	ReferenceImageWithoutVideo bool               `json:"reference_image_without_video,omitempty"`
+	AudioOutputRatio           float64            `json:"audio_output_ratio,omitempty"`
+	ImageInputRatio            float64            `json:"image_input_ratio,omitempty"`
+	ImageQuality               map[string]float64 `json:"image_quality,omitempty"`
+	ImageOutputTier            map[string]float64 `json:"image_output_tier,omitempty"`
+}
+
+func ValidPriceFactors(raw string) bool {
+	if len(raw) > 8192 || !strings.HasPrefix(raw, "{") || !json.Valid([]byte(raw)) {
+		return false
+	}
+	var f PriceFactorTable
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&f) != nil {
+		return false
+	}
+	for _, v := range []float64{f.ImageInputRatio, f.VideoInputRatio, f.VideoInputAddSeconds, f.ReferenceImageRatio, f.ReferenceImageAddSeconds, f.AudioOutputRatio} {
+		if v < 0 || v > 1000 {
+			return false
+		}
+	}
+	for name, tiers := range map[string]map[string]float64{"quality": f.ImageQuality, "size": f.ImageOutputTier, "resolution": f.Resolution, "input": f.VideoInput} {
+		for k, v := range tiers {
+			if k == "" || v <= 0 || v > 1000 {
+				return false
+			}
+			switch name {
+			case "quality":
+				if ImageQualityForTask(k, "") != k {
+					return false
+				}
+			case "size":
+				if NormalizePriceImageTier(k, 0, 0) != k {
+					return false
+				}
+			default:
+				if NormalizePriceResolution(k) != k {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // ParsePriceFactors 解析定价上的倍率表；没有有效倍率时返回 nil。
@@ -55,13 +95,13 @@ func HasManualFactors(raw string) bool {
 // seconds 用本次输出秒数；不足 1 秒且表达式含 1+N/秒 时按 5 秒，和按秒计费的缺省时长一致。
 // inputSeconds 是参考视频的秒数。video_input_bill_seconds 时计费秒数 = 输出 + 参考，单价仍按输出分辨率。
 func (p *ModelPrice) ChargeFactor(resolution string, seconds int, hasVideoInput bool, inputSeconds int) float64 {
-	return p.ChargeFactorForTask(resolution, seconds, hasVideoInput, inputSeconds, false, false)
+	return p.ChargeFactorForTask(resolution, seconds, hasVideoInput, inputSeconds, 0, false)
 }
 
 // ChargeFactorForTask 视频任务的完整倍率：分辨率、参考视频、参考图与输出音频。
-func (p *ModelPrice) ChargeFactorForTask(resolution string, seconds int, hasVideoInput bool, inputSeconds int, hasImageInput bool, hasAudioOutput bool) float64 {
+func (p *ModelPrice) ChargeFactorForTask(resolution string, seconds int, hasVideoInput bool, inputSeconds, images int, hasAudioOutput bool) float64 {
 	table := p.ParsePriceFactors()
-	if table == nil && !hasVideoInput && !hasImageInput && !hasAudioOutput {
+	if table == nil && !hasVideoInput && images == 0 && !hasAudioOutput {
 		return 1
 	}
 	mult := 1.0
@@ -81,8 +121,12 @@ func (p *ModelPrice) ChargeFactorForTask(resolution string, seconds int, hasVide
 			mult *= videoInputFactor(table, key, seconds)
 		}
 	}
-	if hasImageInput && table != nil {
+	if images > 0 && table != nil && !(hasVideoInput && table.ReferenceImageWithoutVideo) {
 		mult *= referenceImageFactor(table, seconds)
+		// 固定的按张附加费与视频分辨率、输出时长无关。
+		if seconds > 0 && table.ImageInputRatio > 0 {
+			mult += table.ImageInputRatio * float64(images) / float64(seconds)
+		}
 	}
 	if hasAudioOutput && table != nil && table.AudioOutputRatio > 0 {
 		mult *= table.AudioOutputRatio

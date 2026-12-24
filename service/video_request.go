@@ -37,6 +37,7 @@ type VideoRequestSpec struct {
 	Durations                []int
 	MinDuration, MaxDuration float64
 	Resolutions, Ratios      []string
+	DefaultResolution        string
 	CombinedLimit            float64
 	NoVideo                  bool
 }
@@ -86,18 +87,34 @@ func ResolveTaskInputAsset(task *model.GenerationTask, assetId int) (*model.Asse
 	return a, nil
 }
 
-func checkVideoRequest(task *model.GenerationTask, hasPendingInputs bool) error {
-	if task.Type != model.TaskTypeVideo || VideoRequestSpecOf == nil {
+func checkVideoRequest(task *model.GenerationTask, hasPendingInputs bool, price *model.ModelPrice) error {
+	if task.Type != model.TaskTypeVideo {
 		return nil
 	}
-	spec := VideoRequestSpecOf(task.Model)
-	if spec == nil {
-		return nil
+	var spec VideoRequestSpec
+	if VideoRequestSpecOf != nil {
+		if declared := VideoRequestSpecOf(task.Model); declared != nil {
+			spec = *declared
+		}
 	}
+	options := ResolveVideoOptions(price, &spec)
+	spec.Resolutions = options.Resolutions
 	var inputs []BatchInput
 	_ = json.Unmarshal([]byte(task.Inputs), &inputs)
 	var params map[string]any
 	_ = json.Unmarshal([]byte(task.Params), &params)
+	// 显式发出报价用的默认档，避免网关在缺省时选到另一个计费档。
+	if options.DefaultResolution != "" && paramString(params, "resolution") == "" && paramString(params, "size") == "" {
+		if params == nil {
+			params = map[string]any{}
+		}
+		params["resolution"] = options.DefaultResolution
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		task.Params = string(raw)
+	}
 	return spec.check(task.Model, params, inputs, hasPendingInputs, func(id int) (*model.Asset, error) {
 		return ResolveTaskInputAsset(task, id)
 	})
@@ -105,8 +122,7 @@ func checkVideoRequest(task *model.GenerationTask, hasPendingInputs bool) error 
 
 func (s *VideoRequestSpec) check(name string, params map[string]any, inputs []BatchInput, hasPendingInputs bool, assetOf func(int) (*model.Asset, error)) error {
 	seconds := paramInt(params, "duration", 0)
-	if seconds > 0 && ((len(s.Durations) > 0 && !slices.Contains(s.Durations, seconds)) ||
-		float64(seconds) < s.MinDuration || (s.MaxDuration > 0 && float64(seconds) > s.MaxDuration)) {
+	if seconds > 0 && !s.durationAllowed(seconds) {
 		return fmt.Errorf("模型 %s 不支持输出 %d 秒，请调整生成时长", name, seconds)
 	}
 	ratio := paramString(params, "aspect_ratio")

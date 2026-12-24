@@ -42,6 +42,9 @@ func parsePlaybackList(s *OSSStorage, key string, data []byte) ([]playbackSegmen
 	for _, raw := range lines[1 : len(lines)-1] {
 		line := strings.TrimSpace(raw)
 		switch {
+		// IMS 的 HLS v3 清单可能带有旧版缓存提示，重建播放清单时无需保留。
+		case line == "#EXT-X-ALLOW-CACHE:YES", line == "#EXT-X-ALLOW-CACHE:NO":
+			continue
 		case line == "", strings.HasPrefix(line, "#EXT-X-VERSION:"), strings.HasPrefix(line, "#EXT-X-TARGETDURATION:"), strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"), line == "#EXT-X-INDEPENDENT-SEGMENTS", line == "#EXT-X-PLAYLIST-TYPE:VOD":
 			continue
 		case strings.HasPrefix(line, "#EXTINF:"):
@@ -159,7 +162,7 @@ func putPlaybackList(ctx context.Context, s *OSSStorage, key string, body []byte
 	return errPlaybackOutput
 }
 
-func checkPlaybackSegments(ctx context.Context, s *OSSStorage, segments []playbackSegment) error {
+func checkPlaybackSegments(ctx context.Context, s *OSSStorage, segments []playbackSegment, expected IMSOutput) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// 有界并发，分片数不决定协程数。每个下标仅由一个协程写入。
@@ -190,6 +193,17 @@ func checkPlaybackSegments(ctx context.Context, s *OSSStorage, segments []playba
 		data, err := playbackRead(ctx, s, seg.key, 8<<20)
 		if err != nil {
 			return err
+		}
+		// 只看显示比例无法区分非方形像素拉伸与真实高清码流。复用首尾分片，不额外回源。
+		probe := exec.CommandContext(ctx, FFprobeBin(), "-v", "error", "-protocol_whitelist", "pipe", "-f", "mpegts",
+			"-select_streams", "v:0", "-show_entries", "stream=codec_type,width,height", "-of", "json", "pipe:0")
+		probe.Stdin = bytes.NewReader(data)
+		info, err := probe.Output()
+		if err != nil {
+			return errPlaybackOutput
+		}
+		if _, w, h, _ := parseMediaInfo(info); w != expected.Width || h != expected.Height {
+			return errPlaybackOutput
 		}
 		cmd := exec.CommandContext(ctx, FFmpegBin(), "-v", "error", "-nostdin", "-threads", "1", "-protocol_whitelist", "pipe",
 			"-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=2:2", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
@@ -244,7 +258,7 @@ func verifyPlayback(ctx context.Context, s *OSSStorage, j *model.PlaybackJob, ou
 			return errPlaybackOutput
 		}
 		duration = total
-		if err := checkPlaybackSegments(ctx, s, segments); err != nil {
+		if err := checkPlaybackSegments(ctx, s, segments, out); err != nil {
 			return err
 		}
 		inventory[out.Key] = int64(len(raw))

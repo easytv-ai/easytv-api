@@ -26,12 +26,11 @@ func gatewayConfigView() gin.H {
 			"user_id":          setting.GetGatewayUserId(),
 		},
 		"pricing": gin.H{
-			"markup_rate":      setting.GetPricingMarkupRate(),
-			"points_rate":      setting.GetPricingPointsRate(),
-			"usd_rate":         setting.GetPricingUsdRate(),
-			"partner_discount": setting.GetPricingPartnerDiscount(),
-			"path":             setting.GetGatewayPricingPath(),
-			"base_url":         setting.GetGatewayPricingBaseUrl(),
+			"markup_rate": setting.GetPricingMarkupRate(),
+			"points_rate": setting.GetPricingPointsRate(),
+			"usd_rate":    setting.GetPricingUsdRate(),
+			"path":        setting.GetGatewayPricingPath(),
+			"base_url":    setting.GetGatewayPricingBaseUrl(),
 		},
 		"upload_base_url": setting.GetUploadBaseUrl(),
 		"cover":           service.CoverCapabilities(),
@@ -60,12 +59,11 @@ func AdminUpdateGatewayConfig(c *gin.Context) {
 		AccessToken *string `json:"access_token"`
 		UserId      *string `json:"user_id"`
 
-		MarkupRate      *float64 `json:"markup_rate"`
-		PointsRate      *float64 `json:"points_rate"`
-		UsdRate         *float64 `json:"usd_rate"`
-		PartnerDiscount *float64 `json:"partner_discount"`
-		PricingPath     *string  `json:"pricing_path"`
-		PricingBaseUrl  *string  `json:"pricing_base_url"`
+		MarkupRate     *float64 `json:"markup_rate"`
+		PointsRate     *float64 `json:"points_rate"`
+		UsdRate        *float64 `json:"usd_rate"`
+		PricingPath    *string  `json:"pricing_path"`
+		PricingBaseUrl *string  `json:"pricing_base_url"`
 
 		UploadBaseUrl *string `json:"upload_base_url"`
 
@@ -150,16 +148,6 @@ func AdminUpdateGatewayConfig(c *gin.Context) {
 			return
 		}
 		if err := model.UpdateSetting(setting.EasyAIPricingUsdRate, strconv.FormatFloat(*payload.UsdRate, 'f', -1, 64)); err != nil {
-			common.ApiErrorMsg(c, "保存失败")
-			return
-		}
-	}
-	if payload.PartnerDiscount != nil {
-		if *payload.PartnerDiscount <= 0 || *payload.PartnerDiscount > 1 {
-			common.ApiErrorMsg(c, "合作折扣必须在 0 到 1 之间")
-			return
-		}
-		if err := model.UpdateSetting(setting.EasyAIPricingPartnerDiscount, strconv.FormatFloat(*payload.PartnerDiscount, 'f', -1, 64)); err != nil {
 			common.ApiErrorMsg(c, "保存失败")
 			return
 		}
@@ -295,7 +283,7 @@ func AdminImportGatewayModels(c *gin.Context) {
 			continue
 		}
 		factors := strings.TrimSpace(m.PriceFactors)
-		if factors != "" && !validPriceFactors(factors) {
+		if factors != "" && !model.ValidPriceFactors(factors) {
 			skipped++
 			skippedModels = append(skippedModels, name)
 			continue
@@ -343,6 +331,21 @@ func AdminImportGatewayModels(c *gin.Context) {
 					fields["price_factors"] = factors
 				}
 			}
+			// 校验最终写入的组合，包含本次导入保留的旧档位和旧倍率。
+			if taskType == model.TaskTypeVideo {
+				res, table := old.Resolutions, old.PriceFactors
+				if value, ok := fields["resolutions"].(string); ok {
+					res = value
+				}
+				if value, ok := fields["price_factors"].(string); ok {
+					table = value
+				}
+				if !providers.ResolutionsPriced(&model.ModelPrice{PriceFactors: table}, res) {
+					skipped++
+					skippedModels = append(skippedModels, name)
+					continue
+				}
+			}
 			if len(fields) > 0 {
 				if err := model.UpdateGatewayPriceFields(old, fields); err != nil {
 					common.SysError(fmt.Sprintf("update model price failed: %s: %v", name, err))
@@ -371,9 +374,15 @@ func AdminImportGatewayModels(c *gin.Context) {
 			Label:               model.PrettyModelName(name),
 			Unit:                unit,
 			PointsPerUnit:       points,
+			AutoPrice:           new(true),
 			MemberPointsPerUnit: member,
 			Resolutions:         model.NormalizeResolutions(m.Resolutions),
 			PriceFactors:        factors,
+		}
+		if p.Type == model.TaskTypeVideo && !providers.ResolutionsPriced(p, p.Resolutions) {
+			skipped++
+			skippedModels = append(skippedModels, name)
+			continue
 		}
 		withPromo := autoPromo && service.ApplyNewModelPromo(p)
 		if err := p.Insert(); err != nil {

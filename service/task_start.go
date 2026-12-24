@@ -76,7 +76,7 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 	// sora 系要求首帧图与输出尺寸完全一致，提交前裁一张同尺寸的副本
 	task.Inputs = FitTaskFirstFrame(task.UserId, price, task.Inputs, task.Params)
 	// 用实际提交的首尾帧校验，抽帧和尺寸适配都可能改变输入。
-	if err := checkVideoRequest(task, false); err != nil {
+	if err := checkVideoRequest(task, false, price); err != nil {
 		return nil, err
 	}
 	if err := task.Insert(); err != nil {

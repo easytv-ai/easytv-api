@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -242,28 +243,85 @@ func EstimatePlan(userId, teamId int, plan *model.Plan, m BuildModels) PlanEstim
 	m.fill()
 	isMember := IsMemberForPricing(userId, teamId)
 	est := PlanEstimate{ImageModel: m.Image, VideoModel: m.Video, AudioModel: m.Audio}
-	imgUnit := 0
-	if m.Image != "" {
-		imgUnit, _, _ = EstimateTaskPoints(model.TaskTypeImage, m.Image, `{"count":1}`, isMember)
-	}
-	est.Characters = imgUnit * len(plan.Characters)
-	est.ShotsImage = imgUnit * len(plan.Shots)
-	if m.Video != "" {
-		for _, s := range plan.Shots {
-			p, _, _ := EstimateTaskPoints(model.TaskTypeVideo, m.Video, fmt.Sprintf(`{"duration":%d,"count":1}`, s.Seconds), isMember)
-			est.ShotsVideo += p
+	get := func(name, kind string) *model.ModelPrice {
+		if name == "" {
+			return nil
 		}
-	}
-	if m.Audio != "" {
-		unit, _, _ := EstimateTaskPoints(model.TaskTypeAudio, m.Audio, "{}", isMember)
-		for _, s := range plan.Shots {
-			if s.Line != "" {
-				est.Voice += unit
-			}
+		p, err := model.GetModelPrice(name)
+		if err != nil || p.Type != kind {
+			return nil
 		}
+		return p
 	}
+	estimatePlanLayers(&est, plan, get(m.Image, model.TaskTypeImage), get(m.Video, model.TaskTypeVideo), get(m.Audio, model.TaskTypeAudio), isMember)
 	est.Total = est.Characters + est.ShotsImage + est.ShotsVideo + est.Voice
 	return est
+}
+
+// 按创作向导的默认提交参数估算：2K 标准画质、最多四张角色图、分镜作首帧。
+func estimatePlanLayers(est *PlanEstimate, plan *model.Plan, image, video, audio *model.ModelPrice, member bool) {
+	const imageParams = `{"quality":"std","clarity":"2K"}`
+	if image != nil {
+		unit, _, _ := estimateAtPrice(image, imageParams, "", member)
+		est.Characters = unit * len(plan.Characters)
+		for _, shot := range plan.Shots {
+			seen := map[string]bool{}
+			var refs []BatchInput
+			for _, key := range shot.Characters {
+				if !seen[key] && plan.CharacterByKey(key) != nil {
+					seen[key] = true
+					refs = append(refs, BatchInput{Role: "character"})
+					if len(refs) == 4 {
+						break
+					}
+				}
+			}
+			inputs, _ := json.Marshal(refs)
+			points, _, _ := estimateAtPrice(image, imageParams, string(inputs), member)
+			est.ShotsImage += points
+		}
+	}
+	if video != nil {
+		opts := currentVideoOptions(video)
+		res := "720P"
+		if len(opts.Resolutions) > 0 && !slices.Contains(opts.Resolutions, res) {
+			res = opts.DefaultResolution
+		}
+		durations := opts.Durations
+		if len(durations) == 0 {
+			durations = []int{5, 10, 15}
+		}
+		sort.Ints(durations)
+		for _, shot := range plan.Shots {
+			seconds := shot.Seconds
+			if seconds <= 0 {
+				seconds = 5
+			}
+			index := min(sort.SearchInts(durations, seconds), len(durations)-1)
+			params, _ := json.Marshal(map[string]any{"resolution": res, "duration": durations[index], "audio": video.HasAbility(model.AbilityNativeAudio)})
+			points, _, _ := estimateAtPrice(video, string(params), `[{"role":"first_frame"}]`, member)
+			est.ShotsVideo += points
+		}
+	}
+	if audio != nil {
+		for _, shot := range plan.Shots {
+			var segments []map[string]string
+			for _, line := range shot.Dialogue {
+				if strings.TrimSpace(line.Text) != "" {
+					segments = append(segments, map[string]string{"text": line.Text})
+				}
+			}
+			if len(segments) == 0 && strings.TrimSpace(shot.Line) != "" {
+				segments = append(segments, map[string]string{"text": shot.Line})
+			}
+			if len(segments) == 0 {
+				continue
+			}
+			params, _ := json.Marshal(map[string]any{"segments": segments})
+			points, _, _ := estimateAtPrice(audio, string(params), "", member)
+			est.Voice += points
+		}
+	}
 }
 
 // 画布节点尺寸与布局（与前端 CANVAS_STAGE_SIZE 一致）

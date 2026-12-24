@@ -38,9 +38,6 @@ const (
 	EasyAPIGatewayUserId = "EasyAPIGatewayUserId"
 	// EasyAIPricingUsdRate 人民币 / 美元汇率（网关报价为美元），默认 7.3。
 	EasyAIPricingUsdRate = "EasyAIPricingUsdRate"
-	// EasyAIPricingPartnerDiscount 网关对本令牌的合作折扣（token 日志 partner_discount），默认 1 不打折。
-	// 2026-09-10 对照 token.easyapi.com 实际扣费：只有该折扣生效，/pricing 里的 model_discount（平台折扣）不计入账单。
-	EasyAIPricingPartnerDiscount = "EasyAIPricingPartnerDiscount"
 
 	// 按量计费模型折算成 次 / 张 / 秒 时的假设用量（token），缺省值按 2026-09-10 真实扣费校准，运营可按统计调整。
 	EasyAIPricingTextInputTokens      = "EasyAIPricingTextInputTokens"      // 默认 500
@@ -77,15 +74,6 @@ func GetPricingEstimate() PricingEstimate {
 // GetPricingUsdRate 人民币 / 美元汇率，非法时回退默认 7.3。
 func GetPricingUsdRate() float64 {
 	return getFloatSetting(EasyAIPricingUsdRate, 7.3)
-}
-
-// GetPricingPartnerDiscount 合作折扣 (0,1]，非法或大于 1 时按 1。
-func GetPricingPartnerDiscount() float64 {
-	v := getFloatSetting(EasyAIPricingPartnerDiscount, 1)
-	if v > 1 {
-		return 1
-	}
-	return v
 }
 
 // GetGatewayBaseUrl 网关地址（setting 优先，回退 env）。

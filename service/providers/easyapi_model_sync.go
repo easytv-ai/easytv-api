@@ -24,7 +24,7 @@ import (
 // 这些正好对应 model_price 上运营手填的 durations / resolutions / abilities。
 // 这里把它们翻译过来；网关没给的字段保持原样，运营手填的值默认不覆盖（force 才覆盖）。
 
-// 时长按 min~max 范围给出时最多展开多少档；再多说明是连续值，前端按输入框处理更合适，且 durations 列只有 60 字符
+// 时长按 min~max 范围给出时最多同步多少档；更宽的连续范围在运行时解析。
 const gatewaySyncMaxDurationTiers = 16
 
 // GatewaySyncFields 从网关参数表翻译出的字段；nil / 空表示网关没给。
@@ -181,7 +181,7 @@ func init() {
 		if err != nil || detail == nil {
 			return nil
 		}
-		return videoRequestSpec(detail.Params)
+		return gatewayVideoSpec(name, detail.Params)
 	}
 	// 估价要知道没给 size 时实际发出的尺寸
 	service.ImageSizeResolver = imageSizeFor
@@ -214,6 +214,17 @@ func init() {
 var combinedDurationLimit = regexp.MustCompile("(?i)(?:输入视频总时长加输出时长不得超过|total input video duration plus output duration must not exceed)\\s*([0-9]+)")
 var describedDurationRange = regexp.MustCompile("(?i)(?:支持|取值|supports?|accepts?)\\s*([0-9]+)\\s*[-–~至]\\s*([0-9]+)")
 
+// H3 Max 旧目录的时长范围与普通 H3 相同，分辨率修正后仍可能保留这个范围。渠道校验见
+// EasyAPI relay/channel/task/qiniu.falLimitsForBasePath。新声明和普通 H3 不受影响。
+func gatewayVideoSpec(name string, params json.RawMessage) *service.VideoRequestSpec {
+	spec := videoRequestSpec(params)
+	if spec != nil && strings.EqualFold(name, "minimax-h3-max") && spec.MinDuration == 4 && spec.MaxDuration == 15 {
+		spec.MinDuration = 5
+		spec.Durations = slices.DeleteFunc(spec.Durations, func(n int) bool { return n < 5 })
+	}
+	return spec
+}
+
 func videoRequestSpec(params json.RawMessage) *service.VideoRequestSpec {
 	var cats map[string]gatewayParamCategory
 	if json.Unmarshal(params, &cats) != nil {
@@ -226,10 +237,11 @@ func videoRequestSpec(params json.RawMessage) *service.VideoRequestSpec {
 	props := cat.Properties
 	refs := props["input_references"]
 	spec := &service.VideoRequestSpec{
-		Media:       refs.MediaConstraints,
-		Durations:   durationsFromProperty(props["duration"]),
-		Resolutions: enumStrings(props["resolution"]),
-		Ratios:      enumStrings(props["aspect_ratio"]),
+		Media:             refs.MediaConstraints,
+		Durations:         durationsFromProperty(props["duration"]),
+		Resolutions:       enumStrings(props["resolution"]),
+		DefaultResolution: rawString(props["resolution"].Default),
+		Ratios:            enumStrings(props["aspect_ratio"]),
 	}
 	if len(spec.Ratios) == 0 {
 		spec.Ratios = enumStrings(props["ratio"])
@@ -491,20 +503,31 @@ func SyncModelPriceFromGateway(p *model.ModelPrice, force bool) GatewaySyncResul
 		return res
 	}
 	updates := map[string]any{}
+	if p.Type == model.TaskTypeVideo {
+		if spec := gatewayVideoSpec(p.Model, detail.Params); spec != nil && len(spec.Durations) > 0 {
+			fields.Durations = spec.Durations
+		}
+		if tiers := service.PricedResolutions(p); len(tiers) > 0 && strings.TrimSpace(p.Resolutions) == "" {
+			fields.Resolutions = tiers
+		}
+	}
 	if len(fields.Durations) > 0 {
 		parts := make([]string, 0, len(fields.Durations))
 		for _, n := range fields.Durations {
 			parts = append(parts, strconv.Itoa(n))
 		}
 		next := model.NormalizeDurations(strings.Join(parts, ","))
-		if next != "" && next != p.Durations && (force || strings.TrimSpace(p.Durations) == "") {
+		// 网关与修复后的时长表一致时，允许普通同步补齐被截断的旧值。
+		if next != "" && next != p.Durations && (force || strings.TrimSpace(p.Durations) == "" || next == p.EffectiveDurationList()) {
 			updates["durations"] = next
 			res.Changes = append(res.Changes, fmt.Sprintf("时长 %s → %s", orEmpty(p.Durations), next))
 		}
 	}
 	if len(fields.Resolutions) > 0 {
 		next := model.NormalizeResolutions(strings.Join(fields.Resolutions, ","))
-		if next != "" && next != p.Resolutions && (force || strings.TrimSpace(p.Resolutions) == "") {
+		if !ResolutionsPriced(p, next) {
+			res.Notes = append(res.Notes, "网关分辨率与计费档冲突，已保留原分辨率")
+		} else if next != "" && next != p.Resolutions && (force || strings.TrimSpace(p.Resolutions) == "") {
 			updates["resolutions"] = next
 			res.Changes = append(res.Changes, fmt.Sprintf("分辨率 %s → %s", orEmpty(p.Resolutions), next))
 		}

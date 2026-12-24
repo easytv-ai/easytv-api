@@ -99,12 +99,7 @@ func buildModelDetailView(info service.ModelInfo, price *model.ModelPrice, detai
 		"pricing_version":          "",
 		"gateway_available":        false,
 	}
-	if d := price.AllowedDurations(); len(d) > 0 {
-		view["durations"] = d
-	}
-	if r := price.AllowedResolutions(); len(r) > 0 {
-		view["resolutions"] = r
-	}
+	applyModelOptions(view, price, providers.FactsFromDetail(detail))
 	if price.Factors != nil {
 		view["price_factors"] = price.Factors
 	}
@@ -135,4 +130,27 @@ func buildModelDetailView(info service.ModelInfo, price *model.ModelPrice, detai
 		view["params"] = detail.Params
 	}
 	return view
+}
+
+// 参数表保留网关原文。创作入口只使用与估价、提交校验一致的顶层档位。
+func applyModelOptions(view gin.H, price *model.ModelPrice, facts providers.ModelFacts) {
+	d, r := price.AllowedDurations(), price.AllowedResolutions()
+	if price.Type == model.TaskTypeVideo {
+		options := service.ResolveVideoOptions(price, facts.Video)
+		d, r = options.Durations, options.Resolutions
+		view["default_resolution"] = options.DefaultResolution
+		view["smart_duration_seconds"] = options.SmartSeconds
+		if options.Conflict {
+			view["priced"] = false
+		}
+		if facts.VideoReferenceKnown {
+			view["abilities"] = providers.WithVideoReference(view["abilities"], facts.VideoReference)
+		}
+	}
+	if len(d) > 0 {
+		view["durations"] = d
+	}
+	if len(r) > 0 {
+		view["resolutions"] = r
+	}
 }

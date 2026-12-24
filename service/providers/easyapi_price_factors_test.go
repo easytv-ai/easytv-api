@@ -4,24 +4,26 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	"easytv-api/model"
 )
+
+func gatewayPriceFactors(m gatewayPricingModel) string {
+	m.Category = "Video"
+	return buildGatewayModel(m, 1, false).PriceFactors
+}
 
 func TestParseBillingVideoFactors(t *testing.T) {
 	expr := `tier("per_second", seconds * ((resolution("720") ? resolution_ratio("720", 1) : (resolution("1080") ? resolution_ratio("1080", 1.5) : 1))) * 50000 * (has_video_input() ? 1.2 : 1))`
-	res, input, scalar, add := parseBillingVideoFactors(expr)
-	if res["720P"] != 1 || res["1080P"] != 1.5 {
-		t.Fatalf("resolution = %v", res)
-	}
-	if len(input) != 0 || scalar != 1.2 || add != 0 {
-		t.Fatalf("input = %v scalar = %v add = %v", input, scalar, add)
-	}
-	got := encodeRelativeFactors(res, input, scalar, add, false)
+	setupExpressionPricingSettings(t)
+	got := gatewayPriceFactors(gatewayPricingModel{BillingMode: "tiered_expr", BillingExpr: expr})
 	if got != `{"resolution":{"1080P":1.5,"720P":1},"video_input_ratio":1.2}` {
 		t.Fatalf("factors = %s", got)
 	}
 }
 
 func TestGatewayPriceFactorsTieredExpr(t *testing.T) {
+	setupExpressionPricingSettings(t)
 	got := gatewayPriceFactors(gatewayPricingModel{
 		QuotaType:   0,
 		BillingMode: "tiered_expr",
@@ -33,6 +35,7 @@ func TestGatewayPriceFactorsTieredExpr(t *testing.T) {
 }
 
 func TestWanPriceFactorsBillReferenceSeconds(t *testing.T) {
+	setupExpressionPricingSettings(t)
 	expr := `v2:tier("per_second", seconds * ((resolution("480p") ? resolution_ratio("480p", 1) : ((resolution("720p") ? resolution_ratio("720p", 2) : ((resolution("1080p") ? resolution_ratio("1080p", 4) : (1))))))) * 300000)`
 	got := gatewayPriceFactors(gatewayPricingModel{
 		Model:       "wan3.0-video",
@@ -56,8 +59,14 @@ func TestWanPriceFactorsBillReferenceSeconds(t *testing.T) {
 
 func TestParseBillingVideoFactorsDurationTerm(t *testing.T) {
 	expr := `v2:tier("base", seconds * ((resolution("720p") ? resolution_ratio("720p", 1) : (resolution("1080p") ? resolution_ratio("1080p", 1.1) : 1))) * (has_video_input() ? (1 + 5 / max(seconds, 0.001)) * ((resolution("720p") ? resolution_ratio("720p", 0.608696) : 1)) : 1) * 46)`
-	res, input, scalar, add := parseBillingVideoFactors(expr)
-	if res["720P"] != 1 || res["1080P"] != 1.1 || add != 5 || scalar != 0 || math.Abs(input["720P"]-0.608696) > 1e-9 {
+	setupExpressionPricingSettings(t)
+	raw := gatewayPriceFactors(gatewayPricingModel{BillingMode: "tiered_expr", BillingExpr: expr})
+	f := (&model.ModelPrice{PriceFactors: raw}).ParsePriceFactors()
+	if f == nil {
+		t.Fatalf("missing price factors: %s", raw)
+	}
+	res, input, scalar, add := f.Resolution, f.VideoInput, f.VideoInputRatio, f.VideoInputAddSeconds
+	if res["720P"] != 1 || res["1080P"] != 1.1 || add != 5 || scalar != 0 || math.Abs(input["720P"]-0.608696) > 1e-9 || input["1080P"] != 1 {
 		t.Fatalf("res = %v input = %v scalar = %v add = %v", res, input, scalar, add)
 	}
 }
