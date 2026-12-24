@@ -145,7 +145,12 @@ func (out IMSOutput) transcodeConfig() (map[string]any, error) {
 	case "mp4":
 	case "m3u8":
 		template, audio = "S00000001-200031", "96"
-		if min(out.Width, out.Height) > 720 {
+		// 旧版小尺寸任务也在 720p 或 1080p 目录里，以相同 ClientToken 重提时保留原模板。
+		// 1440p、2160p 使用普通转码模板，实际尺寸与码率均由 OverwriteParams 指定。
+		switch {
+		case path.Base(path.Dir(out.Key)) == "480p":
+			template = "S00000001-200021"
+		case min(out.Width, out.Height) > 720:
 			template = "S00000001-200041"
 		}
 		params["MuxConfig"] = map[string]any{"Segment": map[string]string{"Duration": "6"}}

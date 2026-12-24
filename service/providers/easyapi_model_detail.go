@@ -22,7 +22,8 @@ import (
 // 各项 ratio / quota_type / enable_groups / billing_expr）不下发给前台，见 API.md 28。
 //
 // 可见性由网关按令牌分组判定（网关侧模型不存在 / 已禁用 / 分组不可见统一回 404），
-// 本服务在此之前已按 model_price 过滤过一次。
+// 本服务先按 model_price 过滤。官方站缺失的部分图片详情可从公开目录按同名补充，
+// 详情可用不代表当前令牌有生成权限。
 
 // GatewayEndpoint 端点定义（网关 supported_endpoint / endpoints 的条目）。
 type GatewayEndpoint struct {
@@ -55,6 +56,8 @@ type GatewayModelDetail struct {
 	SupportedEndpoint      map[string]GatewayEndpoint `json:"supported_endpoint"`
 	SupportedEndpointTypes []string                   `json:"supported_endpoint_types"`
 	Params                 json.RawMessage            `json:"params"`
+	ParamsSource           string                     `json:"params_source,omitempty"`
+	DetailSource           string                     `json:"detail_source,omitempty"`
 	PricingVersion         string                     `json:"pricing_version"`
 }
 
@@ -69,6 +72,7 @@ type gatewayPricingDetailData struct {
 	Endpoints              json.RawMessage `json:"endpoints"`
 	SupportedEndpointTypes []string        `json:"supported_endpoint_types"`
 	Params                 json.RawMessage `json:"params"`
+	ParamsSource           string          `json:"params_source"`
 }
 
 // gatewayPricingDetailResp 网关 /pricing/detail 响应：supported_endpoint 与 pricing_version 在顶层。
@@ -85,6 +89,10 @@ func fetchModelDetail(baseUrl, path, apiKey, modelName, lang string) (*GatewayMo
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, errors.New("网关令牌未配置（EasyAPIGatewayKey 为空）")
 	}
+	return readModelDetail(baseUrl, path, apiKey, modelName, lang)
+}
+
+func readModelDetail(baseUrl, path, apiKey, modelName, lang string) (*GatewayModelDetail, error) {
 	sep := "?"
 	if strings.Contains(path, "?") {
 		sep = "&"
@@ -101,6 +109,9 @@ func fetchModelDetail(baseUrl, path, apiKey, modelName, lang string) (*GatewayMo
 		return nil, fmt.Errorf("网关返回：%s", body.Message)
 	}
 	d := body.Data
+	if d.ModelName != modelName {
+		return nil, fmt.Errorf("网关详情模型名不匹配：请求 %q，返回 %q", modelName, d.ModelName)
+	}
 	return &GatewayModelDetail{
 		Model:                  d.ModelName,
 		Description:            d.Description,
@@ -112,6 +123,7 @@ func fetchModelDetail(baseUrl, path, apiKey, modelName, lang string) (*GatewayMo
 		SupportedEndpoint:      body.SupportedEndpoint,
 		SupportedEndpointTypes: d.SupportedEndpointTypes,
 		Params:                 d.Params,
+		ParamsSource:           d.ParamsSource,
 		PricingVersion:         body.PricingVersion,
 	}, nil
 }
@@ -156,7 +168,7 @@ func fetchGatewayModelDetailUncached(modelName, lang string) (*GatewayModelDetai
 	if !setting.IsGatewayEnabled() {
 		return nil, errors.New("网关未开启（EasyAPIGatewayKey 为空或 EasyAPIGatewayEnabled=false）")
 	}
-	detail, err := fetchModelDetail(
+	detail, err := catalogModelDetail(
 		setting.GetGatewayPricingBaseUrl(),
 		setting.GetGatewayPricingDetailPath(),
 		setting.GetGatewayKey(),

@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"easytv-api/model"
 )
 
 type imsTransport func(*http.Request) (*http.Response, error)
@@ -55,10 +57,10 @@ func TestIMSSignACS3(t *testing.T) {
 }
 
 func TestIMSSubmit(t *testing.T) {
-	outputs := []IMSOutput{
-		{"playback/preview.mp4", 360, 640, 500},
-		{"playback/720/index.m3u8", 720, 1280, 2000},
-		{"playback/1080/index.m3u8", 1080, 1920, 4000},
+	outputs, err := playbackOutputs(&model.PlaybackJob{PlaybackKey: strings.Repeat("a", 64), Attempt: 1, Width: 2160, Height: 3840})
+	rates := []int{436, 904, 2404, 4904, 19904}
+	if err != nil || len(outputs) != len(rates) {
+		t.Fatalf("4K 档位不全 %v %v", outputs, err)
 	}
 	const base = "oss://demo-bucket/easytv/"
 	c := imsTestClient(t, func(r *http.Request) (*http.Response, error) {
@@ -92,7 +94,7 @@ func TestIMSSubmit(t *testing.T) {
 			p := transcode.OverwriteParams
 			if item.Output.Type != "OSS" || item.Output.Media != base+out.Key ||
 				p.Video["LongShortMode"] != "true" || p.Video["Width"] != strconv.Itoa(out.Height) || p.Video["Height"] != strconv.Itoa(out.Width) ||
-				p.Video["Bitrate"] != strconv.Itoa(out.Bitrate) || p.Video["Codec"] != "H.264" ||
+				p.Video["Bitrate"] != strconv.Itoa(rates[i]) || p.Video["Codec"] != "H.264" ||
 				p.Audio["Codec"] != "AAC" || p.TransConfig["IsCheckReso"] != "true" || p.TransConfig["IsCheckVideoBitrate"] != "true" {
 				t.Errorf("输出 %d 路径、画质或编码错误", i)
 			}
@@ -100,7 +102,8 @@ func TestIMSSubmit(t *testing.T) {
 				if transcode.TemplateId != "S00000001-100021" || p.Container["Format"] != "mp4" || p.Audio["Bitrate"] != "64" || p.MuxConfig.Segment != nil {
 					t.Error("预览转码配置错误")
 				}
-			} else if p.Container["Format"] != "m3u8" || p.MuxConfig.Segment["Duration"] != "6" || p.Audio["Bitrate"] != "96" {
+			} else if transcode.TemplateId != []string{"", "S00000001-200021", "S00000001-200031", "S00000001-200041", "S00000001-200041"}[i] ||
+				p.Container["Format"] != "m3u8" || p.MuxConfig.Segment["Duration"] != "6" || p.Audio["Bitrate"] != "96" {
 				t.Error("HLS 转码配置错误")
 			}
 		}

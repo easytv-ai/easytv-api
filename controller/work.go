@@ -411,7 +411,7 @@ func RetryWorkPlayback(c *gin.Context) {
 		return
 	}
 	job, err := service.PreparePlayback(a)
-	if err != nil || job == nil || job.PlaybackKey != w.PlaybackKey {
+	if err != nil || job == nil || !job.MatchesPlaybackKey(w.PlaybackKey) {
 		common.ApiErrorMsg(c, "转码暂不可用或原视频已变更")
 		return
 	}
@@ -465,7 +465,7 @@ func UpdateMyWork(c *gin.Context) {
 		respondModelError(c, err, "查询失败")
 		return
 	}
-	if req.AssetId != nil && *req.AssetId != w.AssetId || req.VideoUrl != nil && *req.VideoUrl != w.VideoUrl && *req.VideoUrl != w.PlaybackVideoURL() {
+	if !w.MatchesPlaybackSource(req.AssetId, req.VideoUrl) {
 		common.ApiErrorMsg(c, "已发布作品不能直接替换成片，请另发作品")
 		return
 	}

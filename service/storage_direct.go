@@ -1,11 +1,17 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"time"
 
@@ -202,8 +208,22 @@ func CompleteDirectUpload(userId int, ticket string) (*model.Asset, error) {
 	if existing != nil {
 		return existing, nil
 	}
-	if reservation == nil {
+	// 已用相同请求键重开的上传不能沿用旧票据，也不能让旧票据释放当前预占。
+	if reservation == nil || (reservation.row != nil && reservation.row.Attempt != uploadDigest(t.Key)) {
 		return nil, errDirectExpired
+	}
+	trackedVideo := reservation.row != nil && asset.Type == model.AssetTypeVideo
+	if trackedVideo {
+		oss, err = oss.withVideoInternalEndpoint()
+		if err != nil {
+			return nil, errStorageCheck
+		}
+		select {
+		case verifyVideoSlots <- struct{}{}:
+			defer func() { <-verifyVideoSlots }()
+		case <-time.After(time.Minute):
+			return nil, errMultipartBusy
+		}
 	}
 	defer func() {
 		if reservation != nil {
@@ -211,19 +231,12 @@ func CompleteDirectUpload(userId int, ticket string) (*model.Asset, error) {
 		}
 	}()
 
-	url, checksum, size, err := assembleDirectObject(oss, t)
+	url, checksum, err := assembleDirectObject(oss, t, trackedVideo)
 	if err != nil {
 		return nil, err
 	}
 	asset.Url = url
-	asset.Size = size
-	if t.Source == model.AssetSourceMedia || t.Source == model.AssetSourceCompose {
-		head, readErr := oss.ReadObjectPrefix(t.Key, 512)
-		if readErr != nil || !uploadMatchesMediaBytes(head, t.Mime) {
-			return nil, errors.New("无法识别文件或内容与媒体类型不符")
-		}
-	}
-	if err := RegisterRemoteObject(t.Key, url, checksum, size); err != nil {
+	if err := RegisterRemoteObject(t.Key, url, checksum, asset.Size); err != nil {
 		return nil, err
 	}
 	if err := reservation.Commit(asset); err != nil {
@@ -252,40 +265,75 @@ func ticketAsset(t *directTicket) *model.Asset {
 	}
 }
 
-func assembleDirectObject(oss *OSSStorage, t *directTicket) (url, checksum string, size int64, err error) {
+func assembleDirectObject(oss *OSSStorage, t *directTicket, trackedVideo bool) (url, checksum string, err error) {
 	parts, listErr := oss.ListParts(t.Key, t.UploadId)
 	if listErr == nil {
 		var total int64
 		for i, p := range parts {
 			if p.PartNumber != i+1 || p.ETag == "" {
-				return "", "", 0, errors.New("分片不完整，请重新上传")
+				return "", "", errors.New("分片不完整，请重新上传")
 			}
 			total += p.Size
 		}
 		if total != t.Size || len(parts) != t.PartCount {
-			return "", "", 0, errors.New("上传大小与文件不符，请重新上传")
+			return "", "", errors.New("上传大小与文件不符，请重新上传")
 		}
 		url, err = oss.CompleteMultipart(t.Key, t.UploadId, parts)
 		if err != nil {
-			return "", "", 0, err
+			return "", "", err
 		}
 	} else {
 		// 合并可能已成功，凭证重试时按对象 HEAD 恢复。
-		var ok bool
-		size, checksum, ok, err = oss.HeadObject(t.Key)
-		if err != nil {
-			return "", "", 0, listErr
-		}
-		if !ok || size != t.Size {
-			return "", "", 0, listErr
-		}
-		return oss.BaseUrl + "/" + oss.objectKey(t.Key), checksum, size, nil
+		url = oss.BaseUrl + "/" + oss.objectKey(t.Key)
 	}
 	headSize, etag, ok, headErr := oss.HeadObject(t.Key)
 	if headErr != nil || !ok || headSize != t.Size {
-		return "", "", 0, errors.New("对象未完整写入，请重新上传")
+		if listErr != nil {
+			return "", "", listErr
+		}
+		return "", "", errors.New("对象未完整写入，请重新上传")
 	}
-	return url, etag, headSize, nil
+	checkMedia := t.Source == model.AssetSourceMedia || t.Source == model.AssetSourceCompose
+	if trackedVideo {
+		checksum, err = directVideoChecksum(oss, t, etag, checkMedia)
+		return url, checksum, err
+	}
+	if checkMedia {
+		head, readErr := oss.ReadObjectPrefix(t.Key, 512)
+		if readErr != nil || !uploadMatchesMediaBytes(head, t.Mime) {
+			return "", "", errors.New("无法识别文件或内容与媒体类型不符")
+		}
+	}
+	return url, etag, nil
+}
+
+// OSS 分片 ETag 只用于锁定 HEAD 对应的对象。发布校验需要整份视频的 SHA-256。
+func directVideoChecksum(oss *OSSStorage, t *directTicket, etag string, checkMedia bool) (string, error) {
+	if etag == "" || strings.HasPrefix(etag, "W/") || t.Size <= 0 {
+		return "", errStorageCheck
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(t.Exp, 0))
+	defer cancel()
+	res, err := oss.objectRequest(ctx, t.Key, http.MethodGet, `"`+etag+`"`)
+	if err != nil {
+		return "", errStorageCheck
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.ContentLength != t.Size || strings.Trim(res.Header.Get("ETag"), `"`) != etag {
+		return "", errStorageCheck
+	}
+	body := bufio.NewReader(io.LimitReader(res.Body, t.Size+1))
+	if checkMedia {
+		head, err := body.Peek(int(min(t.Size, 512)))
+		if err != nil || !uploadMatchesMediaBytes(head, t.Mime) {
+			return "", errors.New("无法识别文件或内容与媒体类型不符")
+		}
+	}
+	hash := sha256.New()
+	if n, err := io.Copy(hash, body); err != nil || n != t.Size {
+		return "", errStorageCheck
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 // AbortDirectUpload 取消 OSS 分片并释放预占。

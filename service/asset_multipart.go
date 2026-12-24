@@ -64,9 +64,13 @@ func videoOSSStore() (*OSSStorage, error) {
 		!videoPrefixPattern.MatchString(s.Prefix) || strings.Contains(s.Prefix, "..") {
 		return nil, errMultipartDisabled
 	}
+	return s.withVideoInternalEndpoint()
+}
+
+func (s *OSSStorage) withVideoInternalEndpoint() (*OSSStorage, error) {
 	store := *s
 	if internal := strings.TrimSpace(os.Getenv("OSS_INTERNAL_ENDPOINT")); internal != "" {
-		if internal != strings.TrimSuffix(store.Endpoint, ".aliyuncs.com")+"-internal.aliyuncs.com" {
+		if !ossEndpointPattern.MatchString(store.Endpoint) || internal != strings.TrimSuffix(store.Endpoint, ".aliyuncs.com")+"-internal.aliyuncs.com" {
 			return nil, errMultipartDisabled
 		}
 		store.apiBase = "https://" + store.Bucket + "." + internal

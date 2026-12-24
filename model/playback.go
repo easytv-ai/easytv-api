@@ -12,6 +12,9 @@ import (
 )
 
 const (
+	// 包括多档清单和分片校验。处理步骤应留出写回状态的时间。
+	PlaybackLeaseSeconds = 600
+
 	PlaybackQueued     = "queued"
 	PlaybackProcessing = "processing"
 	PlaybackReady      = "ready"
@@ -36,15 +39,34 @@ func (w Work) PlaybackVideoURL() string {
 	return ""
 }
 
+// 编辑表单可能回传公开的预览地址。只允许原样回传，不从客户端更新成片。
+func (w Work) MatchesPlaybackSource(assetID *int, url *string) bool {
+	return (assetID == nil || *assetID == w.AssetId) &&
+		(url == nil || *url == w.VideoUrl || *url == w.PlaybackVideoURL())
+}
+
 func (w Work) MarshalJSON() ([]byte, error) {
 	type workJSON Work
 	w.VideoUrl = w.PlaybackVideoURL()
 	return json.Marshal(workJSON(w))
 }
 
+type PlaybackProfile uint8
+
+const (
+	PlaybackFourTiers PlaybackProfile = iota
+	PlaybackTwoTiersV1
+	PlaybackFiveTiersV2
+)
+
 // PlaybackJob 是同一空间、同一不可变原件的一套派生文件。原片仍由作品快照跟踪。
 // 每次领取都增加 Lease，失去租约的请求无法写回。重试时递增 Attempt，隔离旧目录。
 type PlaybackJob struct {
+	// 由当前原件身份复核得到，恢复旧任务时保持首次提交的输出规格和幂等令牌。
+	Profile PlaybackProfile `gorm:"-" json:"-"`
+	v1Key   string
+	v2Key   string
+
 	PlaybackKey string `gorm:"type:char(64);primaryKey"`
 	WorkerTag   string `gorm:"type:varchar(32);index:idx_playback_due,priority:1"`
 	Status      string `gorm:"type:varchar(16);index:idx_playback_due,priority:2"`
@@ -75,10 +97,33 @@ func (PlaybackJob) TableName() string { return "playback_job" }
 
 func NewPlaybackJob(a *Asset, identity string) *PlaybackJob {
 	tag := common.WorkerTag()
-	key := digest(fmt.Sprintf("ims-v1\x00%s\x00%d/%d/%d/%d\x00%s\x00%s", tag, a.UserId, a.TeamId, a.Id, a.FileId, identity, a.Url))
-	return &PlaybackJob{PlaybackKey: key, WorkerTag: tag, Status: PlaybackQueued, Attempt: 1,
+	source := fmt.Sprintf("%s\x00%d/%d/%d/%d\x00%s\x00%s", tag, a.UserId, a.TeamId, a.Id, a.FileId, identity, a.Url)
+	return &PlaybackJob{PlaybackKey: digest("ims-v3\x00" + source),
+		v1Key: digest("ims-v1\x00" + source), v2Key: digest("ims-v2\x00" + source),
+		WorkerTag: tag, Status: PlaybackQueued, Attempt: 1,
 		UserId: a.UserId, TeamId: a.TeamId, AssetId: a.Id, FileId: a.FileId, InputKey: a.StorageKey, SourceUrl: a.Url,
 		Width: a.Width, Height: a.Height, Duration: a.Duration, NextAt: common.GetTimestamp()}
+}
+
+// ProfileForKey 仅用于恢复或重试已存在的任务。新发布始终按当前规格去重。
+func (j *PlaybackJob) ProfileForKey(key string) (PlaybackProfile, bool) {
+	switch key {
+	case "":
+		return 0, false
+	case j.PlaybackKey:
+		return PlaybackFourTiers, true
+	case j.v1Key:
+		return PlaybackTwoTiersV1, true
+	case j.v2Key:
+		return PlaybackFiveTiersV2, true
+	default:
+		return 0, false
+	}
+}
+
+func (j *PlaybackJob) MatchesPlaybackKey(key string) bool {
+	_, ok := j.ProfileForKey(key)
+	return ok
 }
 
 // BindPlayback 与首次创建作品和冻结快照在同一个事务内。并发投稿共享同一条任务。
@@ -133,7 +178,7 @@ func ClaimPlayback() (*PlaybackJob, error) {
 			j.StartedAt = now
 		}
 		j.Lease++
-		j.NextAt, j.Status = now+180, PlaybackProcessing
+		j.NextAt, j.Status = now+PlaybackLeaseSeconds, PlaybackProcessing
 		return tx.Model(&j).Updates(map[string]any{"status": j.Status, "next_at": j.NextAt, "lease": j.Lease, "started_at": j.StartedAt}).Error
 	})
 	if err != nil || j.PlaybackKey == "" {
@@ -219,8 +264,13 @@ func RetryPlayback(w *Work) error {
 		if err := playbackWorks(tx, &j).Where("id = ? AND status = ? AND review_status <> ? AND playback_status = ?", w.Id, WorkStatusDraft, WorkReviewRejected, PlaybackFailed).Clauses(clause.Locking{Strength: "UPDATE"}).First(w).Error; err != nil {
 			return wrapNotFound(err)
 		}
-		if err := tx.Model(&j).Updates(map[string]any{"status": PlaybackQueued, "next_at": common.GetTimestamp(), "started_at": 0,
-			"failures": 0, "parent_job_id": "", "last_error": "", "attempt": j.Attempt + 1}).Error; err != nil {
+		fields := map[string]any{"status": PlaybackQueued, "next_at": common.GetTimestamp(), "started_at": 0,
+			"failures": 0, "last_error": ""}
+		// 临时读写失败时沿用父任务与幂等令牌，避免为同一份转码再次付费。
+		if j.LastError != "transient" {
+			fields["parent_job_id"], fields["attempt"] = "", j.Attempt+1
+		}
+		if err := tx.Model(&j).Updates(fields).Error; err != nil {
 			return err
 		}
 		w.PlaybackStatus = PlaybackQueued

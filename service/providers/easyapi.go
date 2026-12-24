@@ -286,7 +286,7 @@ func imageSizeFor(modelName, ratio, clarity string) string {
 			return "512x512"
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(clarity), "2K") {
+	if m == "seedream-5.0-lite" || strings.EqualFold(strings.TrimSpace(clarity), "2K") {
 		switch orientation {
 		case "landscape":
 			return "2560x1440"

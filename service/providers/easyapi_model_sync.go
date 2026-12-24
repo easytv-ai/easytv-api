@@ -485,8 +485,8 @@ func SyncModelPriceFromGateway(p *model.ModelPrice, force bool) GatewaySyncResul
 	res := GatewaySyncResult{Id: p.Id, Model: p.Model, Changes: []string{}}
 	detail, err := FetchGatewayModelDetail(p.Model, "")
 	if err != nil {
-		// 网关按令牌分组判可见性，不少模型（gpt-image / gemini / sora 等）详情接口直接 404：这是预期情况，算跳过不算失败
-		if strings.Contains(err.Error(), "404") {
+		// 当前目录和可用的公开补充目录都未返回详情时跳过。
+		if errors.Is(err, errGatewayNotFound) {
 			res.Skipped = "网关没有这个模型的详情"
 			return res
 		}
@@ -499,6 +499,10 @@ func SyncModelPriceFromGateway(p *model.ModelPrice, force bool) GatewaySyncResul
 	}
 	fields, ok := ParseGatewayParams(detail.Params)
 	if !ok {
+		if p.Type == model.TaskTypeImage && hasImageParams(detail.Params) {
+			res.Skipped = "图片参数已可用，无需写回定价"
+			return res
+		}
 		res.Skipped = "网关没有给出结构化参数"
 		return res
 	}

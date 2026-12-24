@@ -372,7 +372,7 @@
 | PUT | `/user/asset/:id` | 重命名当前空间本人的资产 | `{ name }`，去掉首尾空白后 1 到 200 字符，无控制字符。返回 `{ name }`，不移动文件 |
 | POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`、`source`（默认 `upload`，用途见下文），返回 asset。请求体限制为 `UPLOAD_MAX_MB` 加 1 MB 表单余量，超限拒绝。可选请求头 `Idempotency-Key` 最长 256 字节，同键同内容重试返回原资产，冲突拒绝。上传预占有效期 30 分钟，写入资产时重新核验项目权限和空间。小文件走此接口 |
 | POST | `/user/asset/upload/init` | 大文件 OSS 分片直传：预占并签发分片 PUT 地址 | JSON：`filename`、`size`、`mime`，可选 `source`、`project_id`、`canvas_id`、`library_category`、`header`（文件头 Base64，加工/成片用途必填）。需已配置阿里云 OSS。单文件上限 `UPLOAD_DIRECT_MAX_MB`（默认 2048）。成功返回 `{ ticket, key, upload_id, part_size, part_count, parts:[{number,url}], expires_at }`；幂等命中已完成上传时返回 `{ asset }`。未配置 OSS 时 `reason=direct_unavailable`，前端回退到 `/user/asset/upload` |
-| POST | `/user/asset/upload/complete` | 合并分片并登记资产 | JSON `{ ticket }`。服务端 ListParts → CompleteMultipartUpload → HEAD 核对大小，再写入资产，返回与 `/user/asset/upload` 相同的 asset |
+| POST | `/user/asset/upload/complete` | 合并分片并登记资产 | JSON `{ ticket }`。核对分片与合并大小，开启存储追踪的视频会按 ETag 核对原件并流式计算 SHA-256。返回与 `/user/asset/upload` 相同的 asset |
 | POST | `/user/asset/upload/abort` | 取消未完成的直传 | JSON `{ ticket }`。中止 OSS 分片并释放预占 |
 | POST | `/user/asset/multipart/init` | 大视频上传会话 | `{upload_key, name, mime, size, project_id?, canvas_id?, library_category?, source?}`。仅 MP4/MOV，最大 2 GiB。`enabled=false` 时走原上传。相同上传键返回已有 `asset` 或 `session_id, part_size, parts, processing?, expired?`。详见[部署与验收](docs/community-playback.md) |
 | POST | `/user/asset/multipart/part` | 签发分片 PUT 地址 | `{session_id, part_number, part_numbers?}`，编号从 1 起，每批最多 6 片，返回 `url` 和可选的 `urls`。向 OSS 上传时使用 `application/octet-stream` |
@@ -388,7 +388,7 @@
 | GET | `/user/task/:id` | 任务详情（前端轮询） | |
 | POST | `/user/task/:id/cancel` | 取消（仅 pending/running）。图片 / 视频 / 音频一旦进入生成（`running`，或已有网关任务号）不能取消、不退积分；还在本地排队的 `pending` 可以取消并退回。文本任务两种状态都可以取消 | |
 | GET | `/user/work` | 我的作品 | `status?, keyword?, page, page_size`（keyword 按标题模糊搜，与公开 `GET /work` 相同） |
-| POST | `/user/work` | 从资产发布作品 | `{ title, description, asset_id, project_id?, canvas_id?, cover_asset_id?, cover_url?, category?, show_process?, open_source?, source_canvas_id?, source_skill_id? }` → 未开启或复用已有播放版本时 status 1。异步处理时 status 0，playback_status 为 queued、processing 或 failed。就绪后为 ready 并返回 preview_url 和 hls_url |
+| POST | `/user/work` | 从资产发布作品 | `{ title, description, asset_id, project_id?, canvas_id?, cover_asset_id?, cover_url?, category?, show_process?, open_source?, source_canvas_id?, source_skill_id? }` → 未开启或复用已有播放版本时 status 1。异步处理时 status 0，playback_status 为 queued、processing 或 failed。就绪后为 ready，preview_url 为独立 MP4 预览，hls_url 为主清单。清晰度以实际清单为准，见[档位和重试](docs/community-playback.md) |
 | POST | `/user/work/:id/retry-playback` | 重试处理失败的作品 | 仅原空间的作者可重试未撤回的失败作品，返回更新后的作品 |
 | PUT | `/user/work/:id` | 修改 / 上下架 | `{ title?, description?, cover_asset_id?, cover_url?, category?, status? (1/2), show_process?, open_source?, source_canvas_id?, source_skill_id?, refresh_snapshot? }` |
 | DELETE | `/user/work/:id` | 删除 | |
@@ -2365,7 +2365,8 @@ POST /user/media/jobs
 ### 28.2 可见性与降级
 
 - 只认 `model_price`（status=1）里的模型，与 `/generation/models` 同口径；不在清单里返回 `success=false`「模型不存在或未上架」，缺参返回「缺少模型标识 model」。
-- 网关未配置 / 请求失败 / 上游查不到该模型时**不报错**：本地定价字段照常返回，展示元数据为空（`description` / `tags` / `category` / `icon` / `pricing_version` 为空串，`vendor` / `endpoints` 为 `null`，`params` / `supported_endpoint` 为 `{}`，`supported_endpoint_types` 为 `[]`），`gateway_available: false`，前端据此隐藏详情区块。
+- 官网站标准路径下，已配置补价的 GPT Image 和 Gemini 图片型号遇到 404 或缺少图片参数时，匿名查询 EasyAI 公开目录。只接受完全同名的结果。可选字段 `detail_source: "easyai"` 表示详情来自公开目录，`params_source: "easyai"` 表示参数来自公开目录。两个 Gemini 图片型号和 Seedream 5.0 Lite 无参数声明时，按实际生图请求补充尺寸预设等基础字段，标记 `params_source: "compatibility"`。这些字段不改变生成路由或积分价格。`gateway_available` 仅表示详情可用，不保证生成权限。
+- 网关未配置、请求失败或补充后仍无详情时，保留本地定价，展示元数据为空，返回 `gateway_available: false`，前端据此隐藏详情区块。
 - 详情与定价接口同站同前缀（`EasyAPIGatewayPricingBaseUrl` + `EasyAPIGatewayPricingPath` + `/detail`，缺省 `https://api.easyapi.com/pricing/detail`）。网关侧自带 1 分钟缓存，本服务再按「模型 + 语言」缓存（成功 60 秒、失败 30 秒），避免匿名接口放大成网关压力。
 
 ### 28.3 从网关同步能力字段（2026-09-18）
@@ -2379,7 +2380,7 @@ POST /user/media/jobs
 | POST | `/admin/model-price/clear-labels` | root。清空全部 `model_price.label`（早期网关导入把 description 写进展示名），返回 `{ cleared }`；价格、状态、能力位不动。Web 端随后回退显示模型标识，运营再逐个填自定义展示名 |
 | POST | `/admin/model-price/auto-labels` | root。只给 `label` 为空的模型补上由模型标识生成的可读名（`qwen-image-2.0-pro` → `Qwen Image 2.0 Pro`），已有展示名不动，返回 `{ filled }`；可在「清空展示名」后一键恢复可读名 |
 
-翻译规则（`providers.ParseGatewayParams`）：`duration` 的 `enum` → `durations`，没有 enum 用 `min~max` 展开整数档（超过 16 档视为连续值不展开）；`resolution.enum` → `resolutions`；有 `generate_audio` / `audio` 属性 → 加 `native_audio`；`input_references.items.properties.role`（或 `.type`）的枚举里有 `reference_video`（或 `video`）才同步成 `video_reference`，没有就摘掉——上游 `input` 里写 `video` 不算数，2026-09-18 实测 Kling 3.0 Omni 声明了 video 输入但 role 只有 `first_frame / last_frame / reference_image`，带参考视频报 `Image format is invalid`；`aspect_ratio.enum` 目前没有对应列，只在 `notes` 里回显，不算改动。除 `video_reference` 外能力位只增不减。网关没给结构化参数、或网关详情 404（该模型对本令牌不可见，如 gpt-image / gemini / sora 系）的模型返回 `skipped`，不报错；其它网关错误才计入 `failed`。
+翻译规则（`providers.ParseGatewayParams`）：`duration` 的 `enum` → `durations`，没有 enum 用 `min~max` 展开整数档（超过 16 档视为连续值不展开）；`resolution.enum` → `resolutions`；有 `generate_audio` / `audio` 属性 → 加 `native_audio`；`input_references.items.properties.role`（或 `.type`）的枚举里有 `reference_video`（或 `video`）才同步成 `video_reference`，没有就摘掉——上游 `input` 里写 `video` 不算数，2026-09-18 实测 Kling 3.0 Omni 声明了 video 输入但 role 只有 `first_frame / last_frame / reference_image`，带参考视频报 `Image format is invalid`；`aspect_ratio.enum` 目前没有对应列，只在 `notes` 里回显，不算改动。除 `video_reference` 外能力位只增不减。补充后仍无结构化参数、详情返回 404 或仅有图片尺寸和画质等无需写回的字段时返回 `skipped`。其他网关错误计入 `failed`。
 
 `GET /generation/models` 的 `abilities` 也按同一份 role 枚举定 `video_reference`（图标与这份结论共用一次详情请求，缓存 30 分钟）；网关没给 `input_references` 表时才回退按名推断，不会把 wan3.0-video 这类新模型漏在参考视频清单外。
 

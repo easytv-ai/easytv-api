@@ -18,6 +18,7 @@ var (
 	errPlaybackConfig     = errors.New("社区视频处理服务暂不可用，请联系管理员")
 	errPlaybackSource     = errors.New("无法确认原视频的 OSS 存储位置，请重新上传成片")
 	errPlaybackDimensions = errors.New("视频尺寸不适合在线转码，请检查分辨率")
+	errPlaybackTransient  = errors.New("转码服务或存储暂时无法访问")
 )
 
 func PlaybackWorkerEnabled() bool {
@@ -70,19 +71,29 @@ func PreparePlayback(a *model.Asset) (*model.PlaybackJob, error) {
 	return playbackSource(s, a)
 }
 
-// 视频宽高使用显示方向，避免竖片被强制拉成横屏。跳过放大后会重复的档位。
+// 预览保持独立的 MP4。HLS 以短边定档，长边受 IMS 的 4096px 上限约束。
+// 码率只计视频，另有预览 64 Kbps、HLS 96 Kbps 的 AAC 音轨。
 func playbackOutputs(j *model.PlaybackJob) ([]IMSOutput, error) {
 	if j.Width < 128 || j.Height < 128 || j.Width > 65536 || j.Height > 65536 {
 		return nil, errPlaybackDimensions
 	}
 	root := fmt.Sprintf("playback/v1/%s/%d/", j.PlaybackKey, j.Attempt)
-	var out []IMSOutput
-	for _, v := range []struct {
+	type profile struct {
 		long, short, rate int
 		name              string
-	}{
-		{640, 360, 436, "preview.mp4"}, {1280, 720, 2404, "720p/index.m3u8"}, {1920, 1080, 4904, "1080p/index.m3u8"},
-	} {
+	}
+	preview := profile{640, 360, 436, "preview.mp4"}
+	profiles := []profile{
+		preview, {4096, 480, 904, ""}, {4096, 720, 2404, ""}, {4096, 1080, 4904, ""},
+		{4096, 1440, 9904, ""}, {4096, 2160, 19904, ""},
+	}
+	legacy := j.Profile == model.PlaybackTwoTiersV1
+	if legacy {
+		// 旧任务已使用同一幂等令牌提交到云端。重试和轮询必须重建原有尺寸与路径。
+		profiles = []profile{preview, {1280, 720, 2404, "720p/index.m3u8"}, {1920, 1080, 4904, "1080p/index.m3u8"}}
+	}
+	var out []IMSOutput
+	for _, v := range profiles {
 		x, y := v.long, v.short
 		if j.Width < j.Height {
 			x, y = y, x
@@ -93,10 +104,22 @@ func playbackOutputs(j *model.PlaybackJob) ([]IMSOutput, error) {
 		if width < 128 || height < 128 {
 			return nil, errPlaybackDimensions
 		}
-		if len(out) > 1 && out[1].Width == width && out[1].Height == height {
-			break
+		if len(out) > 1 {
+			last := out[len(out)-1]
+			if min(width, height) == min(last.Width, last.Height) && (!legacy || last.Width == width && last.Height == height) {
+				break
+			}
+		}
+		if v.name == "" {
+			v.name = fmt.Sprintf("%dp/index.m3u8", min(width, height))
 		}
 		out = append(out, IMSOutput{Key: root + v.name, Width: width, Height: height, Bitrate: v.rate})
+	}
+	// 缩放、去重后保留预览、前三档和实际最高档。1440p 源保留 1440p，4K 源跳过 1440p。
+	const maxOutputs = 1 + 4
+	if j.Profile == model.PlaybackFourTiers && len(out) > maxOutputs {
+		out[maxOutputs-1] = out[len(out)-1]
+		out = out[:maxOutputs]
 	}
 	return out, nil
 }
@@ -142,16 +165,20 @@ func runPlaybackStep(ctx context.Context, client playbackClient, s *OSSStorage, 
 	if j.ParentJobId == "" {
 		token := fmt.Sprintf("%.32s-%d", j.PlaybackKey, j.Attempt)
 		id, err := client.Submit(ctx, j.InputKey, token, outputs)
-		if err != nil {
+		if IsIMSTerminal(err) {
 			return err
 		}
-		if id == "" {
-			return errors.New("empty IMS job ID")
+		if err != nil || id == "" {
+			// 响应丢失时任务可能已经创建，手动重试也必须复用 ClientToken。
+			return errPlaybackTransient
 		}
 		j.ParentJobId = id
 		return nil
 	}
 	done, err := client.Poll(ctx, j.ParentJobId, outputs)
+	if err != nil && !IsIMSTerminal(err) {
+		return errPlaybackTransient
+	}
 	if err != nil || !done {
 		return err
 	}
@@ -178,8 +205,12 @@ func advancePlayback(ctx context.Context, client playbackClient, s *OSSStorage, 
 		a := &model.Asset{Id: j.AssetId, UserId: j.UserId, TeamId: j.TeamId, FileId: j.FileId, StorageKey: j.InputKey, Url: j.SourceUrl, Type: model.AssetTypeVideo}
 		var current *model.PlaybackJob
 		current, err = playbackSource(s, a)
-		if err == nil && current.PlaybackKey != j.PlaybackKey {
-			err = errPlaybackSource
+		if err == nil {
+			var ok bool
+			j.Profile, ok = current.ProfileForKey(j.PlaybackKey)
+			if !ok {
+				err = errPlaybackSource
+			}
 		}
 	}
 	if err == nil {
@@ -191,23 +222,28 @@ func advancePlayback(ctx context.Context, client playbackClient, s *OSSStorage, 
 		return
 	}
 	j.Failures++
-	j.LastError = "ims"
-	switch {
-	case errors.Is(err, errPlaybackSource):
-		j.LastError = "source"
-	case errors.Is(err, errPlaybackDimensions):
-		j.LastError = "dimensions"
-	case errors.Is(err, errPlaybackOutput):
-		j.LastError = "output"
-	case ctx.Err() != nil:
-		j.LastError = "timeout"
-	}
+	j.LastError = playbackFailure(err)
 	if IsIMSTerminal(err) || errors.Is(err, errPlaybackDimensions) || j.Failures >= 6 {
 		j.Status = model.PlaybackFailed
 	} else {
 		j.NextAt = common.GetTimestamp() + int64(5<<j.Failures)
 	}
 	common.SysError(fmt.Sprintf("社区视频处理异常 asset=%d attempt=%d reason=%s failures=%d", j.AssetId, j.Attempt, j.LastError, j.Failures))
+}
+
+func playbackFailure(err error) string {
+	switch {
+	case errors.Is(err, errPlaybackTransient), errors.Is(err, context.DeadlineExceeded):
+		return "transient"
+	case errors.Is(err, errPlaybackSource):
+		return "source"
+	case errors.Is(err, errPlaybackDimensions):
+		return "dimensions"
+	case errors.Is(err, errPlaybackOutput):
+		return "output"
+	default:
+		return "ims"
+	}
 }
 
 // 每个 API 进程串行调度，轮询期间不占用剪辑与合成的 FFmpeg 槽位。
@@ -243,7 +279,7 @@ func ServePlaybackQueue(ctx context.Context, onPublish func(*model.Work)) {
 		if job == nil {
 			continue
 		}
-		step, cancel := context.WithTimeout(ctx, 150*time.Second)
+		step, cancel := context.WithTimeout(ctx, (model.PlaybackLeaseSeconds-30)*time.Second)
 		advancePlayback(step, client, s, job)
 		cancel()
 		if ctx.Err() != nil {

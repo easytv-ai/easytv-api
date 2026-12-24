@@ -34,23 +34,70 @@ func TestPlaybackSourceAndProfiles(t *testing.T) {
 			t.Fatalf("unsafe input %s", v)
 		}
 	}
+}
+
+func TestPlaybackOutputLadder(t *testing.T) {
 	for _, tc := range []struct {
 		w, h int
 		want string
 	}{
-		{3840, 2160, "640x360 1280x720 1920x1080 "}, {1080, 1920, "360x640 720x1280 1080x1920 "},
-		{640, 360, "640x360 640x360 "}, {1024, 1024, "360x360 720x720 1024x1024 "}, {127, 640, ""},
+		{3840, 2160, "640x360 854x480 1280x720 1920x1080 3840x2160"},
+		{2160, 3840, "360x640 480x854 720x1280 1080x1920 2160x3840"},
+		{2560, 1440, "640x360 854x480 1280x720 1920x1080 2560x1440"},
+		{1600, 1600, "360x360 480x480 720x720 1080x1080 1600x1600"},
+		{1080, 1920, "360x640 480x854 720x1280 1080x1920"},
+		{1280, 720, "640x360 854x480 1280x720"},
+		{640, 360, "640x360 640x360"},
+		{1024, 1024, "360x360 480x480 720x720 1024x1024"},
+		{1920, 800, "640x266 1152x480 1728x720 1920x800"},
+		{8192, 4096, "640x320 960x480 1440x720 2160x1080 4096x2048"},
+		{1921, 1081, "640x360 852x480 1280x720 1920x1080"},
+		{127, 640, ""}, {1920, 128, ""}, {65537, 4096, ""},
 	} {
 		out, err := playbackOutputs(&model.PlaybackJob{Attempt: 1, PlaybackKey: "v", Width: tc.w, Height: tc.h})
 		if (err != nil) != (tc.want == "") {
 			t.Fatalf("%+v %v", tc, err)
 		}
 		var got string
-		for _, o := range out {
+		for i, o := range out {
+			if o.Width > tc.w || o.Height > tc.h || o.Width%2 != 0 || o.Height%2 != 0 {
+				t.Fatalf("%+v invalid dimensions %+v", tc, o)
+			}
+			name := "preview.mp4"
+			if i > 0 {
+				name = fmt.Sprintf("%dp/index.m3u8", min(o.Width, o.Height))
+			}
+			if o.Key != "playback/v1/v/1/"+name {
+				t.Fatalf("%+v invalid path %+v", tc, o)
+			}
 			got += fmt.Sprintf("%dx%d ", o.Width, o.Height)
 		}
-		if got != tc.want {
+		if strings.TrimSpace(got) != tc.want {
 			t.Fatalf("%+v got %q", tc, got)
+		}
+	}
+}
+
+func TestPlaybackLegacyOutputLadder(t *testing.T) {
+	previous, err := playbackOutputs(&model.PlaybackJob{Profile: model.PlaybackFiveTiersV2, Width: 3840, Height: 2160})
+	if err != nil || len(previous) != 6 || previous[4].Height != 1440 || previous[4].Bitrate != 9904 || previous[5].Height != 2160 {
+		t.Fatalf("v2 retry must keep all five variants: %+v %v", previous, err)
+	}
+	for _, tc := range []struct {
+		w, h int
+		want string
+	}{
+		{3840, 2160, "preview.mp4:640x360 720p/index.m3u8:1280x720 1080p/index.m3u8:1920x1080"},
+		{640, 360, "preview.mp4:640x360 720p/index.m3u8:640x360"},
+		{900, 1920, "preview.mp4:300x640 720p/index.m3u8:600x1280 1080p/index.m3u8:900x1920"},
+	} {
+		out, err := playbackOutputs(&model.PlaybackJob{Attempt: 2, PlaybackKey: "old", Width: tc.w, Height: tc.h, Profile: model.PlaybackTwoTiersV1})
+		var got []string
+		for _, o := range out {
+			got = append(got, fmt.Sprintf("%s:%dx%d", strings.TrimPrefix(o.Key, "playback/v1/old/2/"), o.Width, o.Height))
+		}
+		if err != nil || strings.Join(got, " ") != tc.want {
+			t.Fatalf("%+v old outputs changed: %v err=%v", tc, got, err)
 		}
 	}
 }
@@ -92,6 +139,42 @@ func TestPlaybackListRejectsUnsafeOrIncompleteMedia(t *testing.T) {
 	}
 }
 
+func TestPlaybackRetryClassification(t *testing.T) {
+	ctx := context.Background()
+	job := &model.PlaybackJob{Width: 3840, Height: 2160, ParentJobId: "parent"}
+	for _, tc := range []struct {
+		code int
+		want string
+	}{
+		{0, "transient"}, {408, "transient"}, {429, "transient"}, {503, "transient"}, {403, "output"}, {404, "output"},
+	} {
+		transport := imsTransport(func(r *http.Request) (*http.Response, error) {
+			if tc.code == 0 {
+				return nil, errors.New("connection lost")
+			}
+			return imsReply(tc.code, "{}")
+		})
+		store := &OSSStorage{Bucket: "demo", Endpoint: "oss-cn-hangzhou.aliyuncs.com", KeyId: "id", KeySecret: "test", client: &http.Client{Transport: transport}}
+		const key = "playback/v1/key/1/preview.mp4"
+		_, getErr := playbackRead(ctx, store, key, 32)
+		_, headErr := playbackSize(ctx, store, key)
+		putErr := putPlaybackList(ctx, store, "playback/v1/key/1/master.m3u8", []byte("#EXTM3U"))
+		checkErr := checkPlaybackSegments(ctx, store, []playbackSegment{{key: key}}, IMSOutput{})
+		for _, err := range []error{getErr, headErr, putErr, checkErr} {
+			if playbackFailure(err) != tc.want {
+				t.Fatalf("OSS HTTP %d, got %v, want %s", tc.code, err, tc.want)
+			}
+		}
+		err := runPlaybackStep(ctx, imsTestClient(t, transport), store, job)
+		if tc.want == "transient" && playbackFailure(err) != "transient" || tc.want != "transient" && !IsIMSTerminal(err) {
+			t.Fatalf("IMS HTTP %d, got %v", tc.code, err)
+		}
+	}
+	if playbackFailure(context.DeadlineExceeded) != "transient" || playbackFailure(errPlaybackOutput) != "output" {
+		t.Fatal("timeout and invalid content must be distinct")
+	}
+}
+
 type playbackFakeClient struct {
 	token string
 	count int
@@ -99,7 +182,7 @@ type playbackFakeClient struct {
 
 func (m *playbackFakeClient) Submit(_ context.Context, key, token string, outputs []IMSOutput) (string, error) {
 	m.count++
-	if key != "source.mp4" || len(outputs) != 2 || token == "" || m.token != "" && m.token != token {
+	if key != "source.mp4" || len(outputs) != 4 || token == "" || m.token != "" && m.token != token {
 		return "", errors.New("unexpected submission")
 	}
 	m.token = token
@@ -117,13 +200,13 @@ func (m *playbackFakeClient) Poll(_ context.Context, id string, outputs []IMSOut
 
 func TestPlaybackEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	job := &model.PlaybackJob{Width: 640, Height: 360, Duration: 2, Attempt: 1, PlaybackKey: "abc", InputKey: "source.mp4", Status: model.PlaybackProcessing}
+	job := &model.PlaybackJob{Width: 1080, Height: 1920, Duration: 2, Attempt: 1, PlaybackKey: "abc", InputKey: "source.mp4", Status: model.PlaybackProcessing}
 	client := new(playbackFakeClient)
 	var mu sync.Mutex
 	objects := map[string][]byte{
 		"preview.mp4":     []byte("\x00\x00\x00\x18ftypisom"),
-		"720p/index.m3u8": []byte("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n0.ts\n#EXTINF:1,\n1.ts\n#EXT-X-ENDLIST\n"),
-		"720p/0.ts":       []byte("placeholder"),
+		"480p/index.m3u8": []byte("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n0.ts\n#EXTINF:1,\n1.ts\n#EXT-X-ENDLIST\n"),
+		"480p/0.ts":       []byte("placeholder"),
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == "" || !strings.HasPrefix(r.URL.Path, "/prefix/playback/v1/abc/1/") {
@@ -159,7 +242,7 @@ func TestPlaybackEndToEnd(t *testing.T) {
 	defer srv.Close()
 	store := (&OSSStorage{Bucket: "demo", Endpoint: "oss-cn-hangzhou.aliyuncs.com", KeyId: "id", KeySecret: "test", Prefix: "prefix", BaseUrl: "https://edge.example", client: srv.Client()}).WithAPIBase(srv.URL)
 	step := func() error { return runPlaybackStep(ctx, client, store, job) }
-	if step() == nil || job.ParentJobId != "" {
+	if playbackFailure(step()) != "transient" || job.ParentJobId != "" {
 		t.Fatal("expected lost response")
 	}
 	if err := step(); err != nil || job.ParentJobId != "parent" {
@@ -172,17 +255,22 @@ func TestPlaybackEndToEnd(t *testing.T) {
 		if !FFmpegAvailable() || !FFprobeAvailable() {
 			t.Skip("requires ffmpeg and ffprobe for TS checks")
 		}
-		data, err := exec.CommandContext(ctx, FFmpegBin(), "-loglevel", "error", "-f", "lavfi", "-i", "color=size=640x360:rate=24:duration=1", "-c:v", "libx264", "-threads", "1", "-f", "mpegts", "pipe:1").Output()
-		if err != nil {
-			t.Fatal(err)
+		for _, size := range []struct{ w, h int }{{480, 854}, {720, 1280}, {1080, 1920}} {
+			color := fmt.Sprintf("color=size=%dx%d:rate=6:duration=1", size.w, size.h)
+			data, err := exec.CommandContext(ctx, FFmpegBin(), "-loglevel", "error", "-f", "lavfi", "-i", color, "-c:v", "libx264", "-threads", "1", "-f", "mpegts", "pipe:1").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			dir := fmt.Sprintf("%dp/", size.w)
+			objects[dir+"index.m3u8"] = objects["480p/index.m3u8"]
+			objects[dir+"0.ts"] = data
+			objects[dir+"1.ts"] = data
+			mu.Unlock()
 		}
-		mu.Lock()
-		objects["720p/0.ts"] = data
-		objects["720p/1.ts"] = data
-		mu.Unlock()
 		segments := []playbackSegment{{key: "playback/v1/abc/1/720p/0.ts"}}
-		if err := checkPlaybackSegments(ctx, store, segments, IMSOutput{Width: 360, Height: 640}); !errors.Is(err, errPlaybackOutput) {
-			t.Fatal("accepted landscape frames for a portrait rendition")
+		if err := checkPlaybackSegments(ctx, store, segments, IMSOutput{Width: 1280, Height: 720}); !errors.Is(err, errPlaybackOutput) {
+			t.Fatal("accepted portrait frames for a landscape rendition")
 		}
 		if err := step(); err != nil {
 			t.Fatal(err)
@@ -191,14 +279,19 @@ func TestPlaybackEndToEnd(t *testing.T) {
 			t.Fatalf("replay with existing immutable manifest: %v", err)
 		}
 		var inventory map[string]int64
-		if json.Unmarshal([]byte(job.Inventory), &inventory) != nil || len(inventory) != 6 || job.Status != model.PlaybackReady ||
+		if json.Unmarshal([]byte(job.Inventory), &inventory) != nil || len(inventory) != 14 || job.Status != model.PlaybackReady ||
 			job.HLSUrl != "https://edge.example/prefix/playback/v1/abc/1/master.m3u8" || client.count != 2 {
 			t.Fatalf("incomplete write: %+v", job)
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if !bytes.Contains(objects["master.m3u8"], []byte("720p/stream.m3u8")) || !bytes.Contains(objects["720p/stream.m3u8"], []byte("1.ts")) {
-			t.Fatal("missing HLS paths")
+		for _, target := range []string{"480x854\n480p", "720x1280\n720p", "1080x1920\n1080p"} {
+			if !bytes.Contains(objects["master.m3u8"], []byte("RESOLUTION="+target+"/stream.m3u8")) {
+				t.Fatalf("missing HLS variant %s", target)
+			}
+		}
+		if bytes.Contains(objects["master.m3u8"], []byte("preview.mp4")) || !bytes.Contains(objects["720p/stream.m3u8"], []byte("1.ts")) {
+			t.Fatal("unexpected HLS paths")
 		}
 	})
 }

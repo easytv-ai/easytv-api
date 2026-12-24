@@ -116,6 +116,12 @@ func buildModelDetailView(info service.ModelInfo, price *model.ModelPrice, detai
 	view["vendor"] = detail.Vendor
 	view["pricing_version"] = detail.PricingVersion
 	view["gateway_available"] = true
+	if detail.DetailSource != "" {
+		view["detail_source"] = detail.DetailSource
+	}
+	if detail.ParamsSource != "" {
+		view["params_source"] = detail.ParamsSource
+	}
 	if len(detail.Endpoints) > 0 && json.Valid(detail.Endpoints) {
 		view["endpoints"] = detail.Endpoints
 	}

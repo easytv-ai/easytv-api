@@ -107,7 +107,11 @@ func playbackRequest(ctx context.Context, s *OSSStorage, key, method string, bod
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, errPlaybackOutput
+		return nil, errPlaybackTransient
+	}
+	if res.StatusCode == http.StatusRequestTimeout || res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
+		res.Body.Close()
+		return nil, errPlaybackTransient
 	}
 	return res, nil
 }
@@ -125,7 +129,10 @@ func playbackRead(ctx context.Context, s *OSSStorage, key string, limit int64) (
 		limit = maxManifestBytes + 1
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit))
-	if err != nil || len(data) == 0 || limit == maxManifestBytes+1 && len(data) > maxManifestBytes {
+	if err != nil {
+		return nil, errPlaybackTransient
+	}
+	if len(data) == 0 || limit == maxManifestBytes+1 && len(data) > maxManifestBytes {
 		return nil, errPlaybackOutput
 	}
 	return data, nil
@@ -155,7 +162,10 @@ func putPlaybackList(ctx context.Context, s *OSSStorage, key string, body []byte
 	}
 	if res.StatusCode == http.StatusConflict {
 		old, err := playbackRead(ctx, s, key, 0)
-		if err == nil && bytes.Equal(old, body) {
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(old, body) {
 			return nil
 		}
 	}
@@ -163,8 +173,11 @@ func putPlaybackList(ctx context.Context, s *OSSStorage, key string, body []byte
 }
 
 func checkPlaybackSegments(ctx context.Context, s *OSSStorage, segments []playbackSegment, expected IMSOutput) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	if len(segments) == 0 {
+		return errPlaybackOutput
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	// 有界并发，分片数不决定协程数。每个下标仅由一个协程写入。
 	var wg sync.WaitGroup
 	const workers = 6
@@ -175,42 +188,52 @@ func checkPlaybackSegments(ctx context.Context, s *OSSStorage, segments []playba
 			for i := start; i < len(segments); i += workers {
 				size, err := playbackSize(ctx, s, segments[i].key)
 				if err != nil {
-					cancel()
+					cancel(err)
 					return
 				}
 				segments[i].size = size
 			}
 		}(slot)
 	}
+	// 首尾抽帧与分片 HEAD 重叠，每次只解一路视频。只传 key，避免读写同一条 size。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := checkPlaybackFrame(ctx, s, segments[0].key, expected); err != nil {
+			cancel(err)
+		} else if len(segments) > 1 {
+			if err := checkPlaybackFrame(ctx, s, segments[len(segments)-1].key, expected); err != nil {
+				cancel(err)
+			}
+		}
+	}()
 	wg.Wait()
-	if ctx.Err() != nil {
+	return context.Cause(ctx)
+}
+
+func checkPlaybackFrame(ctx context.Context, s *OSSStorage, key string, expected IMSOutput) error {
+	// 4K 约 20 Mbps，6 秒的 TS 通常超过 8 MiB。按两倍目标分片长度留余量，限制回源内存。
+	limit := max(int64(8<<20), int64(expected.Bitrate+96)*1000*6*2/8)
+	data, err := playbackRead(ctx, s, key, limit)
+	if err != nil {
+		return err
+	}
+	// 只看显示比例无法区分非方形像素拉伸与真实高清码流。复用首尾分片，不额外回源。
+	probe := exec.CommandContext(ctx, FFprobeBin(), "-v", "error", "-protocol_whitelist", "pipe", "-f", "mpegts",
+		"-select_streams", "v:0", "-show_entries", "stream=codec_type,width,height", "-of", "json", "pipe:0")
+	probe.Stdin = bytes.NewReader(data)
+	info, err := probe.Output()
+	if err != nil {
 		return errPlaybackOutput
 	}
-	for i, seg := range segments {
-		if i != 0 && i != len(segments)-1 {
-			continue
-		}
-		data, err := playbackRead(ctx, s, seg.key, 8<<20)
-		if err != nil {
-			return err
-		}
-		// 只看显示比例无法区分非方形像素拉伸与真实高清码流。复用首尾分片，不额外回源。
-		probe := exec.CommandContext(ctx, FFprobeBin(), "-v", "error", "-protocol_whitelist", "pipe", "-f", "mpegts",
-			"-select_streams", "v:0", "-show_entries", "stream=codec_type,width,height", "-of", "json", "pipe:0")
-		probe.Stdin = bytes.NewReader(data)
-		info, err := probe.Output()
-		if err != nil {
-			return errPlaybackOutput
-		}
-		if _, w, h, _ := parseMediaInfo(info); w != expected.Width || h != expected.Height {
-			return errPlaybackOutput
-		}
-		cmd := exec.CommandContext(ctx, FFmpegBin(), "-v", "error", "-nostdin", "-threads", "1", "-protocol_whitelist", "pipe",
-			"-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=2:2", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
-		cmd.Stdin = bytes.NewReader(data)
-		if frame, err := cmd.Output(); err != nil || len(frame) != 4 {
-			return errPlaybackOutput
-		}
+	if _, w, h, _ := parseMediaInfo(info); w != expected.Width || h != expected.Height {
+		return errPlaybackOutput
+	}
+	cmd := exec.CommandContext(ctx, FFmpegBin(), "-v", "error", "-nostdin", "-threads", "1", "-protocol_whitelist", "pipe",
+		"-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=2:2", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
+	cmd.Stdin = bytes.NewReader(data)
+	if frame, err := cmd.Output(); err != nil || len(frame) != 4 {
+		return errPlaybackOutput
 	}
 	return nil
 }
@@ -240,7 +263,10 @@ func verifyPlayback(ctx context.Context, s *OSSStorage, j *model.PlaybackJob, ou
 		return err
 	}
 	header, err := playbackRead(ctx, s, preview, 32)
-	if err != nil || len(header) < 12 || string(header[4:8]) != "ftyp" {
+	if err != nil {
+		return err
+	}
+	if len(header) < 12 || string(header[4:8]) != "ftyp" {
 		return errPlaybackOutput
 	}
 	inventory := map[string]int64{preview: size}

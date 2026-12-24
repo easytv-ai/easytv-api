@@ -57,6 +57,39 @@ func TestPlaybackIdentityScoped(t *testing.T) {
 	}
 }
 
+func TestPlaybackEditAcceptsOnlyOriginalOrPublicURL(t *testing.T) {
+	w := Work{AssetId: 7, VideoUrl: "source", PreviewUrl: "preview", PlaybackStatus: PlaybackReady}
+	wrongID, wrongURL := 8, "other"
+	if !w.MatchesPlaybackSource(nil, nil) || !w.MatchesPlaybackSource(nil, &w.VideoUrl) ||
+		!w.MatchesPlaybackSource(&w.AssetId, &w.PreviewUrl) || w.MatchesPlaybackSource(&wrongID, &w.PreviewUrl) ||
+		w.MatchesPlaybackSource(nil, &wrongURL) {
+		t.Fatal("incorrect source edit guard")
+	}
+}
+
+func TestPlaybackProfileUpgrade(t *testing.T) {
+	t.Setenv("WORKER_TAG", "dev")
+	a := Asset{UserId: 3, TeamId: 1, Id: 5, FileId: 4, Url: "source.mp4"}
+	const source = "\x00dev\x003/1/5/4\x00object\x00source.mp4"
+	current := NewPlaybackJob(&a, "object")
+	if current.PlaybackKey != digest("ims-v3"+source) || current.MatchesPlaybackKey("") {
+		t.Fatal("new publications must use the current profile")
+	}
+	other := a
+	other.TeamId++
+	for version, want := range map[string]PlaybackProfile{
+		"ims-v1": PlaybackTwoTiersV1, "ims-v2": PlaybackFiveTiersV2, "ims-v3": PlaybackFourTiers,
+	} {
+		key := digest(version + source)
+		if got, ok := current.ProfileForKey(key); !ok || got != want || !current.MatchesPlaybackKey(key) {
+			t.Fatalf("cannot resume %s with original profile", version)
+		}
+		if NewPlaybackJob(&a, "different").MatchesPlaybackKey(key) || NewPlaybackJob(&other, "object").MatchesPlaybackKey(key) {
+			t.Fatalf("%s retry crossed source or workspace", version)
+		}
+	}
+}
+
 func TestPlaybackLeaseAndPublication(t *testing.T) {
 	m := mockMediaDB(t)
 	job := &PlaybackJob{PlaybackKey: "v", Lease: 4, Status: PlaybackReady, PreviewUrl: "preview.mp4", HLSUrl: "master.m3u8", UserId: 2, AssetId: 7}
@@ -139,5 +172,29 @@ func TestPlaybackClaimAndRetry(t *testing.T) {
 	}
 	if err := m.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPlaybackTransientRetryPreservesSubmission(t *testing.T) {
+	t.Setenv("WORKER_TAG", "dev")
+	for _, parent := range []string{"", "existing"} {
+		m := mockMediaDB(t)
+		w := &Work{Id: 9, UserId: 7, AssetId: 8, PlaybackKey: "abc", PlaybackStatus: PlaybackFailed}
+		m.ExpectBegin()
+		m.ExpectQuery("SELECT .* FROM .playback_job. .*FOR UPDATE").WillReturnRows(
+			sqlmock.NewRows([]string{"playback_key", "user_id", "asset_id", "attempt", "parent_job_id", "last_error"}).
+				AddRow("abc", 7, 8, 2, parent, "transient"))
+		m.ExpectQuery("SELECT .* FROM .work. .*FOR UPDATE").WillReturnRows(
+			sqlmock.NewRows([]string{"id", "status", "playback_status"}).AddRow(9, WorkStatusDraft, PlaybackFailed))
+		m.ExpectExec("UPDATE .playback_job. SET .failures.=.,.last_error.=.,.next_at.=.,.started_at.=.,.status.=.,.updated_at.=. WHERE .*playback_key.*").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		m.ExpectExec("UPDATE .work. SET .*playback_status.*").WillReturnResult(sqlmock.NewResult(0, 1))
+		m.ExpectCommit()
+		if err := RetryPlayback(w); err != nil || w.PlaybackStatus != PlaybackQueued {
+			t.Fatalf("transient retry failed: %v", err)
+		}
+		if err := m.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

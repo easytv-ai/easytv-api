@@ -419,7 +419,7 @@ func AdminUpdateWork(c *gin.Context) {
 			respondModelError(c, err, "查询作品失败")
 			return
 		}
-		if req.AssetId != nil && *req.AssetId != current.AssetId || req.VideoUrl != nil && *req.VideoUrl != current.VideoUrl {
+		if !current.MatchesPlaybackSource(req.AssetId, req.VideoUrl) {
 			common.ApiErrorMsg(c, "已发布作品不能直接替换成片，请另发作品")
 			return
 		}

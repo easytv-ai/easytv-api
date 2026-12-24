@@ -119,6 +119,8 @@ func gatewayGet(baseUrl, path, apiKey string) ([]byte, error) {
 	return gatewayGetLang(baseUrl, path, apiKey, "")
 }
 
+var errGatewayNotFound = errors.New("网关 404")
+
 // gatewayGetLang 同 gatewayGet，额外带上 Accept-Language（网关据此本地化 description / tags / category）。
 func gatewayGetLang(baseUrl, path, apiKey, lang string) ([]byte, error) {
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(baseUrl, "/")+path, nil)
@@ -140,10 +142,20 @@ func gatewayGetLang(baseUrl, path, apiKey, lang string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if res.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%w：%s", errGatewayNotFound, gatewayErrorMessage(data))
+	}
 	if res.StatusCode >= 400 {
 		return nil, fmt.Errorf("网关 %d：%s", res.StatusCode, gatewayErrorMessage(data))
 	}
 	return data, nil
+}
+
+const publicImageCatalog = "https://api.easyai.com"
+
+func isOfficialEasyAPICatalog(baseURL string) bool {
+	baseURL = strings.TrimRight(baseURL, "/")
+	return baseURL == "https://token.easyapi.com" || baseURL == "https://api.easyapi.com"
 }
 
 func readGatewayPricing(baseUrl string) (*gatewayPricingResp, error) {
@@ -158,8 +170,8 @@ func readGatewayPricing(baseUrl string) (*gatewayPricingResp, error) {
 		return nil, err
 	}
 	// 只给官方站补价格，不改变自建网关的模型列表，也不切换生成请求的路由。
-	if path == "/pricing" && (baseUrl == "https://token.easyapi.com" || baseUrl == "https://api.easyapi.com") {
-		supplementImagePrices(body, "https://api.easyai.com")
+	if path == "/pricing" && isOfficialEasyAPICatalog(baseUrl) {
+		supplementImagePrices(body, publicImageCatalog)
 	}
 	return body, nil
 }
