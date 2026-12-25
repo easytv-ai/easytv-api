@@ -57,6 +57,7 @@ var errResultTooLarge = fmt.Errorf("产物超过 %d MB 上限", easyAPIDownloadL
 
 // EasyAPIProvider 通过 EasyAPI 网关执行生成任务。
 type EasyAPIProvider struct {
+	meter   *service.TokenMeter
 	baseUrl string
 	apiKey  string
 	models  []service.ModelInfo
@@ -176,6 +177,9 @@ func (p *EasyAPIProvider) Submit(task *model.GenerationTask) error {
 		}
 	} else if err := model.SetTaskRunning(task.Id); err != nil {
 		return err
+	}
+	if task.MeterRate > 0 {
+		p = service.MeterTaskProvider(p, task).(*EasyAPIProvider)
 	}
 	switch task.Type {
 	case model.TaskTypeText:
@@ -517,6 +521,9 @@ func (p *EasyAPIProvider) ChatStreamContext(ctx context.Context, modelName, prom
 		body["messages"] = []map[string]any{{"role": "user", "content": content}}
 	}
 	body["stream"] = true
+	if p.meter != nil {
+		body["stream_options"] = map[string]bool{"include_usage": true}
+	}
 	return p.requestChatStream(ctx, body, onDelta)
 }
 
@@ -551,10 +558,14 @@ func (p *EasyAPIProvider) requestChatStream(ctx context.Context, body map[string
 			low := strings.ToLower(msg)
 			if strings.Contains(low, "stream") && (strings.Contains(low, "unsupported") || strings.Contains(low, "not support") || strings.Contains(low, "不支持")) {
 				delete(body, "stream")
+				delete(body, "stream_options")
 				return p.requestChatStream(ctx, body, onDelta)
 			}
 		}
 		return "", gatewayCallError(res.StatusCode, "/v1/chat/completions", msg)
+	}
+	if err := p.meter.Record(res.Header.Get("X-EasyAPI-Request-Id")); err != nil {
+		return "", err
 	}
 	reader := bufio.NewReader(res.Body)
 	for {
@@ -579,7 +590,7 @@ func (p *EasyAPIProvider) requestChatStream(ctx context.Context, body map[string
 		}
 		return finishChatJSON(data, onDelta)
 	}
-	return readChatSSE(reader, onDelta)
+	return readChatStream(reader, onDelta, p.meter != nil)
 }
 
 func chatFinishError(reason string) error {
@@ -625,6 +636,11 @@ func finishChatJSON(data []byte, onDelta func(string, string)) (string, error) {
 }
 
 func readChatSSE(r io.Reader, onDelta func(string, string)) (string, error) {
+	return readChatStream(r, onDelta, false)
+}
+
+// 计费流继续读完 stop 后的 usage 和 DONE，最终用量以请求号对应的账单为准。
+func readChatStream(r io.Reader, onDelta func(string, string), metered bool) (string, error) {
 	var content strings.Builder
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -675,7 +691,7 @@ func readChatSSE(r io.Reader, onDelta func(string, string)) (string, error) {
 			onDelta(reason, d.Content)
 		}
 		content.WriteString(d.Content)
-		if chunk.Choices[0].FinishReason == "stop" {
+		if !metered && chunk.Choices[0].FinishReason == "stop" {
 			break
 		}
 	}
@@ -745,7 +761,9 @@ func (p *EasyAPIProvider) runText(task *model.GenerationTask) {
 		_ = service.FailTask(task.Id, err.Error())
 		return
 	}
-	_ = service.CompleteTask(task.Id, 0, "", text)
+	if err := service.CompleteTask(task.Id, 0, "", text); err != nil && !errors.Is(err, model.ErrTaskStatus) {
+		_ = service.FailTask(task.Id, "结算失败")
+	}
 }
 
 // ===== 图片 =====
@@ -1757,6 +1775,9 @@ var transcribeHTTP = &http.Client{Timeout: 10 * time.Minute}
 // 网关不认 timestamp_granularities / response_format 时退回 json（只有整段文本，Segments 为空，由调用方均分时间）。
 // language 为空或 auto 时不传，由模型自动识别；diarize 只对名字里带 diarize 的模型有意义，这里只透传。
 func (p *EasyAPIProvider) Transcribe(modelName string, file io.Reader, filename, language string, diarize bool) (service.TranscribeResult, error) {
+	if model.IsSpeechOnly(modelName) {
+		return service.TranscribeResult{}, errors.New("语音合成和实时对话模型不支持文件转写")
+	}
 	data, err := io.ReadAll(file)
 	if err != nil {
 		return service.TranscribeResult{}, err
@@ -2260,6 +2281,11 @@ func (p *EasyAPIProvider) doWithReceipt(ctx context.Context, client *http.Client
 			return nil, err
 		}
 		if res.StatusCode < 400 {
+			if method == http.MethodPost && (path == "/v1/chat/completions" || path == "/v1/audio/speech" || path == "/v1/audio/transcriptions") {
+				if err := p.meter.Record(res.Header.Get("X-EasyAPI-Request-Id")); err != nil {
+					return nil, err
+				}
+			}
 			return data, nil
 		}
 		if gatewayShouldRetry(res.StatusCode) && (receipt == nil || res.StatusCode == 429) && attempt < gatewayRetryMax {

@@ -12,6 +12,7 @@ import (
 	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/router"
+	"easytv-api/setting"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gin-gonic/gin"
@@ -190,11 +191,24 @@ func TestSmsLogin(t *testing.T) {
 	mock := initMockDB(t)
 	r = initTestRouter()
 	common.RegisterVerificationCodeWithKey(mobile, "123456", common.SmsLoginPurpose)
-	// 手机号未注册（Unscoped 查询，0 行）→ 自动注册（GORM 写操作默认带事务）
-	mock.ExpectQuery("SELECT .* FROM `user` WHERE username").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	// 手机号未注册，使用运营自定义的礼包，完整检查注册事务及签发结果。
+	for key, value := range map[string]string{setting.GrowthSignupPoints: "17", setting.GrowthSignupValidDays: "6", setting.GrowthSignupDailyIpLimit: "2"} {
+		old, _ := model.CachedSetting(key)
+		model.SetSettingCache(key, value)
+		t.Cleanup(func() { model.SetSettingCache(key, old) })
+	}
+	mock.ExpectQuery("SELECT .* FROM .user. WHERE username").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery("SELECT count.*user.*aff_code").WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(0))
+	mock.ExpectQuery("SELECT GET_LOCK").WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(1))
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO `user`").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectQuery("SELECT count.*track_event").WillReturnRows(sqlmock.NewRows([]string{"n"}).AddRow(1))
+	mock.ExpectExec("INSERT INTO .user.").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("INSERT INTO .track_event.").WillReturnResult(sqlmock.NewResult(2, 1))
+	mock.ExpectExec("INSERT INTO .point_lot.").WillReturnResult(sqlmock.NewResult(3, 1))
+	mock.ExpectQuery("SELECT .*point_lot").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(17))
+	mock.ExpectExec("INSERT INTO .point_log.").WillReturnResult(sqlmock.NewResult(4, 1))
 	mock.ExpectCommit()
+	mock.ExpectExec("SELECT RELEASE_LOCK").WillReturnResult(sqlmock.NewResult(0, 1))
 	// setupLogin：记录登录时间 → 读用户（access_token 为空）→ 查重 → 写入新 token
 	mock.ExpectBegin()
 	mock.ExpectExec("UPDATE `user` SET .*last_login_at").WillReturnResult(sqlmock.NewResult(1, 1))
@@ -218,6 +232,46 @@ func TestSmsLogin(t *testing.T) {
 	}
 	data, _ := resp["data"].(map[string]any)
 	if data == nil || data["access_token"] == nil || data["access_token"] == "" {
-		t.Fatalf("sms login should return access_token: resp=%v", resp)
+		t.Fatal("sms login should return access_token")
+	}
+	gift, _ := data["signup_gift"].(map[string]any)
+	if gift["points"] != float64(17) || gift["valid_days"] != float64(6) {
+		t.Fatalf("unexpected signup gift: %v", gift)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPublicGrowthSettingsAndRegistration(t *testing.T) {
+	initMockDB(t)
+	r := initTestRouter()
+	for key, value := range map[string]string{
+		"RegisterEnabled": "false", "PasswordLoginEnabled": "false", setting.GrowthSignupPoints: "50", setting.GrowthTaskFirstCanvas: "5", setting.GrowthTaskFirstVideo: "10", setting.GrowthTaskFirstWork: "20", setting.GrowthTaskFirstInvite: "", setting.GrowthTaskValidDays: "0", setting.GrowthInviteInviteePoints: "0", setting.GrowthPartnerRebateMonths: "0", setting.GrowthBonusDefaultValidDays: "0", setting.GrowthBonusPointsValidDays: "12",
+	} {
+		old, _ := model.CachedSetting(key)
+		model.SetSettingCache(key, value)
+		t.Cleanup(func() { model.SetSettingCache(key, old) })
+	}
+	_, resp := do(t, r, "GET", "/app/config", "", nil)
+	data := resp["data"].(map[string]any)
+	if data["registration_enabled"] != false || data["password_register_enabled"] != false || data["password_login_enabled"] != false {
+		t.Fatal("unexpected login switches")
+	}
+	g := data["growth"].(map[string]any)
+	tasks := g["task_points"].(map[string]any)
+	if len(tasks) != 4 || tasks["first_canvas"] != 5.0 || tasks["first_video"] != 10.0 || tasks["first_work"] != 20.0 || tasks["first_invite"] != 100.0 {
+		t.Fatal(tasks)
+	}
+	if g["signup_points"] != 50.0 || g["task_valid_days"] != 30.0 || g["invite_invitee_points"] != 0.0 || g["partner_rebate_months"] != 0.0 {
+		t.Fatal("invalid growth values")
+	}
+	cfg := setting.GetGrowthConfig()
+	if cfg.BonusPointsValidDays != 12 || cfg.BonusDefaultValidDays != 0 {
+		t.Fatal("bonus eligibility and point validity must be independent")
+	}
+	_, resp = do(t, r, "POST", "/user/register", "{}", nil)
+	if resp["success"] != false || !strings.Contains(fmt.Sprint(resp["message"]), "未开放") {
+		t.Fatal(resp)
 	}
 }

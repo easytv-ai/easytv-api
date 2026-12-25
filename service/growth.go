@@ -25,18 +25,6 @@ func GiftPointsWithBiz(userId, points, validDays int, bizNo, reason string) erro
 	})
 }
 
-// GrantSignupGift 注册礼包；GrowthSignupPoints 为 0 时不发。
-func GrantSignupGift(userId int) {
-	cfg := setting.GetGrowthConfig()
-	if cfg.SignupPoints <= 0 {
-		return
-	}
-	if err := GiftPointsWithBiz(userId, cfg.SignupPoints, cfg.SignupValidDays, setting.GrowthReasonSignupGift,
-		fmt.Sprintf("新人礼包 %d 积分", cfg.SignupPoints)); err != nil {
-		common.SysError(fmt.Sprintf("signup gift failed user=%d: %v", userId, err))
-	}
-}
-
 // 任务中文名（给 point_log.reason 与 GET /user/tasks 用）。
 var growthTaskTitles = map[string]string{
 	setting.GrowthTaskKeyFirstCanvas: "创建第一个画布",
@@ -63,17 +51,21 @@ func CompleteUserTask(userId int, key string) bool {
 	if !ok {
 		return false
 	}
+	return grantGrowthTaskOnce(userId, key, points, cfg.TaskValidDays)
+}
+
+func grantGrowthTaskOnce(userId int, key string, points, validDays int) bool {
 	granted := false
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		inserted, err := model.InsertUserTaskOnce(tx, userId, key, points)
 		if err != nil || !inserted {
 			return err
 		}
-		granted = true
 		if points <= 0 {
 			return nil
 		}
-		_, err = model.GrantPoints(tx, userId, model.LotSourceGift, points, common.GetTimestamp()+int64(cfg.TaskValidDays)*86400, 0, 0,
+		granted = true
+		_, err = model.GrantPoints(tx, userId, model.LotSourceGift, points, common.GetTimestamp()+int64(validDays)*86400, 0, 0,
 			model.PointLogGrant, model.PointsBizSystem, setting.GrowthReasonTaskPrefix+key,
 			fmt.Sprintf("新手任务「%s」奖励 %d 积分", GrowthTaskTitle(key), points), 0)
 		return err
@@ -126,16 +118,26 @@ func GetUserTasksSummary(userId int) (*UserTasksSummary, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &UserTasksSummary{ValidDays: cfg.TaskValidDays}
+	return taskSummary(cfg, done), nil
+}
+
+func taskSummary(cfg setting.GrowthConfig, done map[string]*model.UserTask) *UserTasksSummary {
+	out := &UserTasksSummary{Tasks: []UserTaskView{}, ValidDays: cfg.TaskValidDays}
 	for _, key := range setting.GrowthTaskKeys {
 		v := UserTaskView{Key: key, Title: GrowthTaskTitle(key), Points: cfg.TaskPoints[key]}
 		if t := done[key]; t != nil {
 			v.Status, v.DoneAt, v.Points = 1, t.DoneAt, t.Points
-			out.Done++
-			out.EarnedPoints += t.Points
+			if t.Points > 0 {
+				out.Done++
+				out.EarnedPoints += t.Points
+			}
+		}
+		// 关闭的任务不占进度。已获奖励按历史实发值保留。
+		if v.Points <= 0 {
+			continue
 		}
 		out.TotalPoints += v.Points
 		out.Tasks = append(out.Tasks, v)
 	}
-	return out, nil
+	return out
 }

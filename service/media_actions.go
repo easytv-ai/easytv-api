@@ -503,7 +503,16 @@ func pickModelsByAbility(prices []*model.ModelPrice, ability string) []string {
 	out := []string{}
 	for _, name := range pickPricedModelsByAbility(prices, ability) {
 		p := findPrice(prices, name)
-		if p == nil || FindProvider(p.Type, p.Model) == nil {
+		if p == nil {
+			continue
+		}
+		provider := FindProvider(p.Type, p.Model)
+		if ability == model.AbilityTranscribe {
+			if _, ok := provider.(Transcriber); !ok {
+				continue
+			}
+		}
+		if provider == nil {
 			continue
 		}
 		out = append(out, name)

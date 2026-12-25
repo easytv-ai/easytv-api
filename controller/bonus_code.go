@@ -11,6 +11,7 @@ import (
 	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/service"
+	"easytv-api/setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -58,38 +59,62 @@ func GetMyBonusRecord(c *gin.Context) {
 // ===== 管理侧 =====
 
 type bonusCodePayload struct {
-	Code                   string  `json:"code"`
-	Kind                   int     `json:"kind"`
-	PartnerName            string  `json:"partner_name"`
-	PartnerUserId          int     `json:"partner_user_id"`
-	BonusPoints            int     `json:"bonus_points"`
-	BonusValidDays         int     `json:"bonus_valid_days"`
-	FirstRechargeRate      float64 `json:"first_recharge_rate"`
-	FirstRechargeCapPoints int     `json:"first_recharge_cap_points"`
-	RewardValidDays        int     `json:"reward_valid_days"`
-	MemberDays             int     `json:"member_days"`
-	PlanCode               string  `json:"plan_code"`
-	MaxClaims              int     `json:"max_claims"`
-	StartsAt               int64   `json:"starts_at"`
-	ExpiresAt              int64   `json:"expires_at"`
-	Status                 *int    `json:"status"`
-	Remark                 string  `json:"remark"`
+	Code                   string   `json:"code"`
+	Kind                   int      `json:"kind"`
+	PartnerName            string   `json:"partner_name"`
+	PartnerUserId          int      `json:"partner_user_id"`
+	BonusPoints            int      `json:"bonus_points"`
+	BonusValidDays         int      `json:"bonus_valid_days"`
+	FirstRechargeRate      *float64 `json:"first_recharge_rate"`
+	FirstRechargeCapPoints int      `json:"first_recharge_cap_points"`
+	RewardValidDays        int      `json:"reward_valid_days"`
+	MemberDays             int      `json:"member_days"`
+	PlanCode               string   `json:"plan_code"`
+	MaxClaims              int      `json:"max_claims"`
+	StartsAt               int64    `json:"starts_at"`
+	ExpiresAt              int64    `json:"expires_at"`
+	Status                 *int     `json:"status"`
+	Remark                 string   `json:"remark"`
+}
+
+// 新建时只有首充类口令自动启用加赠，其他类型仍可显式叠加，0 为关闭。
+func (p *bonusCodePayload) useDefaultRate(cfg setting.GrowthConfig) {
+	if p.FirstRechargeRate == nil && p.Kind == model.BonusKindFirstRecharge {
+		p.FirstRechargeRate = &cfg.BonusDefaultRechargeRate
+	}
+}
+
+func (p bonusCodePayload) rate() float64 {
+	if p.FirstRechargeRate == nil {
+		return 0
+	}
+	return *p.FirstRechargeRate
+}
+
+func bonusDefaults(cfg setting.GrowthConfig) bonusCodePayload {
+	return bonusCodePayload{BonusValidDays: setting.DefaultBonusGiftDays, FirstRechargeCapPoints: cfg.BonusDefaultCapPoints, RewardValidDays: cfg.BonusDefaultValidDays}
+}
+
+func AdminBonusDefaults(c *gin.Context) {
+	cfg := setting.GetGrowthConfig()
+	p := bonusDefaults(cfg)
+	common.ApiSuccess(c, gin.H{"bonus_valid_days": p.BonusValidDays, "first_recharge_rate": cfg.BonusDefaultRechargeRate, "first_recharge_cap_points": p.FirstRechargeCapPoints, "reward_valid_days": p.RewardValidDays})
 }
 
 func (p bonusCodePayload) validate() string {
 	if p.Kind < 1 || p.Kind > 3 {
 		return "类型无效"
 	}
-	if p.BonusPoints < 0 || p.MemberDays < 0 || p.MaxClaims < 0 || p.FirstRechargeCapPoints < 0 {
+	if p.RewardValidDays < 0 || p.BonusPoints < 0 || p.MemberDays < 0 || p.MaxClaims < 0 || p.FirstRechargeCapPoints < 0 {
 		return "数值不能为负"
 	}
-	if p.FirstRechargeRate < 0 || p.FirstRechargeRate > 5 {
+	if p.rate() < 0 || p.rate() > 5 {
 		return "首充加赠比例需在 0~5 之间"
 	}
 	if p.ExpiresAt > 0 && p.StartsAt > 0 && p.ExpiresAt <= p.StartsAt {
 		return "结束时间需晚于开始时间"
 	}
-	if p.BonusPoints == 0 && p.FirstRechargeRate == 0 && p.MemberDays == 0 {
+	if p.BonusPoints == 0 && p.rate() == 0 && p.MemberDays == 0 {
 		return "红包积分、首充加赠、会员天数至少填一项"
 	}
 	return ""
@@ -98,14 +123,14 @@ func (p bonusCodePayload) validate() string {
 func (p bonusCodePayload) apply(b *model.BonusCode) {
 	b.Kind, b.PartnerName, b.PartnerUserId = p.Kind, strings.TrimSpace(p.PartnerName), p.PartnerUserId
 	b.BonusPoints, b.BonusValidDays = p.BonusPoints, p.BonusValidDays
-	b.FirstRechargeRate, b.FirstRechargeCapPoints, b.RewardValidDays = p.FirstRechargeRate, p.FirstRechargeCapPoints, p.RewardValidDays
+	b.FirstRechargeRate, b.FirstRechargeCapPoints, b.RewardValidDays = p.rate(), p.FirstRechargeCapPoints, p.RewardValidDays
 	b.MemberDays, b.PlanCode = p.MemberDays, strings.TrimSpace(p.PlanCode)
 	b.MaxClaims, b.StartsAt, b.ExpiresAt, b.Remark = p.MaxClaims, p.StartsAt, p.ExpiresAt, strings.TrimSpace(p.Remark)
 	if p.Status != nil {
 		b.Status = *p.Status
 	}
 	if b.BonusValidDays <= 0 {
-		b.BonusValidDays = 30
+		b.BonusValidDays = setting.DefaultBonusGiftDays
 	}
 }
 
@@ -126,11 +151,13 @@ func AdminGetBonusCodes(c *gin.Context) {
 
 // AdminCreateBonusCode POST /admin/bonus-code
 func AdminCreateBonusCode(c *gin.Context) {
-	var req bonusCodePayload
+	cfg := setting.GetGrowthConfig()
+	req := bonusDefaults(cfg)
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
+	req.useDefaultRate(cfg)
 	code := model.NormalizeBonusCode(req.Code)
 	if len(code) < 3 || len(code) > 32 {
 		common.ApiErrorMsg(c, "口令长度需为 3~32 位")
@@ -207,10 +234,13 @@ func AdminBatchBonusCodes(c *gin.Context) {
 		Prefix string `json:"prefix"`
 		Count  int    `json:"count"`
 	}
+	cfg := setting.GetGrowthConfig()
+	req.bonusCodePayload = bonusDefaults(cfg)
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
+	req.useDefaultRate(cfg)
 	if msg := req.validate(); msg != "" {
 		common.ApiErrorMsg(c, msg)
 		return

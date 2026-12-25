@@ -58,9 +58,10 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 		}
 		return nil, err
 	}
-	if task.MaxCharge != nil && points > *task.MaxCharge {
-		return nil, &remakePriceIncrease{points: points}
+	if task.Type == model.TaskTypeAudio && !price.CanSynthesize() {
+		return nil, errors.New("请选择支持语音合成的模型")
 	}
+
 	// 模型声明了支持的时长 / 分辨率就先挡下来，别让网关回 400 再退款
 	if err := CheckModelParams(price, task.Params); err != nil {
 		return nil, err
@@ -79,22 +80,9 @@ func StartTask(task *model.GenerationTask, provider GenerationProvider) (*model.
 	if err := checkVideoRequest(task, false, price); err != nil {
 		return nil, err
 	}
-	if err := task.Insert(); err != nil {
-		return nil, &ErrTaskModel{Err: err, Msg: "创建任务失败"}
+	if err := insertPricedTask(task, price, points); err != nil {
+		return nil, err
 	}
-	TrackOnce(task.UserId, model.TrackEventFirstTask, map[string]any{"type": task.Type, "model": task.Model})
-	if err := FreezeTaskPoints(task, points); err != nil {
-		_ = model.SetTaskFailed(task.Id, err.Error())
-		if errors.Is(err, model.ErrTaskSkillChanged) {
-			return nil, err
-		}
-		var insufficient model.ErrInsufficientPoints
-		if errors.As(err, &insufficient) {
-			return nil, err
-		}
-		return nil, &ErrTaskModel{Err: err, Msg: "积分扣减失败"}
-	}
-	task.PointsFrozen = points
 	if err := provider.Submit(task); err != nil {
 		_ = FailTask(task.Id, err.Error())
 		task.Status = model.TaskStatusFailed

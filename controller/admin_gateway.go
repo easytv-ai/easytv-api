@@ -274,6 +274,17 @@ func AdminImportGatewayModels(c *gin.Context) {
 
 	autoPromo := req.AutoPromo == nil || *req.AutoPromo
 	reprice := req.Reprice != nil && *req.Reprice
+	var quotes map[string]providers.GatewayModel
+	for _, m := range req.Models {
+		if strings.TrimSpace(m.Unit) == model.PriceUnitMillionTokens {
+			quotes, err = providers.GatewayTokenQuotes()
+			if err != nil {
+				common.ApiErrorMsg(c, "无法核验网关 Token 报价")
+				return
+			}
+			break
+		}
+	}
 	created, updated, skipped, promoted := 0, 0, 0, 0
 	skippedModels := make([]string, 0)
 	promotedModels := make([]string, 0)
@@ -293,16 +304,55 @@ func AdminImportGatewayModels(c *gin.Context) {
 			taskType = model.TaskTypeText
 		}
 		unit := strings.TrimSpace(m.Unit)
+		tokenPricing := ""
 		switch unit {
-		case model.PriceUnitSecond, model.PriceUnitImage, model.PriceUnitCall:
+		case model.PriceUnitMillionTokens:
+			quote := quotes[name]
+			if quote.Type != taskType || quote.Unit != unit || quote.TokenPricing == "" || quote.SuggestPoints <= 0 || quote.SuggestPoints != m.PointsPerUnit {
+				skipped++
+				skippedModels = append(skippedModels, name)
+				continue
+			}
+			tokenPricing = quote.TokenPricing
+			factors = ""
+		case model.PriceUnitSecond, model.PriceUnitImage, model.PriceUnitCall, model.PriceUnitMillionChars, model.PriceUnitMillionSeconds:
 		default:
-			unit = model.PriceUnitCall
+			skipped++
+			skippedModels = append(skippedModels, name)
+			continue
+		}
+		if taskType != model.TaskTypeAudio && (unit == model.PriceUnitMillionChars || unit == model.PriceUnitMillionSeconds) {
+			skipped++
+			skippedModels = append(skippedModels, name)
+			continue
 		}
 		if old, ok := existing[name]; ok {
 			// 已存在：补 type/unit 和空展示名，不改价格与状态
 			fields := map[string]any{}
+			if old.AutoPrice != nil && !*old.AutoPrice || old.Unit == model.PriceUnitMillionTokens && unit != old.Unit {
+				skipped++
+				skippedModels = append(skippedModels, name)
+				continue
+			}
+			if tokenPricing != "" {
+				delta := providers.TokenPriceChanges(old, quotes[name])
+				if !reprice || len(delta) == 0 {
+					skipped++
+					skippedModels = append(skippedModels, name)
+					continue
+				}
+				fields = delta
+			}
 			if old.Type != taskType {
 				fields["type"] = taskType
+			}
+			if taskType == model.TaskTypeAudio && old.Unit != unit {
+				// 不允许仅换单位，保留原数值会把秒价误用为百万单位价。
+				if !reprice || m.PointsPerUnit <= 0 || old.MemberPointsPerUnit != 0 || old.PromoPointsPerUnit != 0 {
+					skipped++
+					skippedModels = append(skippedModels, name)
+					continue
+				}
 			}
 			if old.Unit != unit {
 				fields["unit"] = unit
@@ -373,6 +423,7 @@ func AdminImportGatewayModels(c *gin.Context) {
 			Type:                taskType,
 			Label:               model.PrettyModelName(name),
 			Unit:                unit,
+			TokenPricing:        tokenPricing,
 			PointsPerUnit:       points,
 			AutoPrice:           new(true),
 			AutoParams:          true,
@@ -385,7 +436,7 @@ func AdminImportGatewayModels(c *gin.Context) {
 			skippedModels = append(skippedModels, name)
 			continue
 		}
-		withPromo := autoPromo && service.ApplyNewModelPromo(p)
+		withPromo := tokenPricing == "" && autoPromo && service.ApplyNewModelPromo(p)
 		if err := p.Insert(); err != nil {
 			common.SysError(fmt.Sprintf("import model price failed: %s: %v", name, err))
 			skipped++

@@ -2,10 +2,13 @@ package providers
 
 import (
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"easytv-api/model"
+	"easytv-api/service"
 )
 
 // setupExpressionPricingSettings 用内存缓存固定汇率/折扣，免 DB。
@@ -106,29 +109,24 @@ func TestExpressionPricingImageV1(t *testing.T) {
 	}
 }
 
-// TestExpressionPricingTextV2 文本按量折成固定积分/次。
 func TestExpressionPricingTextV2(t *testing.T) {
 	setupExpressionPricingSettings(t)
 	m := gatewayPricingModel{Model: "step-5", BillingMode: "tiered_expr", BillingExpr: `v2:tier("base", p * 7 + c * 20)`}
-	points, factors, unit, _, warn := buildExpressionPricing(m, 1, model.TaskTypeText)
-	if warn != "" || unit != model.PriceUnitCall || factors != "" {
-		t.Fatalf("warn=%q unit=%q factors=%q", warn, unit, factors)
-	}
-	if math.Abs(points-0.5875) > 1e-6 || ceilPoints(points) != 1 {
-		t.Fatalf("points = %v, want 0.5875 → 1", points)
+	out := buildGatewayModel(m, 1, false)
+	if out.Warning != "" || out.Unit != model.PriceUnitMillionTokens || out.TokenPricing == "" || out.SuggestPoints != 23 {
+		t.Fatal(out)
 	}
 }
 
-// TestExpressionPricingAudioPerSecond 音频统一积分/秒。
-func TestExpressionPricingAudioPerSecond(t *testing.T) {
+func TestExpressionPricingAudioPerMillionChars(t *testing.T) {
 	setupExpressionPricingSettings(t)
 	m := gatewayPricingModel{Model: "qwen-audio-3.0-tts-plus", BillingMode: "tiered_expr", BillingExpr: `v2:tier("speech", p * 140)`}
 	points, _, unit, _, warn := buildExpressionPricing(m, 1, model.TaskTypeAudio)
-	if warn != "" || unit != model.PriceUnitSecond {
+	if warn != "" || unit != model.PriceUnitMillionChars {
 		t.Fatalf("warn=%q unit=%q", warn, unit)
 	}
-	if ceilPoints(points) != 1 {
-		t.Fatalf("points = %v, want ceil 1", points)
+	if ceilPoints(points) != 3500 {
+		t.Fatalf("points = %v, want 3500", points)
 	}
 }
 
@@ -220,5 +218,75 @@ func TestPublicDiscountExpression(t *testing.T) {
 		if q.SuggestPoints != 0 || (d != 0 && q.Warning == "") {
 			t.Fatal(q)
 		}
+	}
+}
+
+func TestAudioGatewaySync(t *testing.T) {
+	setupExpressionPricingSettings(t)
+	fields, ok := ParseGatewayParams([]byte(`{"audio":{"input":["text"],"output":["audio"],"properties":{"voice":{"type":"string"},"speed":{"type":"number"},"volume":{"type":"integer"},"sample_rate":{"type":"integer"}}}}`))
+	if !ok || !fields.SpeechOnly || strings.Join(fields.AudioParams, ",") != "sample_rate,speed,voice,volume" {
+		t.Fatalf("%+v", fields)
+	}
+	p := &model.ModelPrice{Model: "qwen-audio-3.0-tts-plus", Type: model.TaskTypeAudio, Unit: model.PriceUnitSecond, PointsPerUnit: 1, AutoPrice: new(true), Abilities: "transcribe,matting"}
+	if next, known := audioSyncAbilities(p, []string{"audio-speech"}, fields); !known || next != "matting" {
+		t.Fatal(next)
+	}
+	if next, known := audioSyncAbilities(&model.ModelPrice{Model: "custom"}, []string{"audio-transcriptions"}, GatewaySyncFields{}); !known || next != "transcribe" {
+		t.Fatal(next)
+	}
+	m := gatewayPricingModel{Model: p.Model, Endpoints: []string{"audio-speech"}, BillingMode: "tiered_expr", BillingExpr: `v2:tier("speech", p * 140)`}
+	quote := buildGatewayModel(m, 1, true)
+	update := gatewayPriceChanges(p, quote)
+	if update["points_per_unit"] != 3500 || update["unit"] != model.PriceUnitMillionChars {
+		t.Fatalf("%+v %+v", quote, update)
+	}
+	p.AutoPrice = new(false)
+	if len(gatewayPriceChanges(p, quote)) != 0 {
+		t.Fatal("改写手工报价")
+	}
+	p.AutoPrice = new(true)
+	p.MemberPointsPerUnit = 1
+	if len(gatewayPriceChanges(p, quote)) != 0 {
+		t.Fatal("会员价换错单位")
+	}
+	m.ModelDiscount = new(0.4)
+	if q := buildGatewayModel(m, 0.5, true); q.SuggestPoints != 700 {
+		t.Fatalf("折扣或分组倍率错误 %+v", q)
+	}
+	m = gatewayPricingModel{Model: "whisper-1", BillingMode: "tiered_expr", BillingExpr: `v2:tier("asr",seconds*1000)`}
+	if q := buildGatewayModel(m, 1, true); q.SuggestPoints != 25000 || q.Unit != model.PriceUnitMillionSeconds || q.Type != model.TaskTypeAudio {
+		t.Fatalf("%+v", q)
+	}
+	m.BillingExpr = `v2:tier("asr",ai * 40 + c * 5)`
+	if q := buildGatewayModel(m, 1, true); q.Warning != "" || q.SuggestPoints <= 0 || q.Unit != model.PriceUnitMillionTokens || q.TokenPricing == "" {
+		t.Fatalf("混合报价应按 token 结算而非猜测秒价 %+v", q)
+	}
+}
+
+func TestTranscribeGatewayAudioFile(t *testing.T) {
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" || r.Method != http.MethodPost || r.FormValue("model") != "whisper-1" || r.FormValue("language") != "zh" || r.FormValue("timestamp_granularities[]") != "segment" {
+			t.Error("转写请求未使用文件识别端点或缺少参数")
+		}
+		file, header, err := r.FormFile("file")
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		file.Close()
+		if header.Filename != "speech.m4a" {
+			t.Error(header.Filename)
+		}
+		w.Write([]byte(`{"text":"你好","duration":8,"segments":[{"start":1,"end":3,"text":"你好"}]}`))
+	}))
+	defer gateway.Close()
+	provider := NewEasyAPIProvider(gateway.URL, "", nil)
+	if _, err := provider.Transcribe("qwen-audio-3.0-tts-plus", strings.NewReader("fixture"), "speech.m4a", "zh", false); err == nil {
+		t.Fatal("合成模型不应发给转写端点")
+	}
+	result, err := provider.Transcribe("whisper-1", strings.NewReader("fixture"), "speech.m4a", "zh", false)
+	if err != nil || result.Duration != 8 || !strings.Contains(service.BuildTranscriptSRT(result.Segments), "00:00:01,000 --> 00:00:03,000") {
+		t.Fatalf("%+v %v", result, err)
 	}
 }

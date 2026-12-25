@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"easytv-api/common"
 	"easytv-api/model"
@@ -92,9 +93,11 @@ func taskView(t *model.GenerationTask) map[string]any {
 		"result_text":     t.ResultText,
 		"error_msg":       publicTaskError(t),
 		"delivery_phase":  deliveryPhase(t),
-		"billing_pending": t.DeliveryState == model.DeliveryAccounting,
+		"billing_pending": t.DeliveryState == model.DeliveryAccounting || t.MeterNext > 0,
+		"meter_micros":    t.MeterMicros,
 		"refunded_points": deliveryRefunded(t),
 		"points_frozen":   t.PointsFrozen,
+		"free_units":      t.FreeUnits,
 		"cost_points":     t.CostPoints,
 		"created_at":      t.CreatedAt,
 		"started_at":      t.StartedAt,
@@ -108,6 +111,13 @@ func GetGenerationModels(c *gin.Context) {
 	prices, err := model.GetModelPrices(true)
 	if err != nil {
 		common.ApiErrorMsg(c, "模型列表加载失败")
+		return
+	}
+	c.Header("Cache-Control", "private, no-store")
+	day := model.ChatUsageDay(time.Now())
+	remaining, err := model.ModelFreeRemaining(c.GetInt("id"), day, prices)
+	if err != nil {
+		common.ApiErrorMsg(c, "模型额度加载失败")
 		return
 	}
 	models := service.ListModelsWithPrices(prices)
@@ -160,6 +170,16 @@ func GetGenerationModels(c *gin.Context) {
 		}
 		p := priceByModel[m.Model]
 		if p != nil {
+			if p.HasFreeQuota() {
+				item["free_enabled"] = true
+				item["daily_free_quota"] = p.DailyFreeQuota
+				item["free_quota_unit"] = p.FreeQuotaUnit()
+				item["free_remaining"] = remaining[p.Id]
+				item["free_day"] = day
+			}
+			if q := p.TokenQuote(); q != nil {
+				item["token_pricing"] = q.Public()
+			}
 			item["unit"] = p.Unit
 			item["points_per_unit"] = p.PointsPerUnit
 			item["member_points_per_unit"] = p.MemberPointsPerUnit
@@ -423,7 +443,11 @@ func CreateTask(c *gin.Context) {
 // launchTask 估算并预扣积分（未定价模型不允许创建）→ 入库 → 提交网关 → 返回任务视图。CreateTask 与 RetryMyTask 共用。
 // 调用前 task.TeamId 必须已确定（CreateTask 自己算，其它入口走 resolveTaskTeam）。
 func launchTask(c *gin.Context, task *model.GenerationTask, provider service.GenerationProvider) {
+	task.ModelPaidLimit = modelPaidLimit(c)
 	if _, err := service.StartTask(task, provider); err != nil {
+		if respondModelPayment(c, err) {
+			return
+		}
 		if respondSpaceError(c, err) {
 			return
 		}
@@ -455,6 +479,29 @@ func launchTask(c *gin.Context, task *model.GenerationTask, provider service.Gen
 		fmt.Sprintf("创建%s任务 %s [%s]", task.Type, task.Model, task.Provider),
 		map[string]interface{}{"model": task.Model, "type": task.Type, "provider": task.Provider, "task_id": task.Id})
 	common.ApiSuccess(c, taskView(task))
+}
+
+func modelPaidLimit(c *gin.Context) *int {
+	if _, ok := c.GetQuery("model_point_limit"); !ok {
+		return nil
+	}
+	n := max(0, queryInt(c, "model_point_limit", 0))
+	return &n
+}
+
+func modelPaymentData(err error) gin.H {
+	var required *service.ModelPaymentRequired
+	if errors.As(err, &required) {
+		return gin.H{"reason": "model_free_quota_insufficient", "points": required.Points, "model": required.Model}
+	}
+	return nil
+}
+func respondModelPayment(c *gin.Context, err error) bool {
+	if data := modelPaymentData(err); data != nil {
+		common.ApiErrorData(c, err.Error(), data)
+		return true
+	}
+	return false
 }
 
 // respondChatQuotaExceeded 次数用完：message 给人看，data.reason 给前端认（API.md 32.5）。

@@ -53,6 +53,11 @@ func TrackEvents(c *gin.Context) {
 	now := common.GetTimestamp()
 	list := make([]*model.TrackEvent, 0, len(req.Events))
 	for _, e := range req.Events {
+		// 注册限额和首次奖励只认服务端产生的事件。
+		switch e.Name {
+		case model.TrackEventRegister, model.TrackEventFirstCanvas, model.TrackEventFirstVideo, model.TrackEventFirstWork, model.TrackEventFirstTask:
+			continue
+		}
 		if !model.TrackEventNameValid(e.Name) {
 			continue
 		}

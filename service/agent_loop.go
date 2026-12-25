@@ -1013,7 +1013,7 @@ func (s *dbAgentStepSink) Step(r AgentStepRecord) {
 // 免积分对话（契约第 5 条）：整段跳过按轮结算与退差，cost_points 保持 0；
 // 其余任务按实际轮数重新估价，多预扣的部分退回。
 func settleAgentLoop(task *model.GenerationTask, used int, isMember bool) int {
-	if IsFreeChatTask(task) {
+	if IsFreeChatTask(task) || task.FreeUsageId > 0 {
 		return 0
 	}
 	actual, err := AgentSettlePoints(model.TaskTypeText, task.Model, used, isMember)
@@ -1101,7 +1101,10 @@ func RunAgentLoop(task *model.GenerationTask, chatter AgentChatter) {
 		used = maxRounds
 	}
 	// 免积分对话（契约第 5 条）：整段跳过按轮结算与退差，cost_points 保持 0；状态与对账字段照常。
-	actual := settleAgentLoop(task, used, isMember)
+	actual := 0
+	if task.MeterRate == 0 {
+		actual = settleAgentLoop(task, used, isMember)
+	}
 	plan.TaskId, plan.Status = task.Id, model.TaskStatusSucceeded
 	plan.Thinking = live.text()
 	stored, _ := json.Marshal(plan)
@@ -1114,7 +1117,15 @@ func RunAgentLoop(task *model.GenerationTask, chatter AgentChatter) {
 	}
 	if err := CompleteTask(task.Id, 0, "", string(stored)); err != nil {
 		common.SysLog(fmt.Sprintf("agent: complete task %d failed: %v", task.Id, err))
+		if task.MeterRate > 0 && !errors.Is(err, model.ErrTaskStatus) {
+			_ = FailTask(task.Id, "结算失败")
+		}
 		return
+	}
+	if task.MeterRate > 0 {
+		if done, err := model.GetTaskById(task.Id); err == nil {
+			actual = done.CostPoints
+		}
 	}
 	Track(task.UserId, "agent_plan_ready", map[string]any{
 		"task_id": task.Id, "mode": mode, "rounds": used, "points": actual,

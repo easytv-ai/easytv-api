@@ -14,6 +14,7 @@ import (
 	"easytv-api/middleware"
 	"easytv-api/model"
 	"easytv-api/service"
+	"easytv-api/setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -30,8 +31,28 @@ type RegisterRequest struct {
 	Attr model.Attribution `json:"attr"`
 }
 
+func registerAccount(c *gin.Context, user *model.User, attr model.Attribution, oauth *model.UserOAuth) error {
+	gift, err := service.RegisterUser(user, service.Registration{IP: c.ClientIP(), Device: c.GetHeader("EasyTV-Device"), Attr: attr, OAuth: oauth})
+	if err == nil && gift != nil {
+		c.Set("signup_gift", gift)
+	}
+	return err
+}
+func registrationError(c *gin.Context, err error) {
+	if errors.Is(err, service.ErrRegistrationClosed) || errors.Is(err, service.ErrRegistrationLimit) {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	common.SysError("register failed: " + err.Error())
+	common.ApiErrorMsg(c, "注册失败，请稍后重试")
+}
+
 // Register 邮箱注册。
 func Register(c *gin.Context) {
+	if !setting.PasswordRegistrationEnabled() {
+		common.ApiErrorMsg(c, "暂未开放邮箱注册")
+		return
+	}
 	var req RegisterRequest
 	if err := json.NewDecoder(c.Request.Body).Decode(&req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -71,23 +92,17 @@ func Register(c *gin.Context) {
 	}
 	attr := req.Attr.Normalize()
 	user := &model.User{
-		Username:  email,
-		Password:  hashedPassword,
-		Nickname:  nickname,
-		Role:      constant.RoleCommonUser,
-		Status:    constant.UserStatusEnabled,
-		Group:     "default",
-		Source:    attr.Source,
-		Medium:    attr.Medium,
-		Campaign:  attr.Campaign,
-		BonusCode: attr.BonusCode,
+		Username: email,
+		Password: hashedPassword,
+		Nickname: nickname,
+		Role:     constant.RoleCommonUser,
+		Status:   constant.UserStatusEnabled,
+		Group:    "default",
 	}
-	if err := user.Insert(); err != nil {
-		common.SysError("register insert failed: " + err.Error())
-		common.ApiErrorMsg(c, "注册失败，请稍后重试")
+	if err := registerAccount(c, user, attr, nil); err != nil {
+		registrationError(c, err)
 		return
 	}
-	service.AfterRegister(user, attr, c.ClientIP(), c.GetHeader("EasyTV-Device"))
 	model.RecordOperationAudit(c, user.Id, user.Username, user.Role,
 		model.AuditCategoryLogin, "user.register",
 		"用户注册", map[string]interface{}{"email": model.MaskEmail(email)})
@@ -129,6 +144,11 @@ func Login(c *gin.Context) {
 		common.ApiErrorMsg(c, "用户名或密码错误")
 		return
 	}
+	// 管理端共用此接口，必须验证密码后才可判断管理身份。
+	if user.Role < constant.RoleAdminUser && !setting.PasswordLoginEnabled() {
+		common.ApiErrorMsg(c, "密码登录已关闭")
+		return
+	}
 	// 令牌签发成功才算登录成功
 	if setupLogin(&user, c) {
 		model.RecordOperationAudit(c, user.Id, user.Username, user.Role,
@@ -159,6 +179,7 @@ func setupLogin(user *model.User, c *gin.Context) bool {
 		common.ApiError(c, err)
 		return false
 	}
+	signupGift, _ := c.Get("signup_gift")
 	c.JSON(http.StatusOK, gin.H{
 		"message": "",
 		"success": true,
@@ -170,6 +191,7 @@ func setupLogin(user *model.User, c *gin.Context) bool {
 			"status":       user.Status,
 			"group":        user.Group,
 			"access_token": accessToken,
+			"signup_gift":  signupGift,
 		},
 	})
 	return true
@@ -210,6 +232,10 @@ func SendEmailVerification(c *gin.Context) {
 	}
 	// 注册/重置场景校验邮箱是否已注册；绑定场景允许新邮箱
 	if action == common.EmailVerificationPurpose {
+		if !setting.PasswordRegistrationEnabled() {
+			common.ApiErrorMsg(c, "暂未开放邮箱注册")
+			return
+		}
 		if model.IsEmailAlreadyTaken(email) {
 			common.ApiErrorMsg(c, "该邮箱已被注册")
 			return
@@ -395,8 +421,9 @@ func SendSmsVerification(c *gin.Context) {
 
 // SmsLoginRequest 手机号验证码登录请求。
 type SmsLoginRequest struct {
-	Mobile string `json:"mobile"`
-	Code   string `json:"code"`
+	Attr   model.Attribution `json:"attr"`
+	Mobile string            `json:"mobile"`
+	Code   string            `json:"code"`
 }
 
 // SmsLogin 手机号验证码登录：校验验证码，用户不存在则自动注册（参考 ic-conference-api captcha-login）。
@@ -441,7 +468,11 @@ func SmsLogin(c *gin.Context) {
 			Status:   constant.UserStatusEnabled,
 			Group:    "default",
 		}
-		if err := user.Insert(); err != nil {
+		if err := registerAccount(c, user, req.Attr, nil); err != nil {
+			if errors.Is(err, service.ErrRegistrationClosed) || errors.Is(err, service.ErrRegistrationLimit) {
+				registrationError(c, err)
+				return
+			}
 			// 并发注册兜底：唯一索引冲突时重查已有账号
 			if retryErr := user.FillUserByMobile(); retryErr != nil {
 				common.SysError("sms login auto register failed: " + err.Error())

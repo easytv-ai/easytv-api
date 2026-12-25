@@ -13,6 +13,9 @@ import (
 
 // GenerationTask 生成任务：一次模型调用的完整生命周期。见 API.md 1.4。
 type GenerationTask struct {
+	ModelPaidLimit *int   `json:"-" gorm:"-"` // 本次额度不足后用户明确接受的最高积分
+	FreeUsageId    int    `json:"-" gorm:"not null;default:0"`
+	FreeUnits      int    `json:"free_units,omitempty" gorm:"not null;default:0"`
 	RetryMediaDays int    `json:"-" gorm:"default:0"`
 	Id             int    `json:"id" gorm:"comment:任务ID"`
 	TaskNo         string `json:"task_no" gorm:"type:varchar(32);uniqueIndex;comment:对外任务单号"`
@@ -45,6 +48,11 @@ type GenerationTask struct {
 	DeliveryNext      int64   `json:"-" gorm:"default:0;index:idx_delivery_due,priority:2"`
 	DeliveryUntil     int64   `json:"-" gorm:"default:0"`
 	DeliveryObject    string  `json:"-" gorm:"type:text"`
+	MeterNext         int64   `json:"meter_next,omitempty" gorm:"default:0;index"`
+	MeterRate         float64 `json:"-" gorm:"default:0"`
+	MeterLots         string  `json:"-" gorm:"type:text"`
+	MeterBills        string  `json:"-" gorm:"type:text"`
+	MeterMicros       int64   `json:"meter_micros,omitempty" gorm:"default:0"`
 	ProviderRequestId string  `json:"-" gorm:"size:100;default:''"`
 	ProviderCostUSD   float64 `json:"-" gorm:"type:decimal(20,10);default:0"`
 	DeliveryUSDRate   float64 `json:"-" gorm:"type:decimal(18,8);default:0"`
@@ -127,7 +135,8 @@ func NewTaskNo() string {
 }
 
 // Insert 创建任务（初始 pending）。
-func (t *GenerationTask) Insert() error {
+func (t *GenerationTask) Insert() error { return t.InsertTx(DB) }
+func (t *GenerationTask) InsertTx(tx *gorm.DB) error {
 	t.CreatedAt = common.GetTimestamp()
 	if t.TaskNo == "" {
 		t.TaskNo = NewTaskNo()
@@ -144,7 +153,7 @@ func (t *GenerationTask) Insert() error {
 	if t.Type == TaskTypeImage || t.Type == TaskTypeAudio || t.Type == TaskTypeVideo {
 		t.RetryMediaDays = CurrentRetentionPolicy().GraceDays
 	}
-	return DB.Create(t).Error
+	return tx.Create(t).Error
 }
 
 // GetUserTask 按用户 + ID 查询。
@@ -465,7 +474,7 @@ func GetStaleTasks(pendingBefore, runningBefore int64, limit int) (list []*Gener
 // GetUnrefundedTasks 已失败 / 已取消但预扣积分还没退回的任务（退款补偿用）。
 // 置终态与退款在同一事务提交，这里兜的是历史数据与进程在两步之间崩溃的情况。
 func GetUnrefundedTasks(limit int) (list []*GenerationTask, err error) {
-	err = DB.Where("status IN ? AND points_frozen > 0", []string{TaskStatusFailed, TaskStatusCancelled}).
+	err = DB.Where("status IN ? AND (points_frozen > 0 OR free_units > 0)", []string{TaskStatusFailed, TaskStatusCancelled}).
 		Order("id asc").Limit(limit).Find(&list).Error
 	return list, err
 }
@@ -474,7 +483,7 @@ func GetUnrefundedTasks(limit int) (list []*GenerationTask, err error) {
 func SumMemberReservedPoints(tx *gorm.DB, userId int) int {
 	var n int64
 	tx.Model(&GenerationTask{}).Select("COALESCE(SUM(points_frozen), 0)").
-		Where("user_id = ? AND payer_id <> user_id AND payer_id > 0 AND (status IN ? OR delivery_state = ?)", userId, []string{TaskStatusPending, TaskStatusRunning}, DeliveryAccounting).
+		Where("user_id = ? AND payer_id <> user_id AND payer_id > 0 AND (status IN ? OR delivery_state = ? OR meter_next > 0)", userId, []string{TaskStatusPending, TaskStatusRunning}, DeliveryAccounting).
 		Scan(&n)
 	return int(n)
 }

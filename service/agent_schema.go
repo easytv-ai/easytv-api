@@ -255,6 +255,9 @@ func (DBModelCatalog) Resolve(taskType, modelName string) (*AgentModelHint, erro
 		}
 		return nil, ErrAgentModelNotPriced
 	}
+	if price.Type == model.TaskTypeAudio && !price.CanSynthesize() {
+		return nil, ErrAgentModelMissing
+	}
 	return hintFromPrice(price), nil
 }
 
@@ -269,7 +272,7 @@ func (DBModelCatalog) All() map[string][]AgentModelHint {
 	out := map[string][]AgentModelHint{}
 	prices, _ := model.GetModelPrices(true)
 	for _, p := range prices {
-		if p == nil || FindProvider(p.Type, p.Model) == nil {
+		if p == nil || (p.Type == model.TaskTypeAudio && !p.CanSynthesize()) || FindProvider(p.Type, p.Model) == nil {
 			continue
 		}
 		out[p.Type] = append(out[p.Type], *hintFromPrice(p))

@@ -66,12 +66,13 @@ type Transcriber interface {
 
 // transcribeSpec 作业参数（存在 media_job.params）。
 type transcribeSpec struct {
-	Model    string  `json:"model"`
-	Language string  `json:"language"`
-	Diarize  bool    `json:"diarize"`
-	Duration float64 `json:"duration"` // 预扣时按的源时长（秒）
-	Frozen   int     `json:"frozen"`   // 预扣积分
-	Prepared bool    `json:"prepared"` // 浏览器已经抽好 16k 音轨，worker 不再用服务器 ffmpeg
+	Model       string  `json:"model"`
+	Language    string  `json:"language"`
+	Diarize     bool    `json:"diarize"`
+	Duration    float64 `json:"duration"` // 预扣时按的源时长（秒）
+	FreeSeconds int     `json:"free_seconds,omitempty"`
+	Frozen      int     `json:"frozen"`   // 预扣积分
+	Prepared    bool    `json:"prepared"` // 浏览器已经抽好 16k 音轨，worker 不再用服务器 ffmpeg
 }
 
 // createTranscribeJob 语音转字幕：挑模型 → 校验 → 建 running 任务预扣 → 落 pipeline 壳等 worker。
@@ -157,7 +158,7 @@ func createTranscribeJob(job *model.MediaJob, action *MediaAction, src *model.As
 	taskParams := map[string]any{"transcribe": true, "count": 1, "duration": int(math.Ceil(spec.Duration)), "language": language}
 	paramsJSON, _ := json.Marshal(taskParams)
 	isMember := IsMemberForPricing(job.UserId, job.TeamId)
-	points, _, err := EstimateTaskPoints(price.Type, modelName, string(paramsJSON), isMember)
+	points, price, err := EstimateTaskPoints(price.Type, modelName, string(paramsJSON), isMember)
 	if err != nil {
 		return nil, err
 	}
@@ -167,20 +168,13 @@ func createTranscribeJob(job *model.MediaJob, action *MediaAction, src *model.As
 		Type: model.TaskTypeAudio, Provider: provider.Name(), Model: modelName,
 		Prompt: action.Prompt, Params: string(paramsJSON), Inputs: string(inputs),
 	}
-	if err := task.Insert(); err != nil {
-		return nil, &ErrTaskModel{Err: err, Msg: "创建任务失败"}
+	task.ModelPaidLimit = req.ModelPaidLimit
+	if err := insertPricedTask(task, price, points); err != nil {
+		return nil, err
 	}
-	TrackOnce(job.UserId, model.TrackEventFirstTask, map[string]any{"type": task.Type, "model": task.Model})
-	if err := FreezeTaskPoints(task, points); err != nil {
-		_ = model.SetTaskFailed(task.Id, err.Error())
-		var insufficient model.ErrInsufficientPoints
-		if errors.As(err, &insufficient) {
-			return nil, err
-		}
-		return nil, &ErrTaskModel{Err: err, Msg: "积分扣减失败"}
-	}
-	task.PointsFrozen = points
+	points = task.PointsFrozen
 	spec.Frozen = points
+	spec.FreeSeconds = task.FreeUnits
 	// 没有厂商回调推进状态，任务直接置 running；worker 完成时结算
 	if err := model.SetTaskRunning(task.Id); err != nil {
 		_ = FailTask(task.Id, "创建转写作业失败，请重试")
@@ -296,8 +290,13 @@ func runTranscribeJob(j *model.MediaJob) {
 		failTranscribe(j, "转写模型已下架，请联系运营")
 		return
 	}
-	transcriber, _ := FindProvider(price.Type, spec.Model).(Transcriber)
-	if transcriber == nil {
+	task, err := model.GetTaskById(j.TaskId)
+	if err != nil {
+		failTranscribe(j, "转写任务不存在")
+		return
+	}
+	transcriber, _ := MeterTaskProvider(FindProvider(price.Type, spec.Model), task).(Transcriber)
+	if transcriber == nil || !price.HasAbility(model.AbilityTranscribe) {
 		failTranscribe(j, "转写模型暂未接入")
 		return
 	}
@@ -402,7 +401,9 @@ func runTranscribeJob(j *model.MediaJob) {
 	}
 
 	// 结算：按实际送出的秒数退差价，再把剩余预扣结掉
-	settleTranscribePoints(j, &spec, price, sent)
+	if task.MeterRate == 0 {
+		settleTranscribePoints(j, &spec, price, sent)
+	}
 	if err := CompleteTask(j.TaskId, asset.Id, asset.Url, truncateRunes(plain, transcribeTextMax)); err != nil {
 		// 任务已不在进行中（用户取消 / 超时判失败，积分已退）：不能让退了积分的结果照样进资产库
 		discardMediaAssets([]*model.Asset{asset})
@@ -459,15 +460,21 @@ func failTranscribe(j *model.MediaJob, msg string) {
 
 // settleTranscribePoints 实际送出的秒数比预扣时按的短就退差价；退款失败只记日志，不影响结果交付。
 func settleTranscribePoints(j *model.MediaJob, spec *transcribeSpec, price *model.ModelPrice, sent float64) {
-	if spec.Frozen <= 0 || price.Unit != model.PriceUnitSecond || sent <= 0 {
+	if sent <= 0 {
 		return
 	}
 	actualSec := int(math.Ceil(sent))
-	if float64(actualSec) >= spec.Duration {
+	if spec.FreeSeconds > actualSec {
+		if err := refundTranscribeSeconds(j.TaskId, spec.FreeSeconds, actualSec); err != nil {
+			common.SysError(fmt.Sprintf("media job %d transcribe quota refund failed: %v", j.Id, err))
+		}
+		return
+	}
+	if spec.Frozen <= 0 || (price.Unit != model.PriceUnitSecond && price.Unit != model.PriceUnitMillionSeconds) || float64(actualSec) >= spec.Duration {
 		return
 	}
 	isMember := IsMemberForPricing(j.UserId, j.TeamId)
-	actual, _, err := EstimateTaskPoints(price.Type, spec.Model, fmt.Sprintf(`{"count":1,"duration":%d}`, actualSec), isMember)
+	actual, _, err := EstimateTaskPoints(price.Type, spec.Model, fmt.Sprintf(`{"transcribe":true,"count":1,"duration":%d}`, actualSec), isMember)
 	if err != nil || actual >= spec.Frozen {
 		return
 	}

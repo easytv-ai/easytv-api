@@ -13,11 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/setting"
-
-	"gorm.io/gorm"
 )
 
 // 从 SKILL.md / ZIP 导入技能。
@@ -145,11 +142,11 @@ func skillInferPromptBody(d *SkillDraft) string {
 
 var skillInferChatFn func(modelName, prompt string) (string, error)
 
-func skillInferChat(modelName, prompt string) (string, error) {
+func skillInferChat(modelName, prompt string, meter *TokenMeter) (string, error) {
 	if skillInferChatFn != nil {
 		return skillInferChatFn(modelName, prompt)
 	}
-	provider := FindProvider(model.TaskTypeText, modelName)
+	provider := meter.bind(FindProvider(model.TaskTypeText, modelName))
 	chatter, ok := provider.(TextChatter)
 	if !ok || provider == nil {
 		return "", errors.New("当前网关不支持文本分析")
@@ -176,14 +173,15 @@ func FillSkillUserFacing(ctx context.Context, userId, teamId int, draft *SkillDr
 	ctx, cancel := context.WithTimeout(ctx, skillInferTimeout)
 	defer cancel()
 
-	modelName, payer, points, err := estimateSkillTextChat(ctx, userId, teamId)
+	modelName, payer, points, allowance, err := estimateSkillTextChat(ctx, userId, teamId)
 	if err != nil {
 		if points > 0 && strings.Contains(err.Error(), "积分不足") {
 			return fmt.Errorf("积分不足，生成技能示例需要 %d 积分", points)
 		}
 		return err
 	}
-	raw, err := runSkillTextChat(ctx, modelName, skillInferPromptBody(draft))
+	defer allowance.refund()
+	raw, err := runSkillTextChat(ctx, allowance.meter, modelName, skillInferPromptBody(draft))
 	if err != nil {
 		return err
 	}
@@ -191,8 +189,11 @@ func FillSkillUserFacing(ctx context.Context, userId, teamId int, draft *SkillDr
 	if err != nil {
 		return err
 	}
+	if err := allowance.charge(userId, payer, &points, "skill-infer-"+model.NewTaskNo(), "生成技能示例 "+modelName); err != nil {
+		return err
+	}
 	mergeInferredSkillFields(draft, got, overwrite)
-	consumeSkillTextPoints(userId, payer, points, "skill-infer", "生成技能示例 "+modelName)
+	allowance.commit()
 	Track(userId, "skill_infer", map[string]any{"points": points, "overwrite": overwrite})
 	return nil
 }
@@ -384,52 +385,44 @@ func normalizeSkillAuthorAsk(ask *AgentAsk) *AgentAsk {
 	return got
 }
 
-func consumeSkillTextPoints(userId, payer, points int, biz, remark string) {
-	if points <= 0 {
-		return
-	}
-	bizNo := fmt.Sprintf("%s-%d-%d", biz, userId, common.GetTimestamp())
-	if err := model.DB.Transaction(func(tx *gorm.DB) error {
-		return model.ConsumePoints(tx, payer, points, model.PointLogSettle, model.PointsBizTask, bizNo, remark, 0)
-	}); err != nil {
-		common.SysError(fmt.Sprintf("%s consume points failed user=%d: %v", biz, userId, err))
-	}
-}
-
-func estimateSkillTextChat(ctx context.Context, userId, teamId int) (modelName string, payer, points int, err error) {
+func estimateSkillTextChat(ctx context.Context, userId, teamId int) (modelName string, payer, points int, allowance textAllowance, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	modelName = distillChatModel()
 	if modelName == "" {
-		return "", 0, 0, errors.New("暂无可用的文本模型")
+		return "", 0, 0, allowance, errors.New("暂无可用的文本模型")
 	}
 	if err = CanUseTeamPool(userId, teamId); err != nil {
-		return "", 0, 0, err
+		return "", 0, 0, allowance, err
 	}
 	payer, err = PayerForTeam(userId, teamId)
 	if err != nil {
-		return "", 0, 0, err
+		return "", 0, 0, allowance, err
 	}
 	isMember := IsMemberForPricing(userId, teamId)
-	points, _, err = EstimateTaskPoints(model.TaskTypeText, modelName, "{}", isMember)
+	points, price, err := EstimateTaskPoints(model.TaskTypeText, modelName, "{}", isMember)
 	if err != nil {
-		return "", 0, 0, errors.New("文本模型未定价")
+		return "", 0, 0, allowance, errors.New("文本模型未定价")
+	}
+	allowance, err = reserveTextFree(ctx, userId, price, &points)
+	if err != nil {
+		return "", 0, 0, allowance, err
 	}
 	if points > 0 && model.GetPointsBalance(nil, payer) < points {
-		return modelName, payer, points, fmt.Errorf("积分不足，需要 %d 积分", points)
+		return modelName, payer, points, allowance, fmt.Errorf("积分不足，需要 %d 积分", points)
 	}
-	return modelName, payer, points, nil
+	return modelName, payer, points, allowance, nil
 }
 
-func runSkillTextChat(ctx context.Context, modelName, prompt string) (string, error) {
+func runSkillTextChat(ctx context.Context, meter *TokenMeter, modelName, prompt string) (string, error) {
 	type chatResult struct {
 		raw string
 		err error
 	}
 	done := make(chan chatResult, 1)
 	go func() {
-		raw, err := skillInferChat(modelName, prompt)
+		raw, err := skillInferChat(modelName, prompt, meter)
 		done <- chatResult{raw, err}
 	}()
 	select {
@@ -460,7 +453,7 @@ func AuthorSkillMarkdown(ctx context.Context, userId, teamId int, message, markd
 	ctx, cancel := context.WithTimeout(ctx, skillInferTimeout)
 	defer cancel()
 
-	modelName, payer, points, err := estimateSkillTextChat(ctx, userId, teamId)
+	modelName, payer, points, allowance, err := estimateSkillTextChat(ctx, userId, teamId)
 	if err != nil {
 		if points > 0 && strings.Contains(err.Error(), "积分不足") {
 			return nil, fmt.Errorf("积分不足，编写技能需要 %d 积分", points)
@@ -468,7 +461,8 @@ func AuthorSkillMarkdown(ctx context.Context, userId, teamId int, message, markd
 		return nil, err
 	}
 
-	raw, err := runSkillTextChat(ctx, modelName, skillAuthorPromptBody(message, markdown, history))
+	defer allowance.refund()
+	raw, err := runSkillTextChat(ctx, allowance.meter, modelName, skillAuthorPromptBody(message, markdown, history))
 	if err != nil {
 		return nil, err
 	}
@@ -478,7 +472,10 @@ func AuthorSkillMarkdown(ctx context.Context, userId, teamId int, message, markd
 	}
 	applySkillAuthorFixGate(message, &got)
 	applySkillAuthorDoneGate(message, &got)
-	consumeSkillTextPoints(userId, payer, points, "skill-author", "编写技能 "+modelName)
+	if err := allowance.charge(userId, payer, &points, "skill-author-"+model.NewTaskNo(), "编写技能 "+modelName); err != nil {
+		return nil, err
+	}
+	allowance.commit()
 	Track(userId, "skill_author", map[string]any{"points": points, "wrote": got.Markdown != ""})
 	return &got, nil
 }

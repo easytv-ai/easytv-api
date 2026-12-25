@@ -132,10 +132,19 @@
 | cost_points | int | 扣减积分（provider 回填） |
 | created_at / started_at / finished_at | int64 | |
 
-**生成只走 EasyAPI 网关**（`service/providers/easyapi.go`），不直连任何模型厂商：文本 `POST /v1/chat/completions`、图片生成任务 `POST /v1/images/tasks` + `GET /v1/images/tasks/{task_id}`、语音 `POST /v1/audio/speech`、视频 `POST /v1/videos` + `GET /v1/videos/{job_id}` 轮询（素材用 `input_references[{type,url,role}]` 数组，支持 `first_frame`/`last_frame`/`reference_image` 图、`reference_video`、`reference_audio`（画布 inputs 的 `reference` / `character` / `scene` / `style` / `subject` 出网关时写成 `reference_image`，与模型广场 playground 一致），任务完成后从响应 `download_url` 下载成片；网关任务 ID 记入 `generation_task.provider_task_id`，进程重启后自动恢复轮询）。可用模型清单 = **`model_price` 表（status=1）单一数据源**，通过 `GET /generation/models` 下发给前端；管理端 `GET /admin/gateway/fetch-models` 从网关拉取模型与定价（含建议积分：2026-12-02 起按 `ceil(人民币成本 / 0.04)`，无毛利系数、无附加积分；网关 `billing_expr` 为 v1 美元时先 ×汇率折人民币、v2 已是人民币；有表达式的模型用真实表达式求值折成参数分档，图片按输入图/输出尺寸档、视频按分辨率/参考视频/参考图/音频、音频统一积分/秒、文本折固定积分/次；无法求值的表达式返回 `warning` 且 `suggest_points=0` 需手填），`POST /admin/gateway/models/import` 导入 `model_price` 并定价（请求可带 `reprice=true` 显式按新规则重算已有模型单价/单位/分档，默认不覆盖手填价）。`POST /user/task` 的 `model` 不在清单里时返回 `模型暂未接入`，不落库。`params` 透传约定：`ratio` / `aspect_ratio`（比例，视频走顶层字段，`ratio` 为旧参数名兼容）、`resolution`（出网关时按该模型参数表枚举的原样写法，例如 `720P` 或 `720p`；参数表没声明时才用小写）、`duration`（秒）、`size`（直接指定尺寸）、`generate_audio`（是否生成音频）、`seed`（随机种子）、`voice`（语音音色）、`negative_prompt`（进 metadata）。`inputs` 素材角色：`first_frame`（首帧图）、`last_frame`（尾帧图）、`reference`（外观参考图，不作首帧）、`reference_video`（参考视频）、`reference_audio`（参考音频）。**文本任务（type=text）也可带图片**：`inputs` 里 `image` / `reference` 等图片角色的素材（最多 4 张）按 OpenAI 视觉格式随消息发给模型（`content` = `text` + `image_url` 数组；公网地址直接给 URL，本地存储转 data URL），用于画布「反推提示词」与智能编辑「智能识别」，需选能看图的文本模型（如 gpt-4o-mini）；不带图片时与原来一样只发文字。网关地址/令牌经 setting（`EasyAPIGatewayBaseUrl`/`EasyAPIGatewayKey`/`EasyAPIGatewayEnabled`）在 `/admin/gateway/config` 热更新；定价接口不在同域名时另填 `EasyAPIGatewayPricingBaseUrl`（`pricing_base_url`），`fetch-models` 会从网关分辨率倍率表推出视频模型的 `resolutions` 一并导入（已有值不覆盖）。
+**每日免费额度**　管理员可在模型定价中为文本和非实时语音设置 `free_enabled`（默认关闭）及 `daily_free_quota`（开启时为 1 至 10 亿的整数，标准积分价须大于零）。网关跟价、参数同步和开关关闭均保留额度。按实际用户和模型分别统计，个人与团队空间共用，北京时间零点重置。文本按任务次数、配音按实际台词字符、转写按向上取整的秒数。原免积分对话优先，不重复占用模型额度。
+
+`GET /generation/models` 对开启的模型另返回 `free_quota_unit`（`call`、`character`、`second`）、`free_day` 及 `free_remaining`，登录后为本人余量，匿名为每日上限。用量能覆盖整单时优先使用免费额度，失败或取消退回原日。余量不足时保留余量，未授权付费的提交返回 `success=false` 和 `data={reason:"model_free_quota_insufficient", model, points}`。确认后用 `?model_point_limit=积分上限` 重提，异步操作使用新的 `operation_id`。已授权预算的批次按预算限制执行。
+
+**生成只走 EasyAPI 网关**（`service/providers/easyapi.go`），不直连任何模型厂商：文本 `POST /v1/chat/completions`、图片生成任务 `POST /v1/images/tasks` + `GET /v1/images/tasks/{task_id}`、语音 `POST /v1/audio/speech`、视频 `POST /v1/videos` + `GET /v1/videos/{job_id}` 轮询（素材用 `input_references[{type,url,role}]` 数组，支持 `first_frame`/`last_frame`/`reference_image` 图、`reference_video`、`reference_audio`（画布 inputs 的 `reference` / `character` / `scene` / `style` / `subject` 出网关时写成 `reference_image`，与模型广场 playground 一致），任务完成后从响应 `download_url` 下载成片；网关任务 ID 记入 `generation_task.provider_task_id`，进程重启后自动恢复轮询）。可用模型清单 = **`model_price` 表（status=1）单一数据源**，通过 `GET /generation/models` 下发给前端；管理端 `GET /admin/gateway/fetch-models` 从网关拉取模型与定价（含建议积分：2026-12-02 起按 `ceil(人民币成本 / 0.04)`，无毛利系数、无附加积分；网关 `billing_expr` 为 v1 美元时先 ×汇率折人民币、v2 已是人民币；有表达式的模型用真实表达式求值折成参数分档，图片按输入图/输出尺寸档、视频按分辨率/参考视频/参考图/音频、音频按输入字符、时长、次或 Token 区分，文本按次或按 Token 区分；无法求值的表达式返回 `warning` 且 `suggest_points=0` 需手填），`POST /admin/gateway/models/import` 导入 `model_price` 并定价（请求可带 `reprice=true` 显式按新规则重算已有模型单价/单位/分档，默认不覆盖手填价）。`POST /user/task` 的 `model` 不在清单里时返回 `模型暂未接入`，不落库。`params` 透传约定：`ratio` / `aspect_ratio`（比例，视频走顶层字段，`ratio` 为旧参数名兼容）、`resolution`（出网关时按该模型参数表枚举的原样写法，例如 `720P` 或 `720p`；参数表没声明时才用小写）、`duration`（秒）、`size`（直接指定尺寸）、`generate_audio`（是否生成音频）、`seed`（随机种子）、`voice`（语音音色）、`negative_prompt`（进 metadata）。`inputs` 素材角色：`first_frame`（首帧图）、`last_frame`（尾帧图）、`reference`（外观参考图，不作首帧）、`reference_video`（参考视频）、`reference_audio`（参考音频）。**文本任务（type=text）也可带图片**：`inputs` 里 `image` / `reference` 等图片角色的素材（最多 4 张）按 OpenAI 视觉格式随消息发给模型（`content` = `text` + `image_url` 数组；公网地址直接给 URL，本地存储转 data URL），用于画布「反推提示词」与智能编辑「智能识别」，需选能看图的文本模型（如 gpt-4o-mini）；不带图片时与原来一样只发文字。网关地址/令牌经 setting（`EasyAPIGatewayBaseUrl`/`EasyAPIGatewayKey`/`EasyAPIGatewayEnabled`）在 `/admin/gateway/config` 热更新；定价接口不在同域名时另填 `EasyAPIGatewayPricingBaseUrl`（`pricing_base_url`），`fetch-models` 会从网关分辨率倍率表推出视频模型的 `resolutions` 一并导入（已有值不覆盖）。
 
 **计费与透传的服务端口径（2026-12-12）**：
-- 音频按秒计费的秒数由服务端按「实际要合成的文本」估算（约 4 字 / 秒，分段停顿计入），客户端传的 `params.duration` 不采信；单个任务秒数上限 3600。
+- 音频线性字符和秒价以百万单位保存，整笔积分 = ceil(有效单价 × 用量 / 1000000)。合成字符数 `audio_characters` 由服务端从实际合成提示词或各有效分段的 Unicode 码点数计算，不含段间停顿。自动迁移仅适用于跟随网关、无独立会员价、促销价或手动分档的正数音频秒价。混合音频报价保留文本与音频输入、输出各项 Token 费率。实时语音不作为普通配音或文件转写模型。
+- 文本和音频的 `million_tokens` 表示按百万 Token 分项报价。模型清单和详情的 `token_pricing`、套餐对比的 `token_rates` 返回各档 `tiers[].rates`（积分/百万 Token）。`p/c` 为文本输入/输出，`cr/cc/cc1h/cc12h` 为缓存读和各档缓存写，`ai/ao` 为音频输入/输出，`img/img_o` 为图像输入/输出。缺项不报价，显式 0 表示该项免费。`when` 按顺序匹配，`peak_hours` 为北京时间，`workday` 区分工作日和每日。管理接口额外保存原表达式、币种、折扣、分组和换算汇率。
+- 此单位的 `points_per_unit` 是单次预扣上限。计算时取各档最高输入单价乘 0.1 和最高输出单价乘 0.01 的和，取最高档，乘高峰倍率后向上取整。智能体按最大轮数预扣。会员及促销字段仅调整上限，不改变每百万报价。自动跟价只迁移明确开启且无手动分档、会员价或促销价的正数按次价与旧音频秒价。手动定价可关闭自动跟价并选用固定单位和价格。手动同步、批量同步和定时调价均保留手动价。
+- 按请求头 `X-EasyAPI-Request-Id` 查 `GET /v1/generation?id=…`，核对模型和请求号，合计去重账单的 `total_cost`（美元，已含折扣），乘任务锁定汇率，除以 0.04，封顶后精确至百万分之一积分。`meter_micros` 表示该任务用量，钱包 `token_carry_micros` 为付款账号累计不足 1 积分的余数。`cost_points` 为本次实际扣除的整积分，预扣差额退回原批次。
+- 异步任务已交付但账单暂缺时，`billing_pending=true`，预扣继续冻结并重试。超过 24 小时仍无法核对则解除冻结。同步文本接口短暂重试后若仍缺账单则返回错误，不按预估收费。失败、取消及免积分任务不累计用量。
+- 旧音频按秒计费的秒数由服务端按「实际要合成的文本」估算（约 4 字 / 秒，分段停顿计入），客户端传的 `params.duration` 不采信；单个任务秒数上限 3600。
 - `params` 里除上面列出的约定字段外，只有**该模型网关参数表（`/pricing/detail` 的 `params.<分类>.properties`）声明过**的标量字段才发给网关；读不到参数表时只放行 `negative_prompt` / `seed` / `watermark` / `prompt_extend` / `camera_fixed` / `output_format` / `background` / `output_compression` / `moderation`。`seconds`、`sequential_image_generation`（组图）、任何 `*_url` / 回调类字段一律不发：素材必须走 `inputs`。
 - 视频只传 `size` 不传 `resolution` 时，按短边折成分辨率档（`1920x1080` → `1080P`）参与倍率计算。
 - 语音转字幕 `prepared:true`（浏览器已抽音轨）按服务端量到的音轨时长预扣，`params.duration` 只在量不到时参与兜底；音轨超过 20 分钟拒绝；识别出的时长明显长于预扣时长时任务判失败并全额退回。
@@ -178,7 +187,7 @@
 
 无快照的已公开历史作品仍可读取原来获准的画布。首次修改关联画布图或名称前，系统在同一事务中固定改动前已公开的内容，未授权的内容不会加入快照。若无法安全固定，保存失败。画布保存响应的 `frozen_works` 表示本次固定的作品数。旧作品的有效推荐与投稿若已明确绑定相同媒体的版本 0，会随本次固定保持有效。没有历史版本记录的关联仍按兼容规则读取。
 
-公开列表（`GET /work`）只返回 `status = 1` 的作品，附带 `author: { id, nickname }`。带登录态时附带 `liked`。兼容旧列表的默认排序为 `featured desc, sort_order asc, published_at desc, id desc`，`featured=1` 只查询人工精选。作者主页、搜索与旧列表不依赖自动评分。
+公开列表（`GET /work`）只返回 `status = 1` 的作品，附带 `author: { id, nickname, avatar? }`。带登录态时附带 `liked`。兼容旧列表的默认排序为 `featured desc, sort_order asc, published_at desc, id desc`，`featured=1` 只查询人工精选。作者主页、搜索与旧列表不依赖自动评分。
 
 首页请求 `GET /work?feed=home&lang=zh&page=1&page_size=24`，探索及播放页推荐使用 `feed=explore`。支持 `category`，中文包含历史空语种。响应 `data` 包含 `items, total, version`，续页带回同一筛选范围的 `version`。每个 API 进程保留当前和上一版 ID 顺序，版本失效回到最新排序。每次读页仍检查公开状态、审核驳回、播放就绪、软删除、停推和投放范围。仍可展示采用旧播放格式的历史作品。
 
@@ -340,7 +349,7 @@
 | remark | string(255) | 处理备注 |
 | reply_count | int | 一级评论的可见回复数 |
 
-列表附带 `author: { id, nickname }`、带登录态时附 `mine`；作品表新增 `comment_count`（可见评论数，含回复）。只有已发布作品可评论；评论人本人或作品作者可删除（一级评论连带回复）。评论举报复用 `work_report`（`target_type=comment`，`comment_id`），举报成立时隐藏评论并通知评论人（通知类型 `comment`）。管理端可隐藏 / 恢复 / 删除评论。
+评论和回复均附带 `author: { id, nickname, avatar? }`，回复的 `reply_to` 结构相同。带登录态时附 `mine`；作品表新增 `comment_count`（可见评论数，含回复）。只有已发布作品可评论；评论人本人或作品作者可删除（一级评论连带回复）。评论举报复用 `work_report`（`target_type=comment`，`comment_id`），举报成立时隐藏评论并通知评论人（通知类型 `comment`）。管理端可隐藏 / 恢复 / 删除评论。
 
 ## 2. 路由
 
@@ -457,7 +466,7 @@
 | GET | `/login-showcase?locale=ja` | 登录页展示，只返回 id / cover_url / video_url。仅包含有效期内上架的通用素材和指定语言素材，按 sort_order、id 倒序，最多 10 条。未传语言仅返回通用素材。 |
 | GET | `/notice`、`/notice/:id` | 已发布公告（置顶优先），分页 |
 | GET | `/work` | 作品列表，`feed?, version?, lang?, keyword?, category?, featured?, user_id?, page, page_size`，推荐见 1.5 |
-| GET | `/author/:id` | 作者主页：`{ id, nickname, joined_at, work_count, like_total, view_total, mine }` |
+| GET | `/author/:id` | 作者主页：`{ id, nickname, avatar, joined_at, work_count, like_total, view_total, mine }` |
 | GET | `/category` | 分类标签，`scope=work\|skill`（默认 work） |
 | GET | `/work/:id` | 作品详情，浏览数 +1 |
 | GET | `/generation/models` | 可用模型 |
@@ -681,7 +690,7 @@
 | model | string(100) | 模型标识（**与网关可用模型一致**；模型清单单一数据源） |
 | type | string | text / image / video / audio |
 | label | string(100) | 展示名，如「Seedance 2.0 · 720P」 |
-| unit | string | `second`（视频按秒）/ `image`（按张）/ `call`（按次，文本与语音） |
+| unit | string | `second`（按秒）/ `image`（按张）/ `call`（按次）/ `million_chars`（每百万输入字符）/ `million_seconds`（每百万秒）/ `million_tokens`（每百万 Token，分项） |
 | points_per_unit | int | 标准价 |
 | member_points_per_unit | int | 会员价，0 表示同标准价 |
 | status | int | 1 生效 / 2 停用 |
@@ -809,7 +818,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | GET / POST / PUT / DELETE | `/admin/plan`、`/admin/plan/:id` | 会员计划 CRUD（下架用 PUT status） |
 | GET / POST / PUT / DELETE | `/admin/points-pack`、`/admin/points-pack/:id` | 积分包 CRUD |
 | GET / PUT | `/admin/billing/promo` | 促销与团队配置（写 setting `BillingPromo`） |
-| GET / POST / PUT / DELETE | `/admin/model-price`、`/admin/model-price/:id` | 模型定价；GET 支持 `page?`, `page_size?`(默认10上限100)，`sort_by?`(model/type/unit/points_per_unit)，`order?`(asc/desc)；`POST /admin/model-price/clear-labels`（root）清空全部自定义展示名；`POST /admin/model-price/auto-labels`（root）只给空展示名补上由模型标识生成的可读名 |
+| GET / POST / PUT / DELETE | `/admin/model-price`、`/admin/model-price/:id` | 模型定价，支持 `free_enabled` 和 `daily_free_quota`（见下文）；GET 支持 `page?`, `page_size?`(默认10上限100)，`sort_by?`(model/type/unit/points_per_unit)，`order?`(asc/desc)；`POST /admin/model-price/clear-labels`（root）清空全部自定义展示名；`POST /admin/model-price/auto-labels`（root）只给空展示名补上由模型标识生成的可读名 |
 | GET | `/admin/order` | `kind?, status?, user_id?, keyword?(order_no/用户)`，附带 `user_name` |
 | POST | `/admin/order/:id/close` | 关闭待支付订单 |
 | POST | `/admin/order/:id/mark-paid` | 线下收款 / 联调：手动标记已支付并履约 |
@@ -916,7 +925,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 
 ## 7. 增长域（迭代一，2026-09-14 ~ 09-27）——接口约定
 
-对应任务单 T1 ~ T20（详见「EasyTV 增长地基任务单」）。所有奖励数值读 `setting` 表，键名与默认值集中在 `setting/growth_setting.go`（`GrowthXxx`），管理端「增长」面板可热更新；积分发放统一走 `service.GiftPointsWithBiz(userId, points, validDays, bizNo, reason)`：`point_log.biz_no` 记 `setting.GrowthReason*` 固定键（礼包 `signup_gift`、任务 `task_<key>`、签到 `checkin`…），`reason` 记给用户看的中文。新手任务：`first_*` 事件首次写入时由 `service.TrackOnce` 自动完成对应任务并发积分（`service/growth.go`），业务代码只需打事件。时间戳统一 Unix 秒；防刷用请求头 `EasyTV-Device`（前端生成的设备指纹，CORS 已放行）与客户端 IP。`POST /track` 请求体可额外带 `device`（页面卸载时 `sendBeacon` 无法带自定义头，服务端以头优先、其次取 body）。
+对应任务单 T1 ~ T20（详见「EasyTV 增长地基任务单」）。所有奖励数值读 `setting` 表，键名与默认值集中在 `setting/growth_setting.go`（`GrowthXxx`），管理端「增长」面板可热更新；积分发放写入积分批次和流水。`point_log.biz_no` 记 `setting.GrowthReason*` 固定键（礼包 `signup_gift`、任务 `task_<key>`、签到 `checkin`…），`reason` 记给用户看的中文。新手任务：`first_*` 事件首次写入时由 `service.TrackOnce` 自动完成对应任务并发积分（`service/growth.go`），业务代码只需打事件。时间戳统一 Unix 秒；防刷用请求头 `EasyTV-Device`（前端生成的设备指纹，CORS 已放行）与客户端 IP。`POST /track` 请求体可额外带 `device`（页面卸载时 `sendBeacon` 无法带自定义头，服务端以头优先、其次取 body）。
 
 ### 7.1 实体（新增表 / 字段）
 
@@ -946,13 +955,15 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | GET | `/billing/model-prices`、`/generation/models` | 每个模型附带 `promo_points_per_unit, promo_label, promo_starts_at, promo_ends_at, promo_active, effective_points_per_unit（非会员实际单价）, effective_member_points_per_unit（会员实际单价）` | 已实现；前端按登录态取对应 effective 值展示，划线价用 `points_per_unit` / `member_points_per_unit` |
 | GET | `/billing/plans` | 已有；`promo` 新增 `banner_enabled, banner_link`（顶部倒计时条开关与按钮链接，倒计时用已有 `ends_at`、文案用 `title`/`subtitle`） | 已实现；与 `/app/config.growth.promo_banner_*` 同源（`GrowthPromoBanner*` 键） |
 
-注册接口 `POST /user/register` 与微信注册 `POST /wechat/oauth/register` 请求新增 `attr: { source?, medium?, campaign?, ref?(邀请码), code?(口令), anon_id? }`：写用户来源四列，`ref` 解析成 `inviter_id`（自邀 / 同设备已注册过 / 同 IP 当日注册数 ≥ `GrowthInviteDailyIpLimit` 时不绑定，只记日志），`code` 在注册成功后自动执行一次领取（`service.AfterRegister` 调 `ClaimBonusCode`，失败只记日志不阻断注册），`anon_id` 用于把注册前的匿名事件关联到用户。注册成功后发 `GrowthSignupPoints`（biz_no `signup_gift`）。以上均已实现（`service.AfterRegister`）。
+邮箱注册、短信登录、微信扫码预授权与微信注册可传 `attr: { source?, medium?, campaign?, ref?, code?, pcode?, anon_id? }`。新建账号统一走 `service.RegisterUser`。按北京时间统计同 IP 当日注册数和成功绑定邀请数，分别受 `GrowthSignupDailyIpLimit`、`GrowthInviteDailyIpLimit` 限制，0 表示不限。前者达到上限时拒绝新注册，后者达到上限或设备已注册时只跳过邀请绑定。账号、第三方绑定、注册事件和新人礼包在同一事务内提交。成功发放时登录结果带 `signup_gift: { points, valid_days }`，老用户或礼包关闭时为空或省略。提交后再关联匿名事件、处理伙伴归属与口令领取。
+
+`GET /app/config` 返回 `registration_enabled`、`password_register_enabled`、`password_login_enabled`、`wechat_login_enabled`。全局关闭注册时已有账号仍可登录。已验证密码的管理员保留管理端登录权限。增长配置包含 `partner_rebate_rate`、`partner_rebate_months`（0 不限期）和 `transcribe_model`。管理端 `GET /admin/setting` 的 `growth_defaults` 提供增长面板默认值。
 
 ### 7.3 用户侧（UserAuth）
 
 | 方法 | 路径 | 说明 | 请求 / 响应 |
 |---|---|---|---|
-| GET | `/user/growth/tasks` | 新手任务（与生成任务 `/user/task` 区分） | `{ tasks: [{ key, title, points, status, done_at }], total_points, earned_points, done, valid_days }`；展示 `first_canvas` / `first_video` / `first_work` / `first_invite` 四条；已实现 |
+| GET | `/user/growth/tasks` | 新手任务（与生成任务 `/user/task` 区分） | `{ tasks: [{ key, title, points, status, done_at }], total_points, earned_points, done, valid_days }`；展示 `first_canvas` / `first_video` / `first_work` / `first_invite` 四项，未完成项按当前配置，已完成项按实际发放值，零分项不展示 |
 | POST | `/user/checkin` | 签到 | 响应 `{ points, streak, bonus_points, already }`；`already=true` 表示今日已签，不重复发。基础积分含会员倍数；连续 7 的倍数天加 `GrowthCheckinStreakBonus`，当月满勤加 `GrowthCheckinMonthBonus`；已实现 |
 | GET | `/user/checkin/status` | 签到状态 | `{ today_done, streak, month_days: [1,2,5...], next_bonus_in, points_today, streak_bonus, month_bonus, valid_days, is_member }`；已实现 |
 | GET | `/user/invite/summary` | 邀请总览 | `{ aff_code, invite_url, invited, effective, points_total, rebate_points, rebate_cap, rebate_rate, inviter_points, invitee_points, records: [{ user_id, nickname(脱敏), status(registered/effective/paid), points, created_at }] }` 最近 20 条；老用户无 6 位邀请码时在此补发；已实现 |
@@ -986,6 +997,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 | GET | `/admin/stats/funnel?from&to&source` | AdminAuth | 按天：`register, first_task, first_video, first_work, pay_success` 人数与转化率；`by_source: [{ source, aff_code, bonus_code, register, paid, amount }]` |
 | GET / PUT | `/admin/setting`、`/admin/setting/:key` | RootAuth（已有） | 增长面板直接读写 `Growth*` 键 |
 | GET / POST / PUT / DELETE | `/admin/bonus-code`、`/admin/bonus-code/:id` | RootAuth | 口令 CRUD；GET 支持 `kind?, status?, partner?, partner_user_id?, keyword?, page, page_size`，响应 `{ items, total }`；创建 / 更新字段见 `controller/bonus_code.go` 的 `bonusCodePayload`（一个码可同时带红包积分、首充加赠、会员天数）；DELETE 对有领取记录的码只停用；已实现 |
+| GET | `/admin/bonus-code/defaults` | RootAuth | 返回 `bonus_valid_days, first_recharge_rate, first_recharge_cap_points, reward_valid_days`。单建和批量创建时仅首充类型默认启用加赠。显式传 0 可关闭加赠、取消封顶或取消权益期限。已到账的加赠积分另用 `GrowthBonusPointsValidDays`（默认 30 天） |
 | POST | `/admin/bonus-code/batch` | RootAuth | `{ prefix, count(≤500), ...同创建字段 }` 批量生成（前缀 + 6 位随机），返回 `{ count, codes }`；已实现 |
 | GET | `/admin/bonus-code/:id/stats` | AdminAuth | `{ claimed, registered, paid, amount, reward_points, bonus_points }`；已实现 |
 | GET | `/admin/bonus-code/export?ids=1,2,3` | AdminAuth | CSV（带 BOM，最多 2000 个）；已实现 |
@@ -1138,10 +1150,10 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 |---|---|---|
 | POST | `/user/author/:id/follow` | 关注 / 取关（幂等切换），响应 `{ following, followers }`；不能关注自己 |
 | GET | `/user/following?page&page_size` | 我关注的作者的作品流（已发布，按发布时间倒序） |
-| GET | `/user/follow/authors?page` | 我关注的作者列表 `{ id, nickname, works, followers, is_following }` |
+| GET | `/user/follow/authors?page` | 我关注的作者列表 `{ id, nickname, avatar, works, followers, is_following }` |
 | GET | `/author/:id` | 已有；响应新增 `followers, following_count, is_following`（`TryUserAuth`） |
 | GET | `/rank/works?period=week\|month` | 作品榜前 20：`{ work, likes_in_period, views }`，近 7 / 30 天点赞数排序 |
-| GET | `/rank/authors?period=week\|month` | 作者榜前 20：`{ user_id, nickname, works, likes, followers }` |
+| GET | `/rank/authors?period=week\|month` | 作者榜前 20：`{ user_id, nickname, avatar, works, likes, followers }` |
 | GET | `/rank/skills?period=week\|month` | 技能榜前 20：`{ skill, calls, stars }`（按 `promoter_bill` 7 类调用数 + uses） |
 
 关注的作者发布新作品时给粉丝发站内信（类型 `work`，`link=/watch/:id`，单次最多 500 个粉丝，`HasRecentNotification` 去重）。
@@ -1366,7 +1378,7 @@ F7 原本还有两项没做：技能模板的团队共享、项目评论批注�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/user/project/:id/comment?canvas_id=&node_id=&only_open=1&page` | 项目所有者或同团队成员可读；返回 `author_nickname, resolved_by_nickname`，未解决的排在前面 |
+| GET | `/user/project/:id/comment?canvas_id=&node_id=&only_open=1&page` | 项目所有者或同团队成员可读；返回 `author_nickname, author_avatar, resolved_by_nickname`，未解决的排在前面 |
 | POST | `/user/project/:id/comment` | `{ content, canvas_id?, node_id? }`，正文 1–1000 字；他人评论时给项目所有者发站内信（同一项目 10 分钟内只发一条） |
 | PUT | `/user/project/comment/:id` | `{ resolved: bool }` 标记解决 / 重新打开；作者、项目所有者、团队 owner 可操作；解决时给评论作者发站内信 |
 | DELETE | `/user/project/comment/:id` | 评论作者或项目所有者可删（软删） |
@@ -2386,7 +2398,9 @@ POST /user/media/jobs
 
 ### 28.3 从网关同步能力字段（2026-09-18）
 
-单个和批量同步都会重新读取网关参数表 `params.<分类>.properties`。网关明确提供的时长和分辨率会替换已有值（包括手填值），未提供的字段保留原值。同步不修改价格或倍率。若网关分辨率与现有计价档冲突，保留原分辨率并在 `notes` 中说明，其他字段仍可更新。
+单个和批量同步都会重新读取网关参数表 `params`。网关明确提供的时长和分辨率会替换已有值（包括手填值），未提供的字段保留原值。同步不修改价格或倍率。若网关分辨率与现有计价档冲突，保留原分辨率并在 `notes` 中说明，其他字段仍可更新。
+
+文本模型只刷新详情和输入能力缓存。即使没有 `properties`，也识别 `params.text.input` 和文本输出声明。对话端点的 `endpoint_params.openai.input` 优先。返回的 `notes` 列出已声明的输入类型。由于无需写入定价表，`changes` 为空，`skipped` 为「文本参数已刷新」。
 
 **自动同步参数**由每条定价的 `auto_params` 独立控制。通过 `POST /admin/gateway/models/import` 新导入的模型默认开启自动调价和自动同步参数。重新导入或重算已有模型时保留两个开关。手动新建定价时默认关闭，超级管理员可通过 `POST /admin/model-price` 和 `PUT /admin/model-price/:id` 分别设置。更新时省略该字段会保留原设置。手动同步一次不改变开关，自动调价的 `auto_price` 也不影响它。
 
@@ -2932,7 +2946,7 @@ LibTV 的 L18 是「传 5–20 张图训练专属风格模板」；我们没有�
 
 **执行路径**：不走生成任务的提交路径（网关收的是音频文件，不是提示词）。创建时按源时长（资产 `duration` → ffprobe → 60 秒兜底，封顶 20 分钟）建一条 `type=audio`、`status=running` 的 `generation_task`（`params={"transcribe":true,"duration":N,"language":..}`）并预扣积分，壳行 `engine=pipeline` 落库；本地 worker 领取后：`ffmpeg -i in -vn -ac 1 -ar 16000 -c:a libmp3lame -b:a 48k [-t 1200] speech.mp3` → multipart 调网关（`response_format=verbose_json`、`timestamp_granularities[]=segment`；网关回 400 不认这两个字段时退回 `json`，字幕时间按句均分并写进 `warning`）→ 拼 SRT（每条 cue ≤ 42 字，长段按句末标点 / 逗号拆，时间按字数比例分）→ 存文本资产 `字幕 · <源名>.srt`（`mime=text/plain`）。
 
-**计费**：预扣 = 模型单价 × 秒数（`unit=second`；`unit=call` 按次）。成功后按实际送网关的秒数 `RefundTaskPointsPartial` 退差价再 `CompleteTask` 结算（任务 `result_text` 存不带时间的整段文本）；失败 `FailTask` 全额退回；用户从 `/user/task/:id/cancel` 取消的，worker 拿不到进行中的任务时丢弃产物并把作业标失败。超过 20 分钟只转前 20 分钟并写 `warning` + `warning_code=transcribe_truncated`、`warning_params.minutes=20`。
+**计费**：转写仅允许支持文件识别的音频模型。语音合成和实时对话模型不参与转写候选，没有可用模型时不建单。按 Token 转写凭网关账单结算。其余模型预扣按整秒汇总，`unit=million_seconds` 按百万秒单价计算后向上取整，`unit=second` 按秒，`unit=call` 按次。成功后按实际送网关的秒数 `RefundTaskPointsPartial` 退差价再 `CompleteTask` 结算（任务 `result_text` 存不带时间的整段文本）；失败 `FailTask` 全额退回；用户从 `/user/task/:id/cancel` 取消的，worker 拿不到进行中的任务时丢弃产物并把作业标失败。超过 20 分钟只转前 20 分钟并写 `warning` + `warning_code=transcribe_truncated`、`warning_params.minutes=20`。
 
 **产物**：`outputs[0] = {asset_id, url, type:"text", name, label:"字幕", text, cues:[{start,end,text}], warning?, warning_code?, warning_params?}`，`text` 是整份 SRT（≤ 20000 字），`cues` 秒为单位；前端直接把 `text` 写进字幕文本节点，不必再拉文件。`GET /user/media/actions` 里该动作 `models` 为具备 `transcribe` 能力的模型，没有时 `available=false, reason=暂未接入语音转字幕模型，请联系运营`；服务器没装 ffmpeg 也不可用。
 

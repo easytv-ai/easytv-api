@@ -373,14 +373,14 @@ func GetUserAvatars(ids []int) map[int]string {
 	return avatars
 }
 
-// attachWorkAuthors 填充作者昵称和头像。
-func attachWorkAuthors(list []*Work) {
-	if len(list) == 0 {
-		return
+// getWorkAuthors 批量读取公开作者信息。找不到用户时仍保留原 ID。
+func getWorkAuthors(ids []int) map[int]*WorkAuthor {
+	authors := make(map[int]*WorkAuthor, len(ids))
+	if len(ids) == 0 {
+		return authors
 	}
-	ids := make([]int, 0, len(list))
-	for _, w := range list {
-		ids = append(ids, w.UserId)
+	for _, id := range ids {
+		authors[id] = &WorkAuthor{Id: id}
 	}
 	var users []struct {
 		Id       int
@@ -389,23 +389,26 @@ func attachWorkAuthors(list []*Work) {
 		Setting  string
 	}
 	DB.Unscoped().Model(&User{}).Select("id, nickname, username, setting").Where("id IN ?", ids).Scan(&users)
-	byId := make(map[int]struct {
-		Name   string
-		Avatar string
-	}, len(users))
 	for _, u := range users {
-		name := u.Nickname
-		if name == "" {
-			name = u.Username
+		a := authors[u.Id]
+		a.Nickname = u.Nickname
+		if a.Nickname == "" {
+			a.Nickname = u.Username
 		}
-		byId[u.Id] = struct {
-			Name   string
-			Avatar string
-		}{Name: name, Avatar: SettingAvatar(u.Setting)}
+		a.Avatar = SettingAvatar(u.Setting)
 	}
+	return authors
+}
+
+// attachWorkAuthors 填充作者昵称和头像。
+func attachWorkAuthors(list []*Work) {
+	ids := make([]int, 0, len(list))
 	for _, w := range list {
-		brief := byId[w.UserId]
-		w.Author = &WorkAuthor{Id: w.UserId, Nickname: brief.Name, Avatar: brief.Avatar}
+		ids = append(ids, w.UserId)
+	}
+	authors := getWorkAuthors(ids)
+	for _, w := range list {
+		w.Author = authors[w.UserId]
 	}
 }
 

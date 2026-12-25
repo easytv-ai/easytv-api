@@ -141,6 +141,9 @@ func buildModelDetailView(info service.ModelInfo, price *model.ModelPrice, detai
 // 参数表保留网关原文。创作入口只使用与估价、提交校验一致的顶层档位。
 func applyModelOptions(view gin.H, price *model.ModelPrice, facts providers.ModelFacts) {
 	d, r := price.AllowedDurations(), price.AllowedResolutions()
+	if q := price.TokenQuote(); q != nil {
+		view["token_pricing"] = q.Public()
+	}
 	if price.Type == model.TaskTypeText && len(facts.TextInputs) > 0 {
 		view["input_modalities"] = facts.TextInputs
 	}

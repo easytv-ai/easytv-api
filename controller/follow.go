@@ -78,7 +78,7 @@ func GetMyFollowedAuthors(c *gin.Context) {
 	}
 	items := make([]gin.H, 0, len(list))
 	for _, a := range list {
-		items = append(items, gin.H{"id": a.Id, "nickname": a.Nickname, "works": a.Works, "followers": a.Followers, "is_following": true, "created_at": a.CreatedAt})
+		items = append(items, gin.H{"id": a.Id, "nickname": a.Nickname, "avatar": a.Avatar, "works": a.Works, "followers": a.Followers, "is_following": true, "created_at": a.CreatedAt})
 	}
 	pagedResponse(c, items, total)
 }
@@ -117,7 +117,7 @@ func GetAuthorRank(c *gin.Context) {
 	items := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
 		items = append(items, gin.H{
-			"user_id": r.UserId, "nickname": r.Nickname, "works": r.Works, "likes": r.Likes,
+			"user_id": r.UserId, "nickname": r.Nickname, "avatar": r.Avatar, "works": r.Works, "likes": r.Likes,
 			"followers": r.Followers, "is_following": model.IsFollowing(userId, r.UserId),
 		})
 	}

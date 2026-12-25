@@ -601,6 +601,9 @@ func compileAgentGraph(graph *CanvasWorkflowGraph, opts AgentValidateOptions) (*
 			if paramsJSON == "" {
 				paramsJSON = "{}"
 			}
+			if schema.TaskType == model.TaskTypeAudio {
+				paramsJSON = WithAudioDuration(paramsJSON, agentString(dataOf[n.Id]["prompt"]))
+			}
 			points, err := opts.Catalog.Estimate(schema.TaskType, name, paramsJSON, opts.IsMember)
 			if err != nil {
 				continue

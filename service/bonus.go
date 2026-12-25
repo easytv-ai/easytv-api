@@ -104,7 +104,7 @@ func ClaimBonusCode(userId int, code string) (*BonusClaimResult, error) {
 		if b.BonusPoints > 0 {
 			validDays := b.BonusValidDays
 			if validDays <= 0 {
-				validDays = 30
+				validDays = setting.DefaultBonusGiftDays
 			}
 			if _, err := model.GrantPoints(tx, userId, model.LotSourceGift, b.BonusPoints, now+int64(validDays)*86400, 0, 0,
 				model.PointLogGrant, model.PointsBizSystem, setting.GrowthReasonBonusCode,
@@ -185,10 +185,7 @@ func onBonusRecharge(o *model.Order) {
 		if points <= 0 {
 			return tx.Model(claim).Update("reward_status", model.BonusRewardStatusIneligible).Error
 		}
-		validDays := cfg.BonusDefaultValidDays
-		if validDays <= 0 {
-			validDays = 30
-		}
+		validDays := cfg.BonusPointsValidDays
 		if _, err := model.GrantPoints(tx, o.UserId, model.LotSourceGift, points, now+int64(validDays)*86400, o.Id, 0,
 			model.PointLogGrant, model.PointsBizSystem, setting.GrowthReasonBonusRecharge,
 			fmt.Sprintf("口令 %s 首充加赠 +%d 积分", claim.Code, points), 0); err != nil {

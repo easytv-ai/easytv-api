@@ -1,8 +1,6 @@
 package service
 
 import (
-	"fmt"
-
 	"easytv-api/common"
 	"easytv-api/model"
 )
@@ -57,25 +55,4 @@ func TrackOnce(userId int, name string, props map[string]any) bool {
 	Track(userId, name, props)
 	onFirstEvent(userId, name)
 	return true
-}
-
-// AfterRegister 注册成功后的增长钩子（所有注册入口都应调用：邮箱 / 微信 / 短信）。
-// 关联匿名事件、绑定邀请人、写 register 事件、发新人礼包、自动领取口令。
-func AfterRegister(user *model.User, attr model.Attribution, ip, device string) {
-	if user == nil || user.Id <= 0 {
-		return
-	}
-	model.AttachAnonEventsToUser(attr.AnonId, user.Id)
-	inviterId := bindInviterOnRegister(user, attr, ip, device)
-	trackWithClient(user.Id, model.TrackEventRegister, map[string]any{
-		"ref":        attr.AffCode,
-		"inviter_id": inviterId,
-	}, ip, device)
-	GrantSignupGift(user.Id)
-	BindPartnerOnRegister(user.Id, attr.PartnerCode)
-	if attr.BonusCode != "" {
-		if _, err := ClaimBonusCode(user.Id, attr.BonusCode); err != nil {
-			common.SysLog(fmt.Sprintf("bonus code auto claim skipped user=%d code=%s: %v", user.Id, attr.BonusCode, err))
-		}
-	}
 }

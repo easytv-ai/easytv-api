@@ -67,8 +67,8 @@ func CreateScreenplay(c *gin.Context) {
 		}
 	}
 	teamId := teamIdOf(c)
-	runAI(c, req, func(_ context.Context) (any, error) {
-		sp, err := service.GenerateScreenplayWithContext(userId, teamId, input, req.TargetSeconds, trimLimit(req.Style, 100), req.ProjectId, bibleCtx, episodeNo)
+	runAI(c, req, func(ctx context.Context) (any, error) {
+		sp, err := service.GenerateScreenplayWithContext(ctx, userId, teamId, input, req.TargetSeconds, trimLimit(req.Style, 100), req.ProjectId, bibleCtx, episodeNo)
 		if err != nil {
 			return nil, err
 		}

@@ -1,15 +1,16 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"easytv-api/common"
 	"easytv-api/model"
-	"gorm.io/gorm"
 )
 
 type SubjectAnalysisRequest struct {
@@ -30,8 +31,10 @@ type SubjectCandidate struct {
 }
 
 type SubjectAnalysisPrice struct {
-	Model  string `json:"model"`
-	Points int    `json:"points"`
+	price    *model.ModelPrice
+	standard int
+	Model    string `json:"model"`
+	Points   int    `json:"points"`
 }
 
 func QuoteSubjectAnalysis(userId, teamId int, script bool) (SubjectAnalysisPrice, error) {
@@ -53,11 +56,20 @@ func QuoteSubjectAnalysis(userId, teamId int, script bool) (SubjectAnalysisPrice
 	if script && !chat || !script && !vision {
 		return q, errors.New("当前模型不支持此分析方式")
 	}
-	points, _, err := EstimateTaskPoints(model.TaskTypeText, q.Model, "{}", IsMemberForPricing(userId, teamId))
+	points, price, err := EstimateTaskPoints(model.TaskTypeText, q.Model, "{}", IsMemberForPricing(userId, teamId))
 	if err != nil {
 		return q, errors.New("分析模型未定价")
 	}
-	q.Points = points
+	q.Points, q.standard, q.price = points, points, price
+	if price.HasFreeQuota() && points > 0 {
+		left, err := model.ModelFreeRemaining(userId, model.ChatUsageDay(time.Now()), []*model.ModelPrice{price})
+		if err != nil {
+			return q, err
+		}
+		if left[price.Id] > 0 {
+			q.Points = 0
+		}
+	}
 	return q, nil
 }
 
@@ -133,6 +145,12 @@ func AnalyzeSubject(userId, teamId int, r SubjectAnalysisRequest, describe bool)
 	if err != nil {
 		return nil, err
 	}
+	q.Points = q.standard
+	allowance, err := reserveTextFree(WithModelPaidLimit(context.Background(), r.ExpectedPoints), userId, q.price, &q.Points)
+	if err != nil {
+		return nil, err
+	}
+	defer allowance.refund()
 	if q.Points > 0 {
 		if model.GetPointsBalance(nil, payer) < q.Points {
 			return nil, fmt.Errorf("积分不足，分析需要 %d 积分", q.Points)
@@ -144,7 +162,7 @@ func AnalyzeSubject(userId, teamId int, r SubjectAnalysisRequest, describe bool)
 			}
 		}
 	}
-	provider := FindProvider(model.TaskTypeText, q.Model)
+	provider := allowance.meter.bind(FindProvider(model.TaskTypeText, q.Model))
 	var raw string
 	if script {
 		chat, ok := provider.(TextChatter)
@@ -210,29 +228,9 @@ func AnalyzeSubject(userId, teamId int, r SubjectAnalysisRequest, describe bool)
 		}
 		result = map[string]any{"items": candidates}
 	}
-	if q.Points > 0 {
-		err = model.DB.Transaction(func(tx *gorm.DB) error {
-			if payer != userId {
-				quota, err := model.LockMemberQuota(tx, userId)
-				if err != nil {
-					return err
-				}
-				if quota.Limit > 0 && quota.Used+model.SumMemberReservedPoints(tx, userId)+q.Points > quota.Limit {
-					return errors.New("本月团队额度不足")
-				}
-			}
-			err := model.ConsumePoints(tx, payer, q.Points, model.PointLogSettle, model.PointsBizTask, "subject-"+common.GetRandomString(20), "主体分析 "+q.Model, 0)
-			if err != nil {
-				return err
-			}
-			if payer != userId {
-				return model.AddMemberPointsUsedTx(tx, userId, q.Points)
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, errors.New("积分结算失败，请检查可用余额及团队额度")
-		}
+	if err = allowance.charge(userId, payer, &q.Points, "subject-"+common.GetRandomString(20), "主体分析 "+q.Model); err != nil {
+		return nil, err
 	}
+	allowance.commit()
 	return result, nil
 }

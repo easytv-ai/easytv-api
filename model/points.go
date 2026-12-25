@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -153,6 +154,61 @@ func GrantPoints(tx *gorm.DB, userId int, source string, points int, expiresAt i
 
 // ConsumePoints 按最早过期优先扣减 points（在事务 tx 内，行锁），不足返回 ErrInsufficientPoints。
 func ConsumePoints(tx *gorm.DB, userId, points int, logType, bizType, bizNo, reason string, operatorId int) error {
+	return consumeLots(tx, userId, points, logType, bizType, bizNo, reason, operatorId, nil)
+}
+
+// 按量任务经常退回绝大部分预扣。按原批次退差，保留积分来源和到期日。
+type reservedLot struct {
+	ID     int
+	Amount int
+}
+
+func ReserveTaskLots(tx *gorm.DB, task *GenerationTask, points int, reason string) error {
+	var lots []reservedLot
+	if err := consumeLots(tx, task.PayerId, points, PointLogFreeze, PointsBizTask, task.TaskNo, reason, 0, &lots); err != nil {
+		return err
+	}
+	data, err := json.Marshal(lots)
+	if err != nil {
+		return err
+	}
+	task.MeterLots = string(data)
+	return tx.Model(task).UpdateColumn("meter_lots", task.MeterLots).Error
+}
+func ReturnTaskLots(tx *gorm.DB, task *GenerationTask, points int, reason string) error {
+	var lots []reservedLot
+	if err := json.Unmarshal([]byte(task.MeterLots), &lots); err != nil {
+		return err
+	}
+	if points <= 0 || points > task.PointsFrozen {
+		return ErrTaskStatus
+	}
+	// 最早到期的批次优先消费，行锁顺序与预扣相同。
+	used := task.PointsFrozen - points
+	left := points
+	for _, lot := range lots {
+		n := min(used, lot.Amount)
+		used -= n
+		refund := lot.Amount - n
+		if refund <= 0 {
+			continue
+		}
+		r := tx.Model(&PointLot{}).Where("id=? AND user_id=? AND remaining + ? <= points", lot.ID, task.PayerId, refund).UpdateColumn("remaining", gorm.Expr("remaining + ?", refund))
+		if r.Error != nil {
+			return r.Error
+		}
+		if r.RowsAffected != 1 {
+			return ErrTaskStatus
+		}
+		left -= refund
+	}
+	if left != 0 || used != 0 {
+		return ErrTaskStatus
+	}
+	return writePointLog(tx, task.PayerId, PointLogUnfreeze, points, PointsBizTask, task.TaskNo, reason, 0)
+}
+
+func consumeLots(tx *gorm.DB, userId, points int, logType, bizType, bizNo, reason string, operatorId int, reserved *[]reservedLot) error {
 	if points <= 0 {
 		return errors.New("扣减积分必须大于 0")
 	}
@@ -181,6 +237,9 @@ func ConsumePoints(tx *gorm.DB, userId, points int, logType, bizType, bizNo, rea
 		}
 		if err := tx.Model(&PointLot{}).Where("id = ?", lot.Id).Update("remaining", gorm.Expr("remaining - ?", take)).Error; err != nil {
 			return err
+		}
+		if reserved != nil {
+			*reserved = append(*reserved, reservedLot{lot.Id, take})
 		}
 		left -= take
 	}
@@ -296,6 +355,6 @@ func GetPointLogs(filter PointLogFilter, pageInfo *common.PageInfo) (list []*Poi
 func GetFrozenPoints(userId int) int {
 	var sum struct{ Total int }
 	DB.Model(&GenerationTask{}).Select("COALESCE(SUM(points_frozen),0) AS total").
-		Where("user_id = ? AND (status IN ? OR delivery_state = ?)", userId, []string{TaskStatusPending, TaskStatusRunning}, DeliveryAccounting).Scan(&sum)
+		Where("user_id = ? AND (status IN ? OR delivery_state = ? OR meter_next > 0)", userId, []string{TaskStatusPending, TaskStatusRunning}, DeliveryAccounting).Scan(&sum)
 	return sum.Total
 }

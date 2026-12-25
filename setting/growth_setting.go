@@ -3,6 +3,8 @@ package setting
 import (
 	"strconv"
 	"strings"
+
+	"easytv-api/model"
 )
 
 // 增长机制配置（DB setting 表，PascalCase 键，管理端「增长」面板可热更新）。
@@ -39,6 +41,7 @@ const (
 	// ---- 口令红包 ----
 	GrowthBonusDefaultRechargeRate = "GrowthBonusDefaultRechargeRate" // 首充加赠默认比例，默认 0.20
 	GrowthBonusDefaultCapPoints    = "GrowthBonusDefaultCapPoints"    // 首充加赠默认封顶积分，默认 2000
+	GrowthBonusPointsValidDays     = "GrowthBonusPointsValidDays"     // 首充加赠积分有效天数
 	GrowthBonusDefaultValidDays    = "GrowthBonusDefaultValidDays"    // 首充权益默认有效天数，默认 30
 
 	// ---- 促销条与新模型首发价 ----
@@ -157,6 +160,7 @@ type GrowthConfig struct {
 
 	BonusDefaultRechargeRate float64 `json:"-"`
 	BonusDefaultCapPoints    int     `json:"-"`
+	BonusPointsValidDays     int     `json:"-"`
 	BonusDefaultValidDays    int     `json:"-"`
 
 	PromoBannerEnabled bool    `json:"promo_banner_enabled"`
@@ -196,7 +200,7 @@ type GrowthConfig struct {
 
 	// 渠道伙伴 / 召回 / 会员日
 	PartnerRebateRate      float64 `json:"partner_rebate_rate"`
-	PartnerRebateMonths    int     `json:"-"`
+	PartnerRebateMonths    int     `json:"partner_rebate_months"`
 	LifecycleEnabled       bool    `json:"-"`
 	RecallInactiveDays     int     `json:"-"`
 	RecallPoints           int     `json:"-"`
@@ -208,79 +212,179 @@ type GrowthConfig struct {
 	MemberDayPackDiscount  float64 `json:"member_day_pack_discount"`
 }
 
+// 增长面板和业务读取共用默认值，避免运营看到的提示与实际发放不一致。
+var growthInts = map[string]int{
+	GrowthSignupPoints:            200,
+	GrowthSignupValidDays:         30,
+	GrowthTaskFirstCanvas:         50,
+	GrowthTaskFirstVideo:          50,
+	GrowthTaskFirstWork:           100,
+	GrowthTaskFirstInvite:         100,
+	GrowthTaskValidDays:           30,
+	GrowthCheckinPoints:           10,
+	GrowthCheckinValidDays:        7,
+	GrowthCheckinStreakBonus:      50,
+	GrowthCheckinMonthBonus:       200,
+	GrowthCheckinMemberMultiplier: 2,
+	GrowthInviteInviteePoints:     100,
+	GrowthInviteInviterPoints:     100,
+	GrowthInviteValidDays:         30,
+	GrowthInviteRechargeCap:       2000,
+	GrowthInviteDailyIpLimit:      3,
+	GrowthSignupDailyIpLimit:      10,
+	GrowthBonusDefaultCapPoints:   2000,
+	GrowthBonusPointsValidDays:    30,
+	GrowthBonusDefaultValidDays:   30,
+	GrowthNewModelPromoDays:       7,
+	GrowthShareOpenPoints:         5,
+	GrowthShareDailyCap:           50,
+	GrowthShareValidDays:          30,
+	GrowthWorkClonePoints:         10,
+	GrowthWorkCloneDailyCap:       100,
+	GrowthWorkCloneValidDays:      30,
+	GrowthUgcPoints30:             100,
+	GrowthUgcPoints60:             300,
+	GrowthUgcPoints120:            500,
+	GrowthUgcViralLikes:           1000,
+	GrowthUgcMonthlyCap:           3000,
+	GrowthUgcMonthlyEntries:       20,
+	GrowthUgcValidDays:            30,
+	GrowthPartnerRebateMonths:     12,
+	GrowthRecallInactiveDays:      30,
+	GrowthRecallPoints:            100,
+	GrowthRecallValidDays:         30,
+	GrowthRecallMemberDays:        3,
+	GrowthRenewRemindDays:         7,
+	GrowthPointsExpireRemindDays:  3,
+	GrowthMemberDayOfMonth:        11,
+}
+var growthRates = map[string]float64{
+	GrowthInviteRechargeRate:       0.10,
+	GrowthBonusDefaultRechargeRate: 0.20,
+	GrowthNewModelPromoRate:        0.5,
+	GrowthSkillAuthorShare:         0.20,
+	GrowthPartnerRebateRate:        0.15,
+	GrowthMemberDayPackDiscount:    0.8,
+}
+
+const DefaultBonusGiftDays = 30 // 口令即时红包默认天数，可按码覆盖
+const growthExchangeDefault = 20
+const growthPromoLabelDefault = "首发 5 折"
+
+// 启动时已同步全量配置。未填写的增长项直接用默认值，避免每次注册或读取面板逐项查库。
+func growthValue(key string) string {
+	value, _ := model.CachedSetting(key)
+	return value
+}
+
+func growthBool(key string) bool {
+	value := growthValue(key)
+	return value == "true" || value == "1"
+}
+
+// 积分批次必须有正有效期。首充权益本身的 0 天代表不限期。
+func IsGrowthPointsValidity(key string) bool {
+	_, ok := growthInts[key]
+	return ok && strings.HasSuffix(key, "ValidDays") && key != GrowthBonusDefaultValidDays
+}
+
+func growthInt(key string) int {
+	n := parseIntSetting(growthValue(key), growthInts[key])
+	if n <= 0 && IsGrowthPointsValidity(key) {
+		return growthInts[key]
+	}
+	return n
+}
+func growthRate(key string) float64 { return getRateSetting(key, growthRates[key]) }
+func GrowthDefaults() map[string]string {
+	out := map[string]string{
+		GrowthPointsPerYuan: strconv.Itoa(growthExchangeDefault), GrowthPromoBannerLink: model.DefaultPromoBannerLink,
+		GrowthNewModelPromoLabel: growthPromoLabelDefault, ComposeWatermarkEnabled: "true",
+		GrowthLifecycleEnabled: "false", GrowthPromoBannerEnabled: "false", GrowthInviteBaseUrl: strings.TrimRight(growthValue(KeyServerAddress), "/"),
+	}
+	for key, v := range growthInts {
+		out[key] = strconv.Itoa(v)
+	}
+	for key, v := range growthRates {
+		out[key] = strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	return out
+}
+
 // GetGrowthConfig 读取增长参数（setting 优先，非法回退默认）。
 func GetGrowthConfig() GrowthConfig {
 	return GrowthConfig{
-		SignupPoints:    getIntSetting(GrowthSignupPoints, 200),
-		SignupValidDays: getIntSetting(GrowthSignupValidDays, 30),
+		SignupPoints:    growthInt(GrowthSignupPoints),
+		SignupValidDays: growthInt(GrowthSignupValidDays),
 		TaskPoints: map[string]int{
-			GrowthTaskKeyFirstCanvas: getIntSetting(GrowthTaskFirstCanvas, 50),
-			GrowthTaskKeyFirstVideo:  getIntSetting(GrowthTaskFirstVideo, 50),
-			GrowthTaskKeyFirstWork:   getIntSetting(GrowthTaskFirstWork, 100),
-			GrowthTaskKeyFirstInvite: getIntSetting(GrowthTaskFirstInvite, 100),
+			GrowthTaskKeyFirstCanvas: growthInt(GrowthTaskFirstCanvas),
+			GrowthTaskKeyFirstVideo:  growthInt(GrowthTaskFirstVideo),
+			GrowthTaskKeyFirstWork:   growthInt(GrowthTaskFirstWork),
+			GrowthTaskKeyFirstInvite: growthInt(GrowthTaskFirstInvite),
 		},
-		TaskValidDays: getIntSetting(GrowthTaskValidDays, 30),
+		TaskValidDays: growthInt(GrowthTaskValidDays),
 
-		CheckinPoints:           getIntSetting(GrowthCheckinPoints, 10),
-		CheckinValidDays:        getIntSetting(GrowthCheckinValidDays, 7),
-		CheckinStreakBonus:      getIntSetting(GrowthCheckinStreakBonus, 50),
-		CheckinMonthBonus:       getIntSetting(GrowthCheckinMonthBonus, 200),
-		CheckinMemberMultiplier: getIntSetting(GrowthCheckinMemberMultiplier, 2),
+		CheckinPoints:           growthInt(GrowthCheckinPoints),
+		CheckinValidDays:        growthInt(GrowthCheckinValidDays),
+		CheckinStreakBonus:      growthInt(GrowthCheckinStreakBonus),
+		CheckinMonthBonus:       growthInt(GrowthCheckinMonthBonus),
+		CheckinMemberMultiplier: growthInt(GrowthCheckinMemberMultiplier),
 
-		InviteInviteePoints: getIntSetting(GrowthInviteInviteePoints, 100),
-		InviteInviterPoints: getIntSetting(GrowthInviteInviterPoints, 100),
-		InviteValidDays:     getIntSetting(GrowthInviteValidDays, 30),
-		InviteRechargeRate:  getRateSetting(GrowthInviteRechargeRate, 0.10),
-		InviteRechargeCap:   getIntSetting(GrowthInviteRechargeCap, 2000),
-		InviteDailyIpLimit:  getIntSetting(GrowthInviteDailyIpLimit, 3),
-		InviteBaseUrl:       getStringSettingDefault(GrowthInviteBaseUrl, strings.TrimRight(GetSettingString(KeyServerAddress), "/")),
-		SignupDailyIpLimit:  getIntSetting(GrowthSignupDailyIpLimit, 10),
+		InviteInviteePoints: growthInt(GrowthInviteInviteePoints),
+		InviteInviterPoints: growthInt(GrowthInviteInviterPoints),
+		InviteValidDays:     growthInt(GrowthInviteValidDays),
+		InviteRechargeRate:  growthRate(GrowthInviteRechargeRate),
+		InviteRechargeCap:   growthInt(GrowthInviteRechargeCap),
+		InviteDailyIpLimit:  growthInt(GrowthInviteDailyIpLimit),
+		InviteBaseUrl:       getStringSettingDefault(GrowthInviteBaseUrl, strings.TrimRight(growthValue(KeyServerAddress), "/")),
+		SignupDailyIpLimit:  growthInt(GrowthSignupDailyIpLimit),
 
-		BonusDefaultRechargeRate: getRateSetting(GrowthBonusDefaultRechargeRate, 0.20),
-		BonusDefaultCapPoints:    getIntSetting(GrowthBonusDefaultCapPoints, 2000),
-		BonusDefaultValidDays:    getIntSetting(GrowthBonusDefaultValidDays, 30),
+		BonusDefaultRechargeRate: growthRate(GrowthBonusDefaultRechargeRate),
+		BonusDefaultCapPoints:    growthInt(GrowthBonusDefaultCapPoints),
+		BonusPointsValidDays:     growthInt(GrowthBonusPointsValidDays),
+		BonusDefaultValidDays:    growthInt(GrowthBonusDefaultValidDays),
 
-		PromoBannerEnabled: GetSettingBool(GrowthPromoBannerEnabled),
-		PromoBannerLink:    getStringSettingDefault(GrowthPromoBannerLink, "/pricing"),
-		NewModelPromoRate:  getRateSetting(GrowthNewModelPromoRate, 0.5),
-		NewModelPromoDays:  getIntSetting(GrowthNewModelPromoDays, 7),
-		NewModelPromoLabel: getStringSettingDefault(GrowthNewModelPromoLabel, "首发 5 折"),
+		PromoBannerEnabled: growthBool(GrowthPromoBannerEnabled),
+		PromoBannerLink:    getStringSettingDefault(GrowthPromoBannerLink, model.DefaultPromoBannerLink),
+		NewModelPromoRate:  growthRate(GrowthNewModelPromoRate),
+		NewModelPromoDays:  growthInt(GrowthNewModelPromoDays),
+		NewModelPromoLabel: getStringSettingDefault(GrowthNewModelPromoLabel, growthPromoLabelDefault),
 
-		PointsPerYuan: getFloatSetting(GrowthPointsPerYuan, 20),
+		PointsPerYuan: parseFloatSetting(growthValue(GrowthPointsPerYuan), growthExchangeDefault),
 
-		SkillAuthorShare:   getRateSetting(GrowthSkillAuthorShare, 0.20),
-		ShareOpenPoints:    getIntSetting(GrowthShareOpenPoints, 5),
-		ShareDailyCap:      getIntSetting(GrowthShareDailyCap, 50),
-		ShareValidDays:     getIntSetting(GrowthShareValidDays, 30),
-		WorkClonePoints:    getIntSetting(GrowthWorkClonePoints, 10),
-		WorkCloneDailyCap:  getIntSetting(GrowthWorkCloneDailyCap, 100),
-		WorkCloneValidDays: getIntSetting(GrowthWorkCloneValidDays, 30),
-		UgcPoints30:        getIntSetting(GrowthUgcPoints30, 100),
-		UgcPoints60:        getIntSetting(GrowthUgcPoints60, 300),
-		UgcPoints120:       getIntSetting(GrowthUgcPoints120, 500),
-		UgcViralLikes:      getIntSetting(GrowthUgcViralLikes, 1000),
-		UgcMonthlyCap:      getIntSetting(GrowthUgcMonthlyCap, 3000),
-		UgcMonthlyEntries:  getIntSetting(GrowthUgcMonthlyEntries, 20),
-		UgcValidDays:       getIntSetting(GrowthUgcValidDays, 30),
-		ComposeWatermark:   GetSettingString(ComposeWatermarkEnabled) == "" || GetSettingBool(ComposeWatermarkEnabled),
-		ComposeImageModel:  GetSettingString(ComposeImageModel),
-		ComposeVideoModel:  GetSettingString(ComposeVideoModel),
-		ComposeAudioModel:  GetSettingString(ComposeAudioModel),
-		RemoveBgModel:      strings.TrimSpace(GetSettingString(RemoveBgModel)),
-		VisionTextModel:    strings.TrimSpace(GetSettingString(VisionTextModel)),
-		TranscribeModel:    GetTranscribeModel(),
+		SkillAuthorShare:   growthRate(GrowthSkillAuthorShare),
+		ShareOpenPoints:    growthInt(GrowthShareOpenPoints),
+		ShareDailyCap:      growthInt(GrowthShareDailyCap),
+		ShareValidDays:     growthInt(GrowthShareValidDays),
+		WorkClonePoints:    growthInt(GrowthWorkClonePoints),
+		WorkCloneDailyCap:  growthInt(GrowthWorkCloneDailyCap),
+		WorkCloneValidDays: growthInt(GrowthWorkCloneValidDays),
+		UgcPoints30:        growthInt(GrowthUgcPoints30),
+		UgcPoints60:        growthInt(GrowthUgcPoints60),
+		UgcPoints120:       growthInt(GrowthUgcPoints120),
+		UgcViralLikes:      growthInt(GrowthUgcViralLikes),
+		UgcMonthlyCap:      growthInt(GrowthUgcMonthlyCap),
+		UgcMonthlyEntries:  growthInt(GrowthUgcMonthlyEntries),
+		UgcValidDays:       growthInt(GrowthUgcValidDays),
+		ComposeWatermark:   growthValue(ComposeWatermarkEnabled) == "" || growthBool(ComposeWatermarkEnabled),
+		ComposeImageModel:  growthValue(ComposeImageModel),
+		ComposeVideoModel:  growthValue(ComposeVideoModel),
+		ComposeAudioModel:  growthValue(ComposeAudioModel),
+		RemoveBgModel:      strings.TrimSpace(growthValue(RemoveBgModel)),
+		VisionTextModel:    strings.TrimSpace(growthValue(VisionTextModel)),
+		TranscribeModel:    strings.TrimSpace(growthValue(TranscribeModel)),
 
-		PartnerRebateRate:      getRateSetting(GrowthPartnerRebateRate, 0.15),
-		PartnerRebateMonths:    getIntSetting(GrowthPartnerRebateMonths, 12),
-		LifecycleEnabled:       GetSettingBool(GrowthLifecycleEnabled),
-		RecallInactiveDays:     getIntSetting(GrowthRecallInactiveDays, 30),
-		RecallPoints:           getIntSetting(GrowthRecallPoints, 100),
-		RecallValidDays:        getIntSetting(GrowthRecallValidDays, 30),
-		RecallMemberDays:       getIntSetting(GrowthRecallMemberDays, 3),
-		RenewRemindDays:        getIntSetting(GrowthRenewRemindDays, 7),
-		PointsExpireRemindDays: getIntSetting(GrowthPointsExpireRemindDays, 3),
-		MemberDayOfMonth:       getIntSetting(GrowthMemberDayOfMonth, 11),
-		MemberDayPackDiscount:  getRateSetting(GrowthMemberDayPackDiscount, 0.8),
+		PartnerRebateRate:      growthRate(GrowthPartnerRebateRate),
+		PartnerRebateMonths:    growthInt(GrowthPartnerRebateMonths),
+		LifecycleEnabled:       growthBool(GrowthLifecycleEnabled),
+		RecallInactiveDays:     growthInt(GrowthRecallInactiveDays),
+		RecallPoints:           growthInt(GrowthRecallPoints),
+		RecallValidDays:        growthInt(GrowthRecallValidDays),
+		RecallMemberDays:       growthInt(GrowthRecallMemberDays),
+		RenewRemindDays:        growthInt(GrowthRenewRemindDays),
+		PointsExpireRemindDays: growthInt(GrowthPointsExpireRemindDays),
+		MemberDayOfMonth:       growthInt(GrowthMemberDayOfMonth),
+		MemberDayPackDiscount:  growthRate(GrowthMemberDayPackDiscount),
 	}
 }
 
@@ -311,7 +415,10 @@ func (c GrowthConfig) YuanToPoints(yuan float64) int {
 
 // getIntSetting 与 getFloatSetting 不同：允许显式配置 0（用于关闭某项奖励），仅空值或非法值回退默认。
 func getIntSetting(key string, def int) int {
-	v := GetSettingString(key)
+	return parseIntSetting(GetSettingString(key), def)
+}
+
+func parseIntSetting(v string, def int) int {
 	if v == "" {
 		return def
 	}
@@ -324,7 +431,7 @@ func getIntSetting(key string, def int) int {
 
 // getRateSetting 比例类配置，允许显式 0 关闭，超过 1 或非法回退默认。
 func getRateSetting(key string, def float64) float64 {
-	v := GetSettingString(key)
+	v := growthValue(key)
 	if v == "" {
 		return def
 	}
@@ -336,7 +443,7 @@ func getRateSetting(key string, def float64) float64 {
 }
 
 func getStringSettingDefault(key, def string) string {
-	if v := GetSettingString(key); v != "" {
+	if v := growthValue(key); v != "" {
 		return v
 	}
 	return def

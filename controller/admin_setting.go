@@ -6,6 +6,8 @@ import (
 	"easytv-api/model"
 	"easytv-api/service"
 	"easytv-api/setting"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -19,7 +21,8 @@ func AdminGetSettings(c *gin.Context) {
 	setting.SmsSettingsForAdmin(settings)
 	setting.EmailSettingsForAdmin(settings)
 	common.ApiSuccess(c, gin.H{
-		"settings": settings,
+		"settings":        settings,
+		"growth_defaults": setting.GrowthDefaults(),
 	})
 }
 
@@ -46,6 +49,12 @@ func AdminUpdateSetting(c *gin.Context) {
 	if msg := validChatSettingWrite(key, req.Value); msg != "" {
 		common.ApiErrorMsg(c, msg)
 		return
+	}
+	if value := strings.TrimSpace(req.Value); value != "" && setting.IsGrowthPointsValidity(key) {
+		if n, err := strconv.Atoi(value); err != nil || n <= 0 {
+			common.ApiErrorMsg(c, "积分有效天数必须为正整数")
+			return
+		}
 	}
 	if err := model.UpdateSetting(key, req.Value); err != nil {
 		common.ApiErrorMsg(c, "保存失败")

@@ -27,8 +27,13 @@ const gatewaySyncMaxDurationTiers = 16
 
 // GatewaySyncFields 从网关参数表翻译出的字段；nil / 空表示网关没给。
 type GatewaySyncFields struct {
-	Durations   []int
-	Resolutions []string
+	TextInputs   []string
+	TextDeclared bool
+	AudioParams  []string
+	SpeechOnly   bool
+	Transcribe   bool
+	Durations    []int
+	Resolutions  []string
 	// Abilities 能推断出的能力位：有 generate_audio → native_audio、能收参考视频 → video_reference
 	Abilities []string
 	// AspectRatios 目前 model_price 没有对应列，只在 changes 里回显给运营看
@@ -54,6 +59,7 @@ type gatewayParamProperty struct {
 }
 
 type gatewayParamCategory struct {
+	Output     []string                        `json:"output"`
 	Input      []string                        `json:"input"`
 	Properties map[string]gatewayParamProperty `json:"properties"`
 }
@@ -100,7 +106,10 @@ func ParseGatewayParams(params json.RawMessage) (fields GatewaySyncFields, ok bo
 	}
 	var cats map[string]gatewayParamCategory
 	if json.Unmarshal(params, &cats) != nil || len(cats) == 0 {
-		return fields, false
+		// 其他分类的属性格式不兼容时，仍可独立读取对话输入声明。
+		fields.TextInputs = textInputModalities(params)
+		fields.TextDeclared = len(fields.TextInputs) > 0
+		return fields, fields.TextDeclared
 	}
 	// 分类名固定顺序，保证同样的输入得到同样的输出
 	names := make([]string, 0, len(cats))
@@ -110,6 +119,23 @@ func ParseGatewayParams(params json.RawMessage) (fields GatewaySyncFields, ok bo
 	sort.Strings(names)
 	for _, name := range names {
 		cat := cats[name]
+		if strings.EqualFold(name, "text") {
+			// 文本模型常只声明输入和输出类型。沿用对话端点的输入覆盖规则。
+			fields.TextInputs = textInputModalities(params)
+			fields.TextDeclared = len(fields.TextInputs) > 0 || slices.Contains(cat.Output, "text") || len(cat.Properties) > 0
+			ok = ok || fields.TextDeclared
+			continue
+		}
+		if strings.EqualFold(name, "audio") {
+			fields.SpeechOnly = slices.Contains(cat.Input, "text") && slices.Contains(cat.Output, "audio") && !slices.Contains(cat.Input, "audio")
+			fields.Transcribe = slices.Contains(cat.Input, "audio") && slices.Contains(cat.Output, "text") && !slices.Contains(cat.Output, "audio")
+			for k := range cat.Properties {
+				fields.AudioParams = append(fields.AudioParams, k)
+			}
+			sort.Strings(fields.AudioParams)
+			ok = ok || fields.SpeechOnly || fields.Transcribe || len(fields.AudioParams) > 0
+			continue
+		}
 		// 输入素材表里的 role 枚举是网关这条通道的真实口径：列了 reference_video 才收参考视频。
 		// 上游 input 里写 "video" 不算数——Kling 3.0 Omni 声明了 video 输入，但 role 只有
 		// first_frame / last_frame / reference_image，带参考视频必败（Image format is invalid），见 API.md 28.3。
@@ -477,8 +503,28 @@ type GatewaySyncResult struct {
 	Error   string   `json:"error,omitempty"`
 }
 
+// 明确的合成或实时端点优先于历史人工标签。仅将能接收音频、输出文本的模型标为转写。
+func audioSyncAbilities(p *model.ModelPrice, endpoints []string, fields GatewaySyncFields) (string, bool) {
+	speech := fields.SpeechOnly || model.IsSpeechOnly(p.Model)
+	asr := fields.Transcribe
+	for _, ep := range endpoints {
+		switch strings.ToLower(ep) {
+		case "audio-speech", "realtime", "tts":
+			speech = true
+		case "audio-transcription", "audio-transcriptions", "transcription", "audio-asr", "/v1/audio/transcriptions":
+			asr = true
+		}
+	}
+	list := p.AllowedAbilities()
+	if speech {
+		list = slices.DeleteFunc(list, func(a string) bool { return a == model.AbilityTranscribe })
+	} else if asr {
+		list = appendUnique(list, model.AbilityTranscribe)
+	}
+	return model.NormalizeAbilities(strings.Join(list, ",")), speech || asr
+}
+
 // SyncModelPriceFromGateway 拉网关详情并写回 durations / resolutions / abilities。
-// 能力标签只增不减，不改计价倍率。
 func SyncModelPriceFromGateway(p *model.ModelPrice) GatewaySyncResult {
 	res := GatewaySyncResult{Id: p.Id, Model: p.Model, Changes: []string{}}
 	detail, err := refreshGatewayModelDetail(p.Model)
@@ -496,6 +542,38 @@ func SyncModelPriceFromGateway(p *model.ModelPrice) GatewaySyncResult {
 		return res
 	}
 	fields, ok := ParseGatewayParams(detail.Params)
+	if p.Type == model.TaskTypeText {
+		// 输入能力来自刚刷新的详情缓存，不把同一模型的音视频参数写入文本定价。
+		if !fields.TextDeclared {
+			res.Skipped = "网关没有给出结构化参数"
+			return res
+		}
+		res.Skipped = "文本参数已刷新"
+		if len(fields.TextInputs) > 0 {
+			labels := map[string]string{"text": "文本", "image": "图片", "video": "视频", "audio": "音频"}
+			var inputs []string
+			for _, kind := range fields.TextInputs {
+				inputs = append(inputs, labels[kind])
+			}
+			res.Notes = append(res.Notes, "支持输入："+strings.Join(inputs, "、"))
+		}
+		return res
+	}
+	updates := map[string]any{}
+	if p.Type == model.TaskTypeAudio {
+		abilities, known := audioSyncAbilities(p, detail.SupportedEndpointTypes, fields)
+		ok = ok || known
+		if known && abilities != p.Abilities {
+			updates["abilities"] = abilities
+			res.Changes = append(res.Changes, "能力 "+orEmpty(p.Abilities)+" → "+orEmpty(abilities))
+		}
+		if len(fields.AudioParams) > 0 {
+			res.Notes = append(res.Notes, "音频参数 "+strings.Join(fields.AudioParams, "、"))
+		}
+		fields.Abilities = nil
+		fields.Durations = nil
+		fields.Resolutions = nil
+	}
 	if p.Type == model.TaskTypeVideo {
 		if spec := gatewayVideoSpec(p.Model, detail.Params); spec != nil {
 			fields.Durations = spec.DurationOptions()
@@ -511,7 +589,6 @@ func SyncModelPriceFromGateway(p *model.ModelPrice) GatewaySyncResult {
 		res.Skipped = "网关没有给出结构化参数"
 		return res
 	}
-	updates := map[string]any{}
 	if len(fields.Durations) > 0 {
 		parts := make([]string, 0, len(fields.Durations))
 		for _, n := range fields.Durations {
@@ -609,6 +686,56 @@ func RefreshGatewayParams() {
 	}
 }
 
+// 手动同步同时检查文本、音频单价。定时参数刷新仍与价格刷新相互独立。
+func SyncModelAndQuote(p *model.ModelPrice) GatewaySyncResult {
+	return syncModelAndQuote(p, sync.OnceValues(GatewayTokenQuotes))
+}
+
+func syncModelAndQuote(p *model.ModelPrice, load func() (map[string]GatewayModel, error)) GatewaySyncResult {
+	res := SyncModelPriceFromGateway(p)
+	if p.Type != model.TaskTypeText && p.Type != model.TaskTypeAudio {
+		return res
+	}
+	if p.AutoPrice == nil || !*p.AutoPrice {
+		res.Notes = append(res.Notes, "已保留手动定价")
+		return res
+	}
+	quotes, err := load()
+	q, ok := quotes[p.Model]
+	if err != nil || !ok || q.Type != p.Type || q.SuggestPoints <= 0 || q.Warning != "" {
+		note := q.Warning
+		if note == "" {
+			note = "缺少有效网关报价"
+		}
+		res.Notes = append(res.Notes, note+"，保留原价")
+		return res
+	}
+	if res.Error != "" {
+		res.Notes = append(res.Notes, res.Error)
+		res.Error = ""
+	}
+	if res.Skipped != "" {
+		res.Notes = append(res.Notes, res.Skipped)
+		res.Skipped = ""
+	}
+	fields := gatewayPriceChanges(p, q)
+	if len(fields) == 0 {
+		if p.Unit != q.Unit {
+			res.Notes = append(res.Notes, "计价单位变更需手动确认，保留原价")
+		} else {
+			res.Notes = append(res.Notes, "已核对报价")
+		}
+		return res
+	}
+	if err := model.UpdateGatewayPriceFields(p, fields); err != nil {
+		res.Error = "报价写入失败：" + err.Error()
+		return res
+	}
+	unit := map[string]string{model.PriceUnitMillionTokens: "每百万 Token", model.PriceUnitMillionChars: "每百万字符", model.PriceUnitMillionSeconds: "每百万秒", model.PriceUnitSecond: "每秒", model.PriceUnitCall: "每次"}
+	res.Changes = append(res.Changes, "报价已更新（"+unit[q.Unit]+"）")
+	return res
+}
+
 // SyncAllModelPricesFromGateway 对全部定价行逐个同步。
 func SyncAllModelPricesFromGateway() ([]GatewaySyncResult, error) {
 	list, err := model.GetModelPrices(false)
@@ -618,9 +745,10 @@ func SyncAllModelPricesFromGateway() ([]GatewaySyncResult, error) {
 	if len(list) == 0 {
 		return nil, errors.New("还没有任何定价")
 	}
+	load := sync.OnceValues(GatewayTokenQuotes)
 	out := make([]GatewaySyncResult, 0, len(list))
 	for _, p := range list {
-		out = append(out, SyncModelPriceFromGateway(p))
+		out = append(out, syncModelAndQuote(p, load))
 	}
 	return out, nil
 }

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,10 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"easytv-api/common"
 	"easytv-api/model"
 	"easytv-api/setting"
-
 	"gorm.io/gorm"
 )
 
@@ -37,7 +36,7 @@ JSON 结构：
 func PickDefaultModel(taskType string) string {
 	prices, _ := model.GetModelPrices(true)
 	for _, p := range prices {
-		if p.Type == taskType && FindProvider(taskType, p.Model) != nil {
+		if p.Type == taskType && (taskType != model.TaskTypeAudio || p.CanSynthesize()) && FindProvider(taskType, p.Model) != nil {
 			return p.Model
 		}
 	}
@@ -66,10 +65,10 @@ func planModel() string {
 // GenerateScreenplay 同步生成策划案并扣分（成功才扣）。teamId 为请求空间（API.md 20）：团队空间扣团队积分池。
 // 要带剧集设定（bibleCtx，附在用户输入前，API.md 27.3）与集号（episodeNo）时用 GenerateScreenplayWithContext。
 func GenerateScreenplay(userId, teamId int, input string, targetSeconds int, style string, projectId int) (*model.Screenplay, error) {
-	return GenerateScreenplayWithContext(userId, teamId, input, targetSeconds, style, projectId, "", 0)
+	return GenerateScreenplayWithContext(context.Background(), userId, teamId, input, targetSeconds, style, projectId, "", 0)
 }
 
-func GenerateScreenplayWithContext(userId, teamId int, input string, targetSeconds int, style string, projectId int, bibleCtx string, episodeNo int) (*model.Screenplay, error) {
+func GenerateScreenplayWithContext(requestCtx context.Context, userId, teamId int, input string, targetSeconds int, style string, projectId int, bibleCtx string, episodeNo int) (*model.Screenplay, error) {
 	modelName := planModel()
 	if modelName == "" {
 		return nil, errors.New("暂无可用的文本模型")
@@ -87,10 +86,15 @@ func GenerateScreenplayWithContext(userId, teamId int, input string, targetSecon
 		return nil, err
 	}
 	isMember := IsMemberForPricing(userId, teamId)
-	points, _, err := EstimateTaskPoints(model.TaskTypeText, modelName, "{}", isMember)
+	points, price, err := EstimateTaskPoints(model.TaskTypeText, modelName, "{}", isMember)
 	if err != nil {
 		return nil, errors.New("文本模型未定价")
 	}
+	allowance, err := reserveTextFree(requestCtx, userId, price, &points)
+	if err != nil {
+		return nil, err
+	}
+	defer allowance.refund()
 	if points > 0 && model.GetPointsBalance(nil, payer) < points {
 		return nil, fmt.Errorf("积分不足，生成策划案需要 %d 积分", points)
 	}
@@ -112,6 +116,10 @@ func GenerateScreenplayWithContext(userId, teamId int, input string, targetSecon
 	}
 	if bibleCtx != "" {
 		input = "【剧集设定，请沿用人物 key、关系与道具归属，不要让不知情的角色泄密】\n" + bibleCtx + "\n\n【本集要拍的内容】\n" + input
+	}
+	chatter, ok = allowance.meter.bind(provider).(TextChatter)
+	if !ok {
+		return nil, errTokenBill
 	}
 	raw, err := chatter.Chat(modelName, sys+"\n\n用户输入：\n"+input)
 	if err != nil {
@@ -147,21 +155,24 @@ func GenerateScreenplayWithContext(userId, teamId int, input string, targetSecon
 		plan.Title = truncate(input, 30)
 	}
 	planJSON, _ := json.Marshal(plan)
-	// 扣分：成功后按文本模型单价结算一次
-	if points > 0 {
-		err := model.DB.Transaction(func(tx *gorm.DB) error {
-			return model.ConsumePoints(tx, payer, points, model.PointLogSettle, model.PointsBizTask, sp.TaskNo, "策划案生成 "+modelName, 0)
+	if err := allowance.chargeAndSave(userId, payer, &points, sp.TaskNo, "策划案生成 "+modelName, func(tx *gorm.DB) error {
+		r := tx.Model(&model.Screenplay{}).Where("id = ?", sp.Id).Updates(map[string]any{
+			"plan": string(planJSON), "status": model.ScreenplayStatusReady, "points_used": points,
 		})
-		if err != nil {
-			common.SysError(fmt.Sprintf("screenplay consume points failed user=%d: %v", userId, err))
-			points = 0
+		if r.Error != nil {
+			return r.Error
 		}
+		if r.RowsAffected != 1 {
+			return model.ErrNotFound
+		}
+		return nil
+	}); err != nil {
+		_ = model.UpdateScreenplayFields(sp.Id, map[string]any{"status": model.ScreenplayStatusFailed, "error": "策划案结算失败"})
+		return nil, err
 	}
-	_ = model.UpdateScreenplayFields(sp.Id, map[string]any{
-		"plan": string(planJSON), "status": model.ScreenplayStatusReady, "points_used": points,
-	})
 	sp.Plan, sp.Status, sp.PointsUsed = string(planJSON), model.ScreenplayStatusReady, points
 	sp.FillView()
+	allowance.commit()
 	Track(userId, "create_plan", map[string]any{"screenplay_id": sp.Id, "shots": len(plan.Shots), "points": points})
 	return sp, nil
 }
@@ -318,7 +329,7 @@ func estimatePlanLayers(est *PlanEstimate, plan *model.Plan, image, video, audio
 				continue
 			}
 			params, _ := json.Marshal(map[string]any{"segments": segments})
-			points, _, _ := estimateAtPrice(audio, string(params), "", member)
+			points, _, _ := estimateAtPrice(audio, WithAudioDuration(string(params), segments[0]["text"]), "", member)
 			est.Voice += points
 		}
 	}

@@ -108,6 +108,7 @@ func GetAuthorProfile(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{
 		"id":              u.Id,
 		"nickname":        nickname,
+		"avatar":          model.SettingAvatar(u.Setting),
 		"joined_at":       u.CreatedAt,
 		"work_count":      stats.WorkCount,
 		"like_total":      stats.LikeTotal,

@@ -9,7 +9,12 @@ import (
 
 // GetAppConfig 前端应用配置（GET /app/config，匿名）：功能入口开关，前端据此显示/隐藏入口。
 func GetAppConfig(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	common.ApiSuccess(c, gin.H{
+		"registration_enabled":      setting.RegistrationEnabled(),
+		"password_register_enabled": setting.PasswordRegistrationEnabled(),
+		"password_login_enabled":    setting.PasswordLoginEnabled(),
+		"wechat_login_enabled":      weChatOAuthEnabled() && weChatOAuthConfigReady(),
 		// 3D 导演台入口是否对用户端可见（管理端 PUT /admin/setting/Director3DEnabled 控制）
 		"director_3d_enabled": setting.IsDirector3DEnabled(),
 		// 发票入口是否显示（管理端 InvoiceEnabled，API.md 21）

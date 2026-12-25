@@ -75,9 +75,36 @@ func ResolutionsPriced(price *model.ModelPrice, raw string) bool {
 	return true
 }
 
+func TokenPriceChanges(price *model.ModelPrice, quote GatewayModel) map[string]any {
+	if quote.Unit != model.PriceUnitMillionTokens {
+		return nil
+	}
+	return gatewayPriceChanges(price, quote)
+}
 func gatewayPriceChanges(price *model.ModelPrice, quote GatewayModel) map[string]any {
 	// 计价口径发生变化时交给管理员确认，避免把每次价格直接当成每秒价格。
-	if quote.Warning != "" || quote.SuggestPoints <= 0 || quote.Type != price.Type || quote.Unit != price.Unit {
+	if quote.Warning != "" || quote.SuggestPoints <= 0 || quote.Type != price.Type {
+		return nil
+	}
+	if quote.Unit == model.PriceUnitMillionTokens {
+		if price.AutoPrice == nil || !*price.AutoPrice || price.PointsPerUnit <= 0 || quote.TokenPricing == "" || model.HasManualFactors(price.PriceFactors) {
+			return nil
+		}
+		if price.Unit != quote.Unit && ((price.Unit != model.PriceUnitCall && !(price.Type == model.TaskTypeAudio && price.Unit == model.PriceUnitSecond)) || price.MemberPointsPerUnit != 0 || price.PromoPointsPerUnit != 0) {
+			return nil
+		}
+		if price.TokenPricing == quote.TokenPricing && price.Unit == quote.Unit && price.PointsPerUnit == quote.SuggestPoints {
+			return nil
+		}
+		return map[string]any{"unit": quote.Unit, "points_per_unit": quote.SuggestPoints, "token_pricing": quote.TokenPricing}
+	}
+	if quote.Unit != price.Unit {
+		// 仅迁移明确跟价的旧音频秒价，避免把手工会员价或促销价误当成百万单位价。
+		if price.Type == model.TaskTypeAudio && price.Unit == model.PriceUnitSecond &&
+			(quote.Unit == model.PriceUnitMillionChars || quote.Unit == model.PriceUnitMillionSeconds) &&
+			price.AutoPrice != nil && *price.AutoPrice && price.PointsPerUnit > 0 && price.MemberPointsPerUnit == 0 && price.PromoPointsPerUnit == 0 && !model.HasManualFactors(price.PriceFactors) {
+			return map[string]any{"unit": quote.Unit, "points_per_unit": quote.SuggestPoints}
+		}
 		return nil
 	}
 	fields := map[string]any{}

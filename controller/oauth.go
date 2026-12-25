@@ -12,6 +12,7 @@ import (
 	"easytv-api/middleware"
 	"easytv-api/model"
 	"easytv-api/oauth"
+	"easytv-api/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -160,8 +161,12 @@ func HandleOAuth(c *gin.Context) {
 
 	// 9. 新用户：有邮箱直接创建并登录，否则返回 pending_binding
 	if oauthUser.Email != "" {
-		user, err := createOAuthUser(provider, oauthUser)
+		user, err := createOAuthUser(c, provider, oauthUser)
 		if err != nil {
+			if errors.Is(err, service.ErrRegistrationClosed) || errors.Is(err, service.ErrRegistrationLimit) {
+				registrationError(c, err)
+				return
+			}
 			if errors.Is(err, model.ErrEmailAlreadyTaken) {
 				common.ApiErrorMsg(c, "该邮箱已被注册")
 				return
@@ -253,7 +258,7 @@ func findOAuthUser(provider oauth.Provider, oauthUser *oauth.OAuthUser) (*model.
 }
 
 // createOAuthUser 创建新用户并绑定 OAuth 账号。
-func createOAuthUser(provider oauth.Provider, oauthUser *oauth.OAuthUser) (*model.User, error) {
+func createOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *oauth.OAuthUser) (*model.User, error) {
 	if model.IsEmailAlreadyTaken(oauthUser.Email) {
 		return nil, model.ErrEmailAlreadyTaken
 	}
@@ -272,7 +277,7 @@ func createOAuthUser(provider oauth.Provider, oauthUser *oauth.OAuthUser) (*mode
 		Status:   constant.UserStatusEnabled,
 		Group:    "default",
 	}
-	err := model.CreateUserWithOAuth(user, provider.GetSlug(), oauthUser.ProviderUserID)
+	err := registerAccount(c, user, model.Attribution{}, &model.UserOAuth{Provider: provider.GetSlug(), ProviderUserId: oauthUser.ProviderUserID})
 	if err != nil {
 		return nil, err
 	}
@@ -333,8 +338,8 @@ func OAuthRegister(c *gin.Context) {
 		Status:   constant.UserStatusEnabled,
 		Group:    "default",
 	}
-	if err := model.CreateUserWithOAuth(user, provider.GetSlug(), providerUserID); err != nil {
-		common.ApiErrorMsg(c, "注册失败")
+	if err := registerAccount(c, user, model.Attribution{}, &model.UserOAuth{Provider: provider.GetSlug(), ProviderUserId: providerUserID}); err != nil {
+		registrationError(c, err)
 		return
 	}
 	_ = common.RedisDel("oauth:pending:" + req.BindingToken)

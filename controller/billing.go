@@ -56,6 +56,12 @@ func GetBillingModelPrices(c *gin.Context) {
 		return
 	}
 	model.FillModelPricesEffective(list)
+	for _, p := range list {
+		if q := p.TokenQuote(); q != nil {
+			p.TokenRates = q.Public()
+		}
+		p.TokenPricing = ""
+	}
 	common.ApiSuccess(c, list)
 }
 

@@ -3,7 +3,6 @@ package service
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	"easytv-api/common"
 	"easytv-api/model"
@@ -16,37 +15,6 @@ import (
 // 绑定：注册时 attr.ref → inviter_id（自邀 / 同设备 / 同 IP 当日超限不绑定）。
 // 生效：被邀请人首条视频成功 → 双方各得积分，邀请人记 promoter_bill 注册返，完成「邀请第一位好友」任务。
 // 返利：被邀请人首笔支付 → 邀请人得 实付 × 比例 × 积分汇率，累计封顶；退款冲回。
-
-// bindInviterOnRegister 注册成功后绑定邀请人；返回绑定到的邀请人 ID（0 未绑定）。
-func bindInviterOnRegister(user *model.User, attr model.Attribution, ip, device string) int {
-	if attr.AffCode == "" {
-		return 0
-	}
-	inviterId := model.GetUserIdByAffCode(attr.AffCode)
-	if inviterId <= 0 || inviterId == user.Id {
-		return 0
-	}
-	cfg := setting.GetGrowthConfig()
-	if model.HasRegisterEventByDevice(device, user.Id) {
-		common.SysLog(fmt.Sprintf("invite bind skipped: same device user=%d inviter=%d", user.Id, inviterId))
-		return 0
-	}
-	if cfg.InviteDailyIpLimit > 0 {
-		now := time.Now().In(model.CheckinLocation)
-		dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, model.CheckinLocation).Unix()
-		if model.CountRegisterEventsByIpToday(ip, dayStart) >= int64(cfg.InviteDailyIpLimit) {
-			common.SysLog(fmt.Sprintf("invite bind skipped: ip limit user=%d inviter=%d ip=%s", user.Id, inviterId, ip))
-			return 0
-		}
-	}
-	if err := model.BindInviter(user.Id, inviterId); err != nil {
-		common.SysError(fmt.Sprintf("bind inviter failed user=%d inviter=%d: %v", user.Id, inviterId, err))
-		return 0
-	}
-	user.InviterId = inviterId
-	model.DB.Model(&model.User{}).Where("id = ?", inviterId).Update("aff_count", gorm.Expr("aff_count + 1"))
-	return inviterId
-}
 
 func inviteBlocked(userId int) bool {
 	var blocked bool

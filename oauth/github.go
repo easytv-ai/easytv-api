@@ -10,6 +10,7 @@ import (
 	"net/url"
 
 	"easytv-api/model"
+	"easytv-api/setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -36,7 +37,7 @@ func (p *GitHubProvider) redirectUri() string {
 }
 
 func (p *GitHubProvider) IsEnabled() bool {
-	return p.clientId() != "" && p.clientSecret() != ""
+	return setting.LoginSwitch("GitHubOAuthEnabled") && p.clientId() != "" && p.clientSecret() != ""
 }
 
 func (p *GitHubProvider) GetAuthorizeURL(state string, c *gin.Context) (string, error) {

@@ -1,6 +1,9 @@
 package model
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // 模型「能力位」（API.md 23）：媒体工具条上的 AI 动作按能力匹配模型，而不是写死模型名。
 // 运营在管理端给某个模型打上能力标签（model_price.abilities），对应按钮就从「暂未接入」变可用。
@@ -90,8 +93,28 @@ func (p *ModelPrice) DeclaresAbility(ability string) bool {
 	return false
 }
 
+// IsSpeechOnly 合成和实时会话不能用于离线文件转写，即使旧数据误标了 transcribe。
+func IsSpeechOnly(name string) bool {
+	m := strings.ToLower(name)
+	return strings.Contains(m, "tts") || strings.Contains(m, "realtime") || strings.Contains(m, "text-to-speech")
+}
+
+func (p *ModelPrice) CanTranscribe() bool {
+	return p.Type == TaskTypeAudio && !IsSpeechOnly(p.Model) && (p.Unit == PriceUnitMillionTokens || p.Unit == PriceUnitCall || p.Unit == PriceUnitSecond || p.Unit == PriceUnitMillionSeconds)
+}
+
+func (p *ModelPrice) CanSynthesize() bool {
+	if p.Type != TaskTypeAudio || strings.Contains(strings.ToLower(p.Model), "realtime") {
+		return false
+	}
+	return IsSpeechOnly(p.Model) || (!p.DeclaresAbility(AbilityTranscribe) && !slices.Contains(InferAbilities(p.Model), AbilityTranscribe))
+}
+
 // HasAbility 是否具备该能力：显式声明优先，没打标签时按模型名推断（见 InferAbilities）。
 func (p *ModelPrice) HasAbility(ability string) bool {
+	if ability == AbilityTranscribe && !p.CanTranscribe() {
+		return false
+	}
 	if p.DeclaresAbility(ability) {
 		return true
 	}
@@ -108,6 +131,9 @@ func (p *ModelPrice) EffectiveAbilities() []string {
 	seen := map[string]bool{}
 	out := []string{}
 	for _, a := range append(p.AllowedAbilities(), InferAbilities(p.Model)...) {
+		if a == AbilityTranscribe && !p.CanTranscribe() {
+			continue
+		}
 		if !seen[a] {
 			seen[a] = true
 			out = append(out, a)
@@ -176,7 +202,7 @@ func InferAbilities(modelName string) []string {
 	if inferVideoReference(m) {
 		add(AbilityVideoReference)
 	}
-	if strings.Contains(m, "transcribe") || strings.Contains(m, "whisper") {
+	if !IsSpeechOnly(m) && (strings.Contains(m, "transcribe") || strings.Contains(m, "whisper") || strings.Contains(m, "-asr") || strings.HasPrefix(m, "asr-")) {
 		add(AbilityTranscribe)
 	}
 	return out

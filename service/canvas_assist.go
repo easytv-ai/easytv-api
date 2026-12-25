@@ -134,8 +134,8 @@ func (p dbAssistPricer) Resolve(taskType, wanted, last, paramsJSON string) (stri
 		if name == "" || FindProvider(taskType, name) == nil {
 			continue
 		}
-		points, _, err := EstimateTaskPoints(taskType, name, paramsJSON, p.isMember)
-		if err != nil {
+		points, price, err := EstimateTaskPoints(taskType, name, paramsJSON, p.isMember)
+		if err != nil || (taskType == model.TaskTypeAudio && !price.CanSynthesize()) {
 			continue
 		}
 		return name, points, nil
@@ -482,8 +482,14 @@ func validateAssistChange(rc rawAssistChange, nodes map[string]assistNodeRef, pr
 			lastModel = n.LastTask.Model
 			params = regenerateParams(n.LastTask.Params)
 		}
-		paramsJSON, _ := json.Marshal(params)
-		modelName, points, err := pricer.Resolve(taskType, strings.TrimSpace(rc.Model), lastModel, string(paramsJSON))
+		quoteParams := func() string {
+			raw, _ := json.Marshal(params)
+			if taskType == model.TaskTypeAudio {
+				return WithAudioDuration(string(raw), n.Prompt)
+			}
+			return string(raw)
+		}
+		modelName, points, err := pricer.Resolve(taskType, strings.TrimSpace(rc.Model), lastModel, quoteParams())
 		if err != nil {
 			return c, false
 		}
@@ -497,8 +503,7 @@ func validateAssistChange(rc rawAssistChange, nodes map[string]assistNodeRef, pr
 				}
 			}
 			params = kept
-			paramsJSON, _ = json.Marshal(params)
-			if _, p, err := pricer.Resolve(taskType, modelName, "", string(paramsJSON)); err == nil {
+			if _, p, err := pricer.Resolve(taskType, modelName, "", quoteParams()); err == nil {
 				points = p
 			}
 		}

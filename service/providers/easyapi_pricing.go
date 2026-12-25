@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,7 +30,7 @@ import (
 //     fixed() 为按次单价。导入时用真实表达式求值折成 EasyTV 参数分档，不再用正则猜。
 //
 // 积分换算（2026-12-02 新口径，无毛利系数、无附加积分）：
-//   成本(人民币) / 0.04 向上取整。v1 先 ×USD汇率 折人民币，v2 已是人民币。
+//   按量 Token 以账单累计小数，其他单位按成本(人民币) / 0.04 向上取整。v1 先 ×USD汇率 折人民币，v2 已是人民币。
 //   使用公开报价的 model_discount 和 group_ratio。
 
 // pointsPriceCNY 每积分的基础价格（人民币）。
@@ -46,7 +47,7 @@ type GatewayModel struct {
 	Endpoints     []string `json:"supported_endpoint_types"` // 支持端点
 	QuotaType     int      `json:"quota_type"`               // 0 按量 1 按次 2 按秒
 	Type          string   `json:"type"`                     // 推断的任务类型 text / image / video / audio
-	Unit          string   `json:"unit"`                     // 建议计价单位 call / image / second
+	Unit          string   `json:"unit"`                     // 建议计价单位，按量 Token 另有分项费率
 	Ratio         float64  `json:"ratio"`                    // 网关原始倍率 / 单价
 	Discount      float64  `json:"discount"`                 // 公开模型折扣，1 = 无折扣
 	CostUsd       float64  `json:"cost_usd"`                 // 每计价单位成本（美元）
@@ -56,8 +57,9 @@ type GatewayModel struct {
 	Resolutions   string   `json:"resolutions"`              // 视频模型支持的分辨率（逗号分隔，从网关分辨率倍率表推出；非视频为空）
 	PriceFactors  string   `json:"price_factors"`            // 相对基准档的分辨率 / 参考视频 / 图片分档倍率（JSON）；空串表示不区分
 	BillingExpr   string   `json:"billing_expr"`             // 网关原始计费表达式（v1/v2），供管理端展示与审计
-	Warning       string   `json:"warning"`                  // 表达式无法自动换算时的提示（非空则建议积分为 0，需手填）
-	Existing      bool     `json:"existing"`                 // 是否已在 model_price 表
+	TokenPricing  string   `json:"token_pricing,omitempty"`
+	Warning       string   `json:"warning"`  // 表达式无法自动换算时的提示（非空则建议积分为 0，需手填）
+	Existing      bool     `json:"existing"` // 是否已在 model_price 表
 }
 
 // gatewayPricingModel /pricing 的单条模型（只取需要的字段）。
@@ -70,6 +72,11 @@ type gatewayPricingModel struct {
 	ModelDiscount             *float64           `json:"model_discount"` // nil 无折扣，0 明确免费
 	ModelRatio                float64            `json:"model_ratio"`
 	ModelPrice                float64            `json:"model_price"`
+	ImageRatio                *float64           `json:"image_ratio"`
+	CacheRatio                *float64           `json:"cache_ratio"`
+	CreateCacheRatio          *float64           `json:"create_cache_ratio"`
+	AudioRatio                *float64           `json:"audio_ratio"`
+	AudioCompletionRatio      *float64           `json:"audio_completion_ratio"`
 	CompletionRatio           float64            `json:"completion_ratio"`
 	VideoPerSecondRatio       float64            `json:"video_per_second_ratio"`
 	VideoRatios               map[string]float64 `json:"video_ratios"`
@@ -267,6 +274,11 @@ func buildGatewayModel(m gatewayPricingModel, groupRatio float64, existing bool)
 		out.Warning = "公开折扣超出 0 到 1 的范围"
 		return out
 	}
+	if out.Type == model.TaskTypeText || out.Type == model.TaskTypeAudio {
+		if applyTokenQuote(&out, m, groupRatio) {
+			return out
+		}
+	}
 	if strings.EqualFold(strings.TrimSpace(m.BillingMode), "tiered_expr") && strings.TrimSpace(m.BillingExpr) != "" {
 		points, factors, unit, basis, warn := buildExpressionPricing(m, groupRatio, est.typ)
 		out.BillingExpr = m.BillingExpr
@@ -285,6 +297,11 @@ func buildGatewayModel(m gatewayPricingModel, groupRatio float64, existing bool)
 			out.CostUsd = roundTo(points*pointsPriceCNY/setting.GetPricingUsdRate(), 6)
 		}
 		return out
+	}
+	if est.typ == model.TaskTypeAudio && est.unit == model.PriceUnitSecond {
+		out.Unit = model.PriceUnitMillionSeconds
+		est.usd *= 1_000_000
+		est.basis += "，按百万秒报价"
 	}
 	yuan := est.usd * setting.GetPricingUsdRate()
 	out.CostUsd = roundTo(est.usd, 6)
@@ -357,7 +374,7 @@ func estimateGatewayCost(m gatewayPricingModel, groupRatio float64) gatewayCost 
 			out.usd *= base
 			out.basis += fmt.Sprintf(" × %s 倍率 %.4g", key, base)
 		}
-	default: // 按量：token 倍率折成 次 / 张 / 秒
+	default: // 按量：仅图片和视频按基准用量折成张价或秒价
 		cr := m.CompletionRatio
 		if cr <= 0 {
 			cr = 1
@@ -380,14 +397,9 @@ func estimateGatewayCost(m gatewayPricingModel, groupRatio float64) gatewayCost 
 			}
 			out.usd = perToken * (est.ImageInputTokens + est.ImageTokens*cr)
 			out.basis = fmt.Sprintf("按量 输入 $%.4g/百万 token、输出 ×%.4g，按每张 %.0f 输出 token 估算", perMillion, cr, est.ImageTokens)
-		case model.TaskTypeAudio:
-			out.unit = model.PriceUnitCall
-			out.usd = perToken * (est.AudioInputTokens + est.AudioOutputTokens*cr)
-			out.basis = fmt.Sprintf("按量 输入 $%.4g/百万 token、输出 ×%.4g，按每次 %.0f 输出 token 估算", perMillion, cr, est.AudioOutputTokens)
-		default:
-			out.unit = model.PriceUnitCall
-			out.usd = perToken * (est.TextInputTokens + est.TextOutputTokens*cr)
-			out.basis = fmt.Sprintf("按量 输入 $%.4g/百万 token、输出 ×%.4g，按每次 %.0f 输入 + %.0f 输出 token 估算", perMillion, cr, est.TextInputTokens, est.TextOutputTokens)
+		case model.TaskTypeAudio, model.TaskTypeText:
+			// 按量费率由 applyTokenQuote 逐项换算，不能估成固定次价。
+			out.unit = model.PriceUnitMillionTokens
 		}
 	}
 	if out.discount < 1 {
@@ -411,7 +423,9 @@ func inferGatewayType(category string, endpoints []string, modelName string) str
 		return model.TaskTypeVideo
 	case cat == "image" || strings.Contains(eps, "image"):
 		return model.TaskTypeImage
-	case cat == "audio" || strings.Contains(eps, "tts") || strings.Contains(eps, "speech") || strings.Contains(eps, "audio"):
+	case cat == "audio", strings.Contains(eps, "transcri"), strings.Contains(eps, "realtime"),
+		slices.Contains(model.InferAbilities(name), model.AbilityTranscribe), strings.Contains(eps, "tts"),
+		strings.Contains(eps, "speech"), strings.Contains(eps, "audio"):
 		return model.TaskTypeAudio
 	case cat != "":
 		return model.TaskTypeText
@@ -523,13 +537,18 @@ func buildExpressionPricing(m gatewayPricingModel, groupRatio float64, typ strin
 }
 
 func buildTextExpressionPricing(m gatewayPricingModel, groupRatio float64) (float64, string, string, string, string) {
-	est := setting.GetPricingEstimate()
-	params := billingexpr.TokenParams{P: est.TextInputTokens, C: est.TextOutputTokens, ImageCount: 1}
+	// 仅真正的按次表达式会走到这里。未知按量条件不能按一组样本变成固定价。
+	for name := range billingexpr.UsedVars(m.BillingExpr) {
+		if name != "tier" && name != "fixed" {
+			return 0, "", model.PriceUnitCall, "", "无法核验文本表达式，请手动定价"
+		}
+	}
+	params := billingexpr.TokenParams{}
 	p, err := expressionPoints(m.BillingExpr, params, billingexpr.RequestInput{}, groupRatio)
 	if err != nil {
 		return 0, "", model.PriceUnitCall, "", "表达式无法自动换算：" + err.Error()
 	}
-	basis := fmt.Sprintf("表达式按 %.0f 输入 + %.0f 输出 token 估算（固定积分/次）", est.TextInputTokens, est.TextOutputTokens)
+	basis := "按次固定报价"
 	return p, "", model.PriceUnitCall, basis, ""
 }
 
@@ -695,22 +714,62 @@ func buildVideoExpressionPricing(m gatewayPricingModel, groupRatio float64) (flo
 	return base, factors, model.PriceUnitSecond, "表达式按 1 秒基准档估算；分辨率/参考视频/参考图/音频按倍率", ""
 }
 
+// 只接受线性单价。含输入输出 token、阶梯或固定费用的报价不能用字符数或秒数推算。
+func audioLinearVariable(expr string) string {
+	_, body := billingexpr.ParseExprVersion(expr)
+	tree, err := parser.Parse(body)
+	if err != nil {
+		return ""
+	}
+	node := tree.Node
+	if call, ok := node.(*ast.CallNode); ok {
+		id, ok := call.Callee.(*ast.IdentifierNode)
+		if !ok || id.Value != "tier" || len(call.Arguments) != 2 {
+			return ""
+		}
+		node = call.Arguments[1]
+	}
+	product, ok := node.(*ast.BinaryNode)
+	if !ok || product.Operator != "*" {
+		return ""
+	}
+	name, number := product.Left, product.Right
+	if _, ok := name.(*ast.IdentifierNode); !ok {
+		name, number = number, name
+	}
+	id, ok := name.(*ast.IdentifierNode)
+	if !ok {
+		return ""
+	}
+	switch number.(type) {
+	case *ast.IntegerNode, *ast.FloatNode:
+		return id.Value
+	}
+	return ""
+}
+
 func buildAudioExpressionPricing(m gatewayPricingModel, groupRatio float64) (float64, string, string, string, string) {
-	// 统一按音频秒：标准化 1 秒用量向量。realtime 含输入/输出音频 token，TTS 按每秒约 4 字。
-	realtime := strings.Contains(strings.ToLower(m.Model), "realtime")
-	params := billingexpr.TokenParams{ImageCount: 1}
+	unit, basis := model.PriceUnitMillionSeconds, "按百万秒报价，整笔按实际秒数取整"
+	params := billingexpr.TokenParams{}
 	video := &billingexpr.VideoInput{Seconds: 1}
-	if realtime {
-		params.P, params.AI, params.C, params.AO = 25, 50, 25, 50
-		video.HasAudioInput, video.HasAudioOutput = true, true
-	} else {
-		params.P = 4
+	variable := audioLinearVariable(m.BillingExpr)
+	if variable == "" {
+		// 与文本相同，允许 tier("base", fixed(...)) 等常量次价。
+		if price, _, _, _, warning := buildTextExpressionPricing(m, groupRatio); warning == "" && price > 0 {
+			return price, "", model.PriceUnitCall, "按次固定报价", ""
+		}
 	}
-	p, err := expressionPoints(m.BillingExpr, params, billingexpr.RequestInput{Video: video}, groupRatio)
-	if err != nil || p <= 0 {
-		return 0, "", model.PriceUnitSecond, "", "音频表达式无法自动换算"
+	if variable == "p" && (strings.Contains(strings.ToLower(m.Model), "tts") || slices.Contains(m.Endpoints, "audio-speech")) {
+		unit, basis = model.PriceUnitMillionChars, "按百万输入字符报价，分段汇总后整笔取整"
+		params.P = 1
+	} else if variable != "seconds" {
+		return 0, "", model.PriceUnitCall, "", "无法从音频 token 或混合报价确定字符或时长单价，请单独定价"
 	}
-	return p, "", model.PriceUnitSecond, "表达式按 1 秒音频估算（统一积分/秒）", ""
+	points, err := expressionPoints(m.BillingExpr, params, billingexpr.RequestInput{Video: video}, groupRatio)
+	if err != nil || points <= 0 {
+		return 0, "", unit, "", "音频表达式无法自动换算"
+	}
+	return points * 1_000_000, "", unit, basis, ""
 }
 
 // splitDurationFactor 从 r(5)/r(10) 两点分离 r(s)=R*(1+A/s) 的常量 R 与时长项 A。

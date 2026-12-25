@@ -37,15 +37,19 @@ const (
 )
 
 type wechatQRCodeState struct {
-	Status      string `json:"status"`
-	Action      string `json:"action,omitempty"` // "login"（默认）
-	AccessToken string `json:"access_token,omitempty"`
-	UserID      int    `json:"user_id,omitempty"`
-	OpenID      string `json:"openid,omitempty"`
-	UnionID     string `json:"unionid,omitempty"`
-	Nickname    string `json:"nickname,omitempty"`
-	Avatar      string `json:"avatar,omitempty"`
-	RedirectURL string `json:"redirect_url,omitempty"`
+	Attr        model.Attribution   `json:"attr"`
+	IP          string              `json:"ip,omitempty"`
+	Device      string              `json:"device,omitempty"`
+	Gift        *service.SignupGift `json:"signup_gift,omitempty"`
+	Status      string              `json:"status"`
+	Action      string              `json:"action,omitempty"` // "login"（默认）
+	AccessToken string              `json:"access_token,omitempty"`
+	UserID      int                 `json:"user_id,omitempty"`
+	OpenID      string              `json:"openid,omitempty"`
+	UnionID     string              `json:"unionid,omitempty"`
+	Nickname    string              `json:"nickname,omitempty"`
+	Avatar      string              `json:"avatar,omitempty"`
+	RedirectURL string              `json:"redirect_url,omitempty"`
 	// ErrorCode：status=error 时的失败原因，供父页面轮询 login-status 展示
 	// （WxLogin 使用 self_redirect，?error 只落在 iframe 内，顶层页面看不到）
 	ErrorCode string `json:"error_code,omitempty"`
@@ -61,10 +65,11 @@ type wechatOAuthPreAuthResponse struct {
 }
 
 type wechatOAuthLoginStatusResponse struct {
-	Status      string `json:"status"`
-	Action      string `json:"action,omitempty"`
-	AccessToken string `json:"access_token,omitempty"`
-	User        *gin.H `json:"user,omitempty"`
+	Gift        *service.SignupGift `json:"signup_gift,omitempty"`
+	Status      string              `json:"status"`
+	Action      string              `json:"action,omitempty"`
+	AccessToken string              `json:"access_token,omitempty"`
+	User        *gin.H              `json:"user,omitempty"`
 	// status=error 时的失败原因（user_banned / token_failed / ...），前端映射为具体提示
 	ErrorCode string `json:"error_code,omitempty"`
 }
@@ -292,18 +297,18 @@ func WeChatOAuthPreAuth(c *gin.Context) {
 
 	// 前端落地页 redirect_url：优先 query，其次 JSON body
 	redirectURL := c.Query("redirect_url")
-	if redirectURL == "" {
-		var preAuthReq struct {
-			RedirectURL string `json:"redirect_url"`
-		}
-		if err := common.DecodeJson(c.Request.Body, &preAuthReq); err == nil {
-			redirectURL = preAuthReq.RedirectURL
-		}
+	var preAuthReq struct {
+		RedirectURL string            `json:"redirect_url"`
+		Attr        model.Attribution `json:"attr"`
+	}
+	if c.Request.Body != nil && common.DecodeJson(c.Request.Body, &preAuthReq) == nil && redirectURL == "" {
+		redirectURL = preAuthReq.RedirectURL
 	}
 
 	// 已登录用户暂不开放绑定流程（预留 Action=bind 扩展位）
 	stateValue := &wechatQRCodeState{
-		Status:      "pending",
+		Status: "pending",
+		Attr:   preAuthReq.Attr.Normalize(), IP: c.ClientIP(), Device: c.GetHeader("EasyTV-Device"),
 		RedirectURL: redirectURL,
 		CreatedAt:   time.Now().Unix(),
 	}
@@ -395,8 +400,16 @@ func WeChatOAuthCallback(c *gin.Context) {
 		user, err = model.GetUserByWeChatId(userInfo.OpenID)
 	}
 	if err != nil {
-		user, err = autoRegisterWeChatUser(userInfo)
+		user, err = autoRegisterWeChatUser(userInfo, stateValue)
 		if err != nil {
+			if errors.Is(err, service.ErrRegistrationClosed) {
+				weChatOAuthCallbackError(c, redirectURL, state, "registration_closed")
+				return
+			}
+			if errors.Is(err, service.ErrRegistrationLimit) {
+				weChatOAuthCallbackError(c, redirectURL, state, "registration_limit")
+				return
+			}
 			logger.LogError(c.Request.Context(), fmt.Sprintf("wechat oauth auto register failed: %s", err.Error()))
 			weChatOAuthCallbackError(c, redirectURL, state, "token_failed")
 			return
@@ -421,7 +434,7 @@ func WeChatOAuthCallback(c *gin.Context) {
 		return
 	}
 	if err := saveWeChatQRCodeState(state, &wechatQRCodeState{
-		Status:      "success",
+		Status: "success", Gift: stateValue.Gift,
 		AccessToken: accessToken,
 		UserID:      user.Id,
 		OpenID:      userInfo.OpenID,
@@ -439,7 +452,7 @@ func WeChatOAuthCallback(c *gin.Context) {
 
 // autoRegisterWeChatUser 首次扫码自动注册占位账号并返回。
 // 用户名用 wx_ 占位符（与邮箱/手机号格式区分），后续通过绑定手机号（/user/self/mobile）或绑定邮箱（/oauth/email/bind）补全。
-func autoRegisterWeChatUser(userInfo *wechatUserInfoResponse) (*model.User, error) {
+func autoRegisterWeChatUser(userInfo *wechatUserInfoResponse, state *wechatQRCodeState) (*model.User, error) {
 	identifier := userInfo.UnionID
 	if identifier == "" {
 		identifier = userInfo.OpenID
@@ -461,7 +474,8 @@ func autoRegisterWeChatUser(userInfo *wechatUserInfoResponse) (*model.User, erro
 		Group:    "default",
 		WeChatId: identifier,
 	}
-	if err := user.Insert(); err != nil {
+	gift, err := service.RegisterUser(user, service.Registration{Attr: state.Attr, IP: state.IP, Device: state.Device})
+	if err != nil {
 		// 并发兜底：插入冲突时回查已有账号
 		existing, getErr := model.GetUserByWeChatId(identifier)
 		if getErr != nil {
@@ -469,6 +483,7 @@ func autoRegisterWeChatUser(userInfo *wechatUserInfoResponse) (*model.User, erro
 		}
 		return existing, nil
 	}
+	state.Gift = gift
 	return user, nil
 }
 
@@ -527,7 +542,7 @@ func WeChatOAuthLoginStatus(c *gin.Context) {
 		"message": "",
 		"data": wechatOAuthLoginStatusResponse{
 			Status:      "success",
-			AccessToken: state.AccessToken,
+			AccessToken: state.AccessToken, Gift: state.Gift,
 			User: &gin.H{
 				"id":       user.Id,
 				"username": user.Username,
@@ -595,25 +610,19 @@ func WeChatOAuthRegister(c *gin.Context) {
 	}
 	attr := req.Attr.Normalize()
 	user := &model.User{
-		Username:  email,
-		Password:  common.GetRandomString(16), // 微信注册无密码，用户后续可通过邮箱重置
-		Nickname:  nickname,
-		Role:      constant.RoleCommonUser,
-		Status:    constant.UserStatusEnabled,
-		Group:     "default",
-		WeChatId:  identifier,
-		Source:    attr.Source,
-		Medium:    attr.Medium,
-		Campaign:  attr.Campaign,
-		BonusCode: attr.BonusCode,
+		Username: email,
+		Password: common.GetRandomString(16), // 微信注册无密码，用户后续可通过邮箱重置
+		Nickname: nickname,
+		Role:     constant.RoleCommonUser,
+		Status:   constant.UserStatusEnabled,
+		Group:    "default",
+		WeChatId: identifier,
 	}
-	if err := user.Insert(); err != nil {
-		common.SysError("wechat register insert failed: " + err.Error())
-		common.ApiErrorMsg(c, "注册失败，请稍后重试")
+	if err := registerAccount(c, user, attr, nil); err != nil {
+		registrationError(c, err)
 		return
 	}
 	delWeChatQRCodeState(req.Evidence)
-	service.AfterRegister(user, attr, c.ClientIP(), c.GetHeader("EasyTV-Device"))
 	setupLogin(user, c)
 }
 

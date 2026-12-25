@@ -544,7 +544,9 @@ func advanceBatch(b *model.GenerationBatch) {
 					continue
 				}
 			}
-			if b.RemakeStage == "" && b.BudgetPoints > 0 && spent+it.Estimate > b.BudgetPoints {
+			// 文本和语音可能被免费额度整单覆盖，到实际提交时再判断剩余预算。
+			quotaType := it.Type == model.TaskTypeText || it.Type == model.TaskTypeAudio
+			if !quotaType && b.RemakeStage == "" && b.BudgetPoints > 0 && spent+it.Estimate > b.BudgetPoints {
 				model.TransitBatch(b.Id, []string{model.BatchRunning}, map[string]any{"status": model.BatchPaused, "pause_reason": fmt.Sprintf("已用 %d 积分，再提交会超过预算 %d 积分", spent, b.BudgetPoints)})
 				break
 			}
@@ -553,6 +555,11 @@ func advanceBatch(b *model.GenerationBatch) {
 			task := &model.GenerationTask{
 				UserId: b.UserId, TeamId: b.TeamId, ProjectId: b.ProjectId, CanvasId: b.CanvasId, NodeId: it.NodeId,
 				Type: it.Type, Model: it.Model, Prompt: it.Prompt, Params: it.Params, Inputs: string(inputsJSON),
+			}
+			if b.BudgetPoints > 0 && quotaType && b.RemakeStage == "" {
+				// 付费最多使用批次已确认的单项报价及剩余总预算。
+				limit := min(it.Estimate, max(0, b.BudgetPoints-spent))
+				task.ModelPaidLimit = &limit
 			}
 			if b.RemakeStage != "" {
 				remaining := b.BudgetPoints - spent
@@ -564,10 +571,11 @@ func advanceBatch(b *model.GenerationBatch) {
 			started, err := batchSubmitter(task)
 			if err != nil {
 				var increase *remakePriceIncrease
+				var payment *ModelPaymentRequired
 				var full *ErrConcurrencyFull
 				var insufficient model.ErrInsufficientPoints
 				// 积分不足、团队版过期、已不在团队 / 成了查看者：后面的节点也一样提交不了，整批暂停等用户处理
-				if errors.As(err, &increase) || errors.As(err, &full) || errors.As(err, &insufficient) || errors.Is(err, ErrTeamEditionExpired) || errors.Is(err, model.ErrNotTeamMember) || errors.Is(err, ErrTeamViewer) {
+				if errors.As(err, &increase) || errors.As(err, &payment) || errors.As(err, &full) || errors.As(err, &insufficient) || errors.Is(err, ErrTeamEditionExpired) || errors.Is(err, model.ErrNotTeamMember) || errors.Is(err, ErrTeamViewer) {
 					if increase != nil {
 						estimate := spent + increase.points
 						for _, other := range items {

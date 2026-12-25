@@ -162,7 +162,10 @@ func GetPricingPointsRate() float64 {
 }
 
 func getFloatSetting(key string, def float64) float64 {
-	v := GetSettingString(key)
+	return parseFloatSetting(GetSettingString(key), def)
+}
+
+func parseFloatSetting(v string, def float64) float64 {
 	if v == "" {
 		return def
 	}

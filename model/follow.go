@@ -126,6 +126,7 @@ func GetFollowerIds(authorId, limit int) []int {
 type FollowedAuthor struct {
 	Id        int    `json:"id"`
 	Nickname  string `json:"nickname"`
+	Avatar    string `json:"avatar,omitempty"`
 	Works     int64  `json:"works"`
 	Followers int64  `json:"followers"`
 	CreatedAt int64  `json:"created_at"`
@@ -143,12 +144,12 @@ func GetFollowedAuthors(userId int, pageInfo *common.PageInfo) ([]FollowedAuthor
 	for _, r := range rows {
 		ids = append(ids, r.AuthorId)
 	}
-	names := GetUserNicknames(ids)
+	authors := getWorkAuthors(ids)
 	out := make([]FollowedAuthor, 0, len(rows))
 	for _, r := range rows {
 		var works int64
 		DB.Model(&Work{}).Where("user_id = ? AND status = ?", r.AuthorId, WorkStatusPublished).Count(&works)
-		out = append(out, FollowedAuthor{Id: r.AuthorId, Nickname: names[r.AuthorId], Works: works, Followers: CountFollowers(r.AuthorId), CreatedAt: r.CreatedAt})
+		out = append(out, FollowedAuthor{Id: r.AuthorId, Nickname: authors[r.AuthorId].Nickname, Avatar: authors[r.AuthorId].Avatar, Works: works, Followers: CountFollowers(r.AuthorId), CreatedAt: r.CreatedAt})
 	}
 	return out, total, nil
 }

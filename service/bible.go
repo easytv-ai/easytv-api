@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
-
 	"gorm.io/gorm"
 )
 
@@ -272,7 +272,7 @@ const episodeRecordPrompt = `你是剧集的场记与责编。下面是第 %d �
 %s`
 
 // GenerateEpisodeRecord 用文本模型总结一集，按文本模型单价扣一次分；成功后并入圣经（新事实 / 线索追加，道具归属更新，本集记录覆盖）。
-func GenerateEpisodeRecord(userId, teamId int, sp *model.Screenplay, projectId int) (*model.Bible, *EpisodeRecordDraft, int, error) {
+func GenerateEpisodeRecord(requestCtx context.Context, userId, teamId int, sp *model.Screenplay, projectId int) (*model.Bible, *EpisodeRecordDraft, int, error) {
 	plan, err := sp.ParsePlan()
 	if err != nil {
 		return nil, nil, 0, errors.New("策划案格式不正确")
@@ -290,10 +290,15 @@ func GenerateEpisodeRecord(userId, teamId int, sp *model.Screenplay, projectId i
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	points, _, err := EstimateTaskPoints(model.TaskTypeText, modelName, "{}", IsMemberForPricing(userId, teamId))
+	points, price, err := EstimateTaskPoints(model.TaskTypeText, modelName, "{}", IsMemberForPricing(userId, teamId))
 	if err != nil {
 		return nil, nil, 0, errors.New("文本模型未定价")
 	}
+	allowance, err := reserveTextFree(requestCtx, userId, price, &points)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer allowance.refund()
 	if points > 0 && model.GetPointsBalance(nil, payer) < points {
 		return nil, nil, 0, fmt.Errorf("积分不足，生成本集记录需要 %d 积分", points)
 	}
@@ -310,6 +315,10 @@ func GenerateEpisodeRecord(userId, teamId int, sp *model.Screenplay, projectId i
 	if ctx == "" {
 		ctx = "（暂无设定）"
 	}
+	chatter, ok = allowance.meter.bind(provider).(TextChatter)
+	if !ok {
+		return nil, nil, 0, errTokenBill
+	}
 	raw, err := chatter.Chat(modelName, fmt.Sprintf(episodeRecordPrompt, epNo, ctx, epNo, string(planJSON)))
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("记录生成失败：%s", err.Error())
@@ -318,22 +327,17 @@ func GenerateEpisodeRecord(userId, teamId int, sp *model.Screenplay, projectId i
 	if err := json.Unmarshal([]byte(extractJSON(raw)), draft); err != nil {
 		return nil, nil, 0, errors.New("模型输出无法解析为记录，请再试一次")
 	}
-	if points > 0 {
-		taskNo := model.NewTaskNo()
-		if err := model.DB.Transaction(func(tx *gorm.DB) error {
-			return model.ConsumePoints(tx, payer, points, model.PointLogSettle, model.PointsBizTask, taskNo, "剧集记录生成 "+modelName, 0)
-		}); err != nil {
-			common.SysError(fmt.Sprintf("episode record consume points failed user=%d: %v", userId, err))
-			points = 0
-		}
-	}
 	MergeEpisodeRecord(bible, plan, sp, epNo, draft)
 	if err := bible.Normalize(); err != nil {
-		return nil, nil, points, err
+		return nil, nil, 0, err
 	}
-	if _, err := model.SaveSeriesBible(userId, projectId, revision, bible); err != nil {
-		return nil, nil, points, err
+	if err := allowance.chargeAndSave(userId, payer, &points, model.NewTaskNo(), "剧集记录生成 "+modelName, func(tx *gorm.DB) error {
+		_, err := model.SaveSeriesBibleTx(tx, userId, projectId, revision, bible)
+		return err
+	}); err != nil {
+		return nil, nil, 0, err
 	}
+	allowance.commit()
 	Track(userId, "episode_record", map[string]any{"screenplay_id": sp.Id, "episode": epNo, "points": points})
 	return bible, draft, points, nil
 }

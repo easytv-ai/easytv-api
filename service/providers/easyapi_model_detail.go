@@ -246,7 +246,7 @@ func FactsFromDetail(detail *GatewayModelDetail) ModelFacts {
 		return facts
 	}
 	fields, _ := ParseGatewayParams(detail.Params)
-	facts.TextInputs = textInputModalities(detail.Params)
+	facts.TextInputs = fields.TextInputs
 	facts.Video = gatewayVideoSpec(detail.Model, detail.Params)
 	facts.VideoReference = fields.VideoReference
 	facts.VideoReferenceKnown = fields.VideoReferenceKnown

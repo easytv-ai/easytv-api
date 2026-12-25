@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"easytv-api/model"
@@ -108,5 +109,49 @@ func TestMediaScopeOwns(t *testing.T) {
 	}
 	if (mediaScope{}).owns(&model.Asset{}) {
 		t.Fatal("没有作者时什么都不处置")
+	}
+}
+
+func TestAudioTaskPrice(t *testing.T) {
+	p := &model.ModelPrice{Type: model.TaskTypeAudio, Model: "example-tts", Unit: model.PriceUnitMillionChars, PointsPerUnit: 3500, MemberPointsPerUnit: 2000}
+	check := func(raw string, member bool, want int) {
+		t.Helper()
+		got, _, err := estimateAtPrice(p, raw, "", member)
+		if err != nil || got != want {
+			t.Fatalf("%s: got %d want %d, error %v", raw, got, want, err)
+		}
+	}
+	for length, want := range map[int]int{32: 1, 240: 1, 285: 1, 286: 2, 1000: 4, 10000: 35} {
+		check(WithAudioDuration(`{"audio_characters":1,"duration":1}`, strings.Repeat("🎙", length)), false, want)
+	}
+	check(WithAudioDuration(`{"segments":[{"text":"a"}]}`, strings.Repeat("字", 1000)), true, 2)
+	check(WithAudioDuration(`{"segments":[{"text":"a","voice":"v"}]}`, strings.Repeat("字", 1000)), false, 1)
+	check(WithAudioDuration(`{"segments":[{"text":"a","pause":3},{"text":"b"}]}`, strings.Repeat("字", 1000)), false, 1)
+	p.Unit = model.PriceUnitMillionSeconds
+	p.PointsPerUnit = 25000
+	check(`{"transcribe":true,"duration":8}`, false, 1)
+	check(`{"transcribe":true,"duration":40}`, false, 1)
+	check(`{"transcribe":true,"duration":41}`, false, 2)
+	if _, _, err := estimateAtPrice(p, `{"duration":0}`, "", false); err == nil {
+		t.Fatal("缺少时长不能按零计费")
+	}
+}
+
+func TestTranscribeModelSelection(t *testing.T) {
+	prices := []*model.ModelPrice{}
+	for _, name := range []string{"qwen-audio-3.0-tts-plus", "qwen-audio-3.0-realtime-plus", "whisper-1", "provider/qwen-asr-plus", "gpt-4o-mini-transcribe", "custom"} {
+		p := &model.ModelPrice{Type: model.TaskTypeAudio, Model: name, Unit: model.PriceUnitSecond}
+		if !strings.Contains(name, "asr") && !strings.Contains(name, "whisper") && !strings.Contains(name, "transcribe") {
+			p.Abilities = model.AbilityTranscribe
+		}
+		prices = append(prices, p)
+	}
+	prices = append(prices, &model.ModelPrice{Model: "text-transcribe", Type: model.TaskTypeText, Unit: model.PriceUnitCall})
+	names := pickPricedModelsByAbility(prices, model.AbilityTranscribe)
+	if strings.Join(names, ",") != "custom,gpt-4o-mini-transcribe,provider/qwen-asr-plus,whisper-1" {
+		t.Fatal(names)
+	}
+	if !prices[0].CanSynthesize() || prices[1].CanSynthesize() || prices[2].CanSynthesize() {
+		t.Fatal("合成与实时、转写模型未隔离")
 	}
 }

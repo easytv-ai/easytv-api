@@ -27,6 +27,7 @@ type ProjectComment struct {
 
 	// 非表字段
 	AuthorNickname   string `json:"author_nickname,omitempty" gorm:"-"`
+	AuthorAvatar     string `json:"author_avatar,omitempty" gorm:"-"`
 	ResolvedNickname string `json:"resolved_by_nickname,omitempty" gorm:"-"`
 }
 
@@ -130,19 +131,21 @@ func AttachProjectCommentUsers(list []*ProjectComment) {
 		Id       int
 		Nickname string
 		Username string
+		Setting  string
 	}
 	rows := []row{}
-	DB.Model(&User{}).Select("id, nickname, username").Where("id IN ?", ids).Find(&rows)
-	names := map[int]string{}
+	DB.Model(&User{}).Select("id, nickname, username, setting").Where("id IN ?", ids).Find(&rows)
+	authors := map[int]WorkAuthor{}
 	for _, r := range rows {
 		name := strings.TrimSpace(r.Nickname)
 		if name == "" {
 			name = r.Username
 		}
-		names[r.Id] = name
+		authors[r.Id] = WorkAuthor{Id: r.Id, Nickname: name, Avatar: SettingAvatar(r.Setting)}
 	}
 	for _, pc := range list {
-		pc.AuthorNickname = names[pc.UserId]
-		pc.ResolvedNickname = names[pc.ResolvedBy]
+		pc.AuthorNickname = authors[pc.UserId].Nickname
+		pc.AuthorAvatar = authors[pc.UserId].Avatar
+		pc.ResolvedNickname = authors[pc.ResolvedBy].Nickname
 	}
 }

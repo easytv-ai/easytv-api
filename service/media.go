@@ -38,14 +38,15 @@ const defaultStoryboardPrompt = `你是短视频拉片助手。下面按时间�
 
 // MediaJobRequest POST /user/media/jobs 请求体。
 type MediaJobRequest struct {
-	Action    string         `json:"action"`
-	AssetId   int            `json:"asset_id"`
-	TaskId    int            `json:"task_id"`
-	Params    map[string]any `json:"params"`
-	NodeId    string         `json:"node_id"`
-	CanvasId  int            `json:"canvas_id"`
-	ProjectId int            `json:"project_id"`
-	Model     string         `json:"model"`
+	ModelPaidLimit *int           `json:"-"`
+	Action         string         `json:"action"`
+	AssetId        int            `json:"asset_id"`
+	TaskId         int            `json:"task_id"`
+	Params         map[string]any `json:"params"`
+	NodeId         string         `json:"node_id"`
+	CanvasId       int            `json:"canvas_id"`
+	ProjectId      int            `json:"project_id"`
+	Model          string         `json:"model"`
 }
 
 // CreateMediaJob 校验并创建作业。
@@ -212,7 +213,7 @@ func createMediaModelJob(job *model.MediaJob, action *MediaAction, src *model.As
 	inputs, _ := json.Marshal([]map[string]any{{"asset_id": src.Id, "role": mediaInputRole(action, src)}})
 	task := &model.GenerationTask{
 		UserId: job.UserId, TeamId: job.TeamId, ProjectId: job.ProjectId, CanvasId: job.CanvasId, NodeId: job.NodeId,
-		Type: price.Type, Provider: provider.Name(), Model: modelName,
+		Type: price.Type, Provider: provider.Name(), Model: modelName, ModelPaidLimit: req.ModelPaidLimit,
 		Prompt: prompt, Params: string(paramsJSON), Inputs: string(inputs),
 	}
 	task, err = StartTask(task, provider)

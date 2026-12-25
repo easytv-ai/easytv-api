@@ -180,6 +180,7 @@ func SetAdminRouter(router *gin.Engine) {
 		rootRouter.PUT("/user/:id/invite-block", controller.AdminSetInviteBlock)
 		// 口令红包
 		rootRouter.GET("/bonus-code", controller.AdminGetBonusCodes)
+		rootRouter.GET("/bonus-code/defaults", controller.AdminBonusDefaults)
 		rootRouter.POST("/bonus-code", controller.AdminCreateBonusCode)
 		rootRouter.POST("/bonus-code/batch", controller.AdminBatchBonusCodes)
 		rootRouter.GET("/campaign", controller.AdminGetCampaigns)

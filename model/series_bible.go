@@ -362,13 +362,17 @@ func GetSeriesBible(projectId int) (*SeriesBible, error) {
 
 // SaveSeriesBible 乐观锁保存：首次 revision 传 0。返回新修订号。
 func SaveSeriesBible(userId, projectId, revision int, b *Bible) (int, error) {
+	return SaveSeriesBibleTx(DB, userId, projectId, revision, b)
+}
+
+func SaveSeriesBibleTx(db *gorm.DB, userId, projectId, revision int, b *Bible) (int, error) {
 	data, err := json.Marshal(b)
 	if err != nil {
 		return 0, err
 	}
 	now := common.GetTimestamp()
 	next := 0
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	err = db.Transaction(func(tx *gorm.DB) error {
 		row := &SeriesBible{}
 		err := tx.Where("project_id = ?", projectId).First(row).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {

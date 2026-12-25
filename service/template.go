@@ -262,6 +262,12 @@ func BuildClonePreview(w *model.Work, src *model.Canvas, viewerId int) *ClonePre
 				}
 				params = fmt.Sprintf(`{"count":1,"duration":%d}`, seconds)
 			}
+			if typ == model.TaskTypeAudio {
+				prompt, _ := n.Data["prompt"].(string)
+				if prompt != "" {
+					params = WithAudioDuration(params, prompt)
+				}
+			}
 			if points, _, err := EstimateTaskPoints(typ, name, params, isMember); err == nil {
 				p.EstimatePoints += points
 			} else {

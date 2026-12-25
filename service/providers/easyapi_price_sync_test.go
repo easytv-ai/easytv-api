@@ -122,6 +122,55 @@ func TestRefreshGatewayPrices(t *testing.T) {
 	}
 }
 
+func TestSyncGatewayTextOptions(t *testing.T) {
+	const name = "text-sync-test"
+	params := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"success":true,"data":{"model_name":%q,"params":%s}}`, name, <-params)
+	}))
+	defer srv.Close()
+	for k, v := range map[string]string{
+		setting.EasyAPIGatewayEnabled: "true", setting.EasyAPIGatewayKey: "test",
+		setting.EasyAPIGatewayPricingBaseUrl: srv.URL, setting.EasyAPIGatewayPricingPath: "/pricing",
+	} {
+		model.SetSettingCache(k, v)
+		t.Cleanup(func() { model.SetSettingCache(k, "") })
+	}
+	t.Cleanup(func() {
+		gatewayDetailCache.mu.Lock()
+		delete(gatewayDetailCache.items, name+"|")
+		gatewayDetailCache.mu.Unlock()
+	})
+	p := &model.ModelPrice{Id: 45, Model: name, Type: model.TaskTypeText, Unit: "call", PointsPerUnit: 1}
+	for _, tc := range []struct {
+		raw    string
+		inputs []string
+		note   string
+	}{
+		{`{"text":{"input":["text","image","video"],"output":["text"]}}`, []string{"text", "image", "video"}, "支持输入：文本、图片、视频"},
+		{`{"text":{"input":["text","image"],"output":["text"]}}`, []string{"text", "image"}, "支持输入：文本、图片"},
+		{`{"text":{"input":["text","image"],"endpoint_params":{"openai":{"input":["text"]}},"properties":{"audio":{}}},"video":{"properties":{"duration":{"enum":[5]}}}}`, []string{"text"}, "支持输入：文本"},
+		{`{"text":{}}`, nil, ""},
+	} {
+		params <- tc.raw
+		result := SyncModelPriceFromGateway(p)
+		if result.Error != "" || len(result.Changes) != 0 {
+			t.Fatalf("text sync should not write pricing fields: %+v", result)
+		}
+		if tc.note == "" {
+			if result.Skipped != "网关没有给出结构化参数" {
+				t.Fatal(result)
+			}
+		} else if result.Skipped != "文本参数已刷新" || !reflect.DeepEqual(result.Notes, []string{tc.note}) {
+			t.Fatalf("%s: %+v", tc.raw, result)
+		}
+		detail, err, hit := gatewayDetailCacheGet(name + "|")
+		if !hit || err != nil || !reflect.DeepEqual(FactsFromDetail(detail).TextInputs, tc.inputs) {
+			t.Fatalf("cached text inputs do not match %s", tc.raw)
+		}
+	}
+}
+
 func TestSyncGatewayVideoOptions(t *testing.T) {
 	sqlDB, mock, err := sqlmock.New()
 	if err != nil {

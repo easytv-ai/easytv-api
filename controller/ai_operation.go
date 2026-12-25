@@ -28,12 +28,18 @@ type aiWork func(context.Context) (any, error)
 
 // 不带 operation_id 的旧客户端继续同步取结果。异步回调只持有已校验的参数，不持有 gin.Context。
 func runAI(c *gin.Context, input any, work aiWork) {
+	if limit := modelPaidLimit(c); limit != nil {
+		original := work
+		work = func(ctx context.Context) (any, error) {
+			return original(service.WithModelPaidLimit(ctx, limit))
+		}
+	}
 	key, async := c.GetQuery("operation_id")
 	if !async {
 		data, err := work(c.Request.Context())
 		if err == nil {
 			common.ApiSuccess(c, data)
-		} else if !respondSpaceError(c, err) {
+		} else if !respondModelPayment(c, err) && !respondSpaceError(c, err) {
 			common.ApiError(c, err)
 		}
 		return
@@ -72,6 +78,8 @@ func aiResponse(work aiWork) (response string) {
 	if err != nil {
 		payload = gin.H{"success": false, "message": err.Error()}
 		switch {
+		case modelPaymentData(err) != nil:
+			payload["data"] = modelPaymentData(err)
 		case errors.Is(err, model.ErrNotTeamMember):
 			payload["data"] = gin.H{"reason": "team_forbidden"}
 		case errors.Is(err, service.ErrTeamEditionExpired):

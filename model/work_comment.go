@@ -176,11 +176,11 @@ func attachCommentRefs(list []*WorkComment, viewerId int) {
 			ids = append(ids, c.ReplyToId)
 		}
 	}
-	names := GetUserNicknames(ids)
+	authors := getWorkAuthors(ids)
 	for _, c := range list {
-		c.Author = &WorkAuthor{Id: c.UserId, Nickname: names[c.UserId]}
+		c.Author = authors[c.UserId]
 		if c.ReplyToId > 0 {
-			c.ReplyTo = &WorkAuthor{Id: c.ReplyToId, Nickname: names[c.ReplyToId]}
+			c.ReplyTo = authors[c.ReplyToId]
 		}
 		c.Mine = viewerId > 0 && c.UserId == viewerId
 	}

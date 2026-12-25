@@ -154,10 +154,20 @@ func serveDeliveries() {
 	slots := make(chan struct{}, 32)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	var nextLegacyScan int64
+	var nextLegacyScan, nextTokenScan int64
 	for ; ; <-ticker.C {
 		now := common.GetTimestamp()
 		p := NewFromSettings()
+		if len(slots) < cap(slots) && now >= nextTokenScan {
+			nextTokenScan = now + 10
+			var pending []*model.GenerationTask
+			if err := model.DB.Where("delivery_tag=? AND meter_next>0 AND meter_next<=? AND status=?", common.WorkerTag(), now, model.TaskStatusSucceeded).Order("meter_next,id").Limit(min(8, cap(slots)-len(slots))).Find(&pending).Error; err == nil {
+				for _, task := range pending {
+					slots <- struct{}{}
+					go func() { defer func() { <-slots }(); logDeliveryError(task.Id, service.ReconcileTokenBill(task)) }()
+				}
+			}
+		}
 		if p != nil && !common.IsDevInstance() && now >= nextLegacyScan {
 			nextLegacyScan = now + 300
 			// 兼容升级时仍在执行的旧视频，只查询已有任务号。

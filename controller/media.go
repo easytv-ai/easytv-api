@@ -33,8 +33,12 @@ func CreateMediaJob(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的请求参数")
 		return
 	}
+	req.ModelPaidLimit = modelPaidLimit(c)
 	job, err := service.CreateMediaJob(userId, teamIdOf(c), req)
 	if err != nil {
+		if respondModelPayment(c, err) {
+			return
+		}
 		if respondSpaceError(c, err) {
 			return
 		}

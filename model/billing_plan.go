@@ -55,19 +55,23 @@ func (PointPack) TableName() string { return "point_pack" }
 
 // ModelPrice 模型积分定价。
 type ModelPrice struct {
-	Id                  int    `json:"id" gorm:"comment:定价ID"`
-	Model               string `json:"model" gorm:"type:varchar(100);uniqueIndex;comment:模型标识"`
-	Type                string `json:"type" gorm:"type:varchar(20);index;comment:text/image/video/audio"`
-	Label               string `json:"label" gorm:"type:varchar(100);default:'';comment:展示名"`
-	Unit                string `json:"unit" gorm:"type:varchar(20);default:'call';comment:second/image/call"`
-	PointsPerUnit       int    `json:"points_per_unit" gorm:"default:0;comment:标准价"`
-	AutoPrice           *bool  `json:"auto_price" gorm:"comment:标准价跟随网关，NULL 表示旧价待比对"`
-	AutoParams          bool   `json:"auto_params" gorm:"not null;default:false;comment:自动同步网关模型参数"`
-	MemberPointsPerUnit int    `json:"member_points_per_unit" gorm:"default:0;comment:会员价，0 同标准价"`
-	PromoPointsPerUnit  int    `json:"promo_points_per_unit" gorm:"default:0;comment:促销价（T18），0 无促销；有效期内取 min(标准价/会员价, 促销价)"`
-	PromoLabel          string `json:"promo_label" gorm:"type:varchar(20);default:'';comment:促销标签，如「首发 5 折」"`
-	PromoStartsAt       int64  `json:"promo_starts_at" gorm:"bigint;default:0;comment:促销开始（Unix 秒），0 立即"`
-	PromoEndsAt         int64  `json:"promo_ends_at" gorm:"bigint;default:0;comment:促销结束（Unix 秒），0 不限"`
+	TokenRates          map[string]any `json:"token_rates,omitempty" gorm:"-"`
+	FreeEnabled         bool           `json:"free_enabled" gorm:"not null;default:false;comment:开启每日免费额度"`
+	DailyFreeQuota      int            `json:"daily_free_quota" gorm:"not null;default:0;comment:每用户每日免费用量"`
+	Id                  int            `json:"id" gorm:"comment:定价ID"`
+	Model               string         `json:"model" gorm:"type:varchar(100);uniqueIndex;comment:模型标识"`
+	Type                string         `json:"type" gorm:"type:varchar(20);index;comment:text/image/video/audio"`
+	Label               string         `json:"label" gorm:"type:varchar(100);default:'';comment:展示名"`
+	Unit                string         `json:"unit" gorm:"type:varchar(20);default:'call';comment:second/image/call"`
+	PointsPerUnit       int            `json:"points_per_unit" gorm:"default:0;comment:标准价"`
+	TokenPricing        string         `json:"token_pricing,omitempty" gorm:"type:text"`
+	AutoPrice           *bool          `json:"auto_price" gorm:"comment:标准价跟随网关，NULL 表示旧价待比对"`
+	AutoParams          bool           `json:"auto_params" gorm:"not null;default:false;comment:自动同步网关模型参数"`
+	MemberPointsPerUnit int            `json:"member_points_per_unit" gorm:"default:0;comment:会员价，0 同标准价"`
+	PromoPointsPerUnit  int            `json:"promo_points_per_unit" gorm:"default:0;comment:促销价（T18），0 无促销；有效期内取 min(标准价/会员价, 促销价)"`
+	PromoLabel          string         `json:"promo_label" gorm:"type:varchar(20);default:'';comment:促销标签，如「首发 5 折」"`
+	PromoStartsAt       int64          `json:"promo_starts_at" gorm:"bigint;default:0;comment:促销开始（Unix 秒），0 立即"`
+	PromoEndsAt         int64          `json:"promo_ends_at" gorm:"bigint;default:0;comment:促销结束（Unix 秒），0 不限"`
 	// Durations 该模型支持的时长（秒，逗号分隔，如 "4,8,12"）；空表示不限。
 	// 各家模型允许的秒数不一样，网关只会在提交时回 400 unsupported duration，
 	// 所以这里声明一次，前端限制选项、后端提交前拦下，避免白跑一趟。
@@ -305,9 +309,13 @@ func FillModelPricesEffective(list []*ModelPrice) {
 }
 
 const (
-	PriceUnitSecond = "second"
-	PriceUnitImage  = "image"
-	PriceUnitCall   = "call"
+	// Token 单价分项保存。字符和秒以百万单位存整数报价，整单向上取整。
+	PriceUnitMillionTokens  = "million_tokens"
+	PriceUnitMillionChars   = "million_chars"
+	PriceUnitMillionSeconds = "million_seconds"
+	PriceUnitSecond         = "second"
+	PriceUnitImage          = "image"
+	PriceUnitCall           = "call"
 
 	BillingStatusOn  = 1
 	BillingStatusOff = 2
@@ -618,10 +626,16 @@ func UpdateGatewayPriceFields(previous *ModelPrice, fields map[string]any) error
 		"id": previous.Id, "model": previous.Model, "type": previous.Type, "unit": previous.Unit,
 		"points_per_unit": previous.PointsPerUnit, "auto_price": previous.AutoPrice,
 	}).Where("COALESCE(price_factors, '') = ?", previous.PriceFactors)
+	if _, metered := fields["token_pricing"]; metered {
+		query = query.Where("COALESCE(token_pricing, '') = ? AND member_points_per_unit = ? AND promo_points_per_unit = ?", previous.TokenPricing, previous.MemberPointsPerUnit, previous.PromoPointsPerUnit)
+	} else if previous.Type == TaskTypeAudio {
+		query = query.Where("member_points_per_unit = ? AND promo_points_per_unit = ?", previous.MemberPointsPerUnit, previous.PromoPointsPerUnit)
+	}
 	if previous.Type == TaskTypeVideo {
 		query = query.Where("COALESCE(resolutions, '') = ?", previous.Resolutions)
 	}
-	return updateOne(query, fields)
+	// 免费开关和每日额度只允许管理端直接修改。
+	return updateOne(query.Omit("FreeEnabled", "DailyFreeQuota"), fields)
 }
 
 // UpdateGatewayParams 只写回发起查询时看到的那一版参数，避免旧响应覆盖手改、关停或新倍率。
@@ -631,7 +645,8 @@ func UpdateGatewayParams(p *ModelPrice, fields map[string]any) error {
 		Where("COALESCE(durations, '') = ? AND COALESCE(resolutions, '') = ?", p.Durations, p.Resolutions).
 		Where("COALESCE(abilities, '') = ? AND COALESCE(price_factors, '') = ?", p.Abilities, p.PriceFactors)
 	fields["updated_at"] = common.GetTimestamp()
-	return updateOne(query, fields)
+	// 免费开关和每日额度只允许管理端直接修改。
+	return updateOne(query.Omit("FreeEnabled", "DailyFreeQuota"), fields)
 }
 
 func DeleteModelPrice(id int) error {

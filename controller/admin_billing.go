@@ -378,6 +378,8 @@ func AdminUpdateBillingPromo(c *gin.Context) {
 // ----- 模型定价 -----
 
 type modelPricePayload struct {
+	FreeEnabled         *bool   `json:"free_enabled"`
+	DailyFreeQuota      *int    `json:"daily_free_quota"`
 	Model               *string `json:"model"`
 	Type                *string `json:"type"`
 	Label               *string `json:"label"`
@@ -409,6 +411,15 @@ type modelPricePayload struct {
 
 func (p *modelPricePayload) fields() (map[string]any, string) {
 	f := map[string]any{}
+	if p.FreeEnabled != nil {
+		f["free_enabled"] = *p.FreeEnabled
+	}
+	if p.DailyFreeQuota != nil {
+		if *p.DailyFreeQuota < 0 || *p.DailyFreeQuota > 1_000_000_000 {
+			return nil, "每日免费额度超出范围"
+		}
+		f["daily_free_quota"] = *p.DailyFreeQuota
+	}
 	if p.Model != nil {
 		m := trimLimit(*p.Model, 100)
 		if m == "" {
@@ -427,7 +438,7 @@ func (p *modelPricePayload) fields() (map[string]any, string) {
 	}
 	if p.Unit != nil {
 		switch *p.Unit {
-		case model.PriceUnitSecond, model.PriceUnitImage, model.PriceUnitCall:
+		case model.PriceUnitMillionTokens, model.PriceUnitSecond, model.PriceUnitImage, model.PriceUnitCall, model.PriceUnitMillionChars, model.PriceUnitMillionSeconds:
 			f["unit"] = *p.Unit
 		default:
 			return nil, "无效的计价单位"
@@ -613,6 +624,26 @@ func AdminCreateModelPrice(c *gin.Context) {
 	if v, ok := f["image_input"].(string); ok {
 		p.ImageInput = v
 	}
+	if req.FreeEnabled != nil {
+		p.FreeEnabled = *req.FreeEnabled
+	}
+	if req.DailyFreeQuota != nil {
+		p.DailyFreeQuota = *req.DailyFreeQuota
+	}
+	if p.Unit == model.PriceUnitMillionTokens {
+		quotes, err := providers.GatewayTokenQuotes()
+		quote := quotes[p.Model]
+		if err != nil || quote.Type != p.Type || quote.TokenPricing == "" || p.AutoPrice == nil || !*p.AutoPrice {
+			common.ApiErrorMsg(c, "按 Token 计费需要有效网关报价并开启自动调价")
+			return
+		}
+		p.TokenPricing = quote.TokenPricing
+		p.PointsPerUnit = quote.SuggestPoints
+	}
+	if msg := modelPriceError(p); msg != "" {
+		common.ApiErrorMsg(c, msg)
+		return
+	}
 	p.PriceFactors, _ = f["price_factors"].(string)
 	if p.Type == model.TaskTypeVideo && !providers.ResolutionsPriced(p, p.Resolutions) {
 		common.ApiErrorMsg(c, "分辨率缺少对应的计费倍率，请检查参数分档")
@@ -624,6 +655,27 @@ func AdminCreateModelPrice(c *gin.Context) {
 	}
 	p.FillEffective(common.GetTimestamp())
 	common.ApiSuccess(c, p)
+}
+
+func modelPriceError(p *model.ModelPrice) string {
+	if p.FreeEnabled {
+		if p.FreeQuotaUnit() == "" {
+			return "每日免费额度仅支持文本、语音合成和语音转写"
+		}
+		if p.DailyFreeQuota <= 0 {
+			return "开启免费模型时请设置大于零的每日额度"
+		}
+		if p.PointsPerUnit <= 0 {
+			return "请先设置额度用完后的标准积分单价"
+		}
+	}
+	if (p.Unit == model.PriceUnitMillionChars || p.Unit == model.PriceUnitMillionSeconds) && p.Type != model.TaskTypeAudio {
+		return "百万字符和百万秒仅适用于音频模型"
+	}
+	if p.DeclaresAbility(model.AbilityTranscribe) && !p.CanTranscribe() {
+		return "转写需要支持语音识别且按次、时长或 Token 计费的音频模型"
+	}
+	return ""
 }
 
 func AdminUpdateModelPrice(c *gin.Context) {
@@ -646,14 +698,67 @@ func AdminUpdateModelPrice(c *gin.Context) {
 		common.ApiErrorMsg(c, "没有需要更新的字段")
 		return
 	}
-	if req.Resolutions != nil || req.PriceFactors != nil {
+	if req.AutoPrice != nil || req.Resolutions != nil || req.PriceFactors != nil || req.Unit != nil || req.Abilities != nil || req.Type != nil || req.FreeEnabled != nil || req.DailyFreeQuota != nil || req.PointsPerUnit != nil || req.Model != nil {
 		old, err := model.GetModelPriceById(id)
 		if err != nil {
 			respondModelError(c, err, "查询模型失败")
 			return
 		}
+		previousUnit, previousName, previousType := old.Unit, old.Model, old.Type
 		if v, ok := f["type"].(string); ok {
 			old.Type = v
+		}
+		if v, ok := f["unit"].(string); ok {
+			if v != old.Unit && old.Type == model.TaskTypeAudio && req.PointsPerUnit == nil {
+				common.ApiErrorMsg(c, "更换音频计价单位时请同时设置单价")
+				return
+			}
+			old.Unit = v
+		}
+		if v, ok := f["abilities"].(string); ok {
+			old.Abilities = v
+		}
+		if req.FreeEnabled != nil {
+			old.FreeEnabled = *req.FreeEnabled
+		}
+		if req.DailyFreeQuota != nil {
+			old.DailyFreeQuota = *req.DailyFreeQuota
+		}
+		if req.PointsPerUnit != nil {
+			old.PointsPerUnit = *req.PointsPerUnit
+		}
+		if v, ok := f["model"].(string); ok {
+			old.Model = v
+		}
+		if old.Unit == model.PriceUnitMillionTokens {
+			if req.AutoPrice != nil {
+				old.AutoPrice = req.AutoPrice
+			}
+			if old.AutoPrice == nil || !*old.AutoPrice {
+				common.ApiErrorMsg(c, "手动定价请改选固定单位并输入价格")
+				return
+			}
+			if previousUnit != old.Unit || previousName != old.Model || previousType != old.Type || req.PointsPerUnit != nil {
+				quotes, err := providers.GatewayTokenQuotes()
+				q := quotes[old.Model]
+				if err != nil || q.Type != old.Type || q.TokenPricing == "" {
+					common.ApiErrorMsg(c, "无法核验 Token 报价")
+					return
+				}
+				f["token_pricing"] = q.TokenPricing
+				f["points_per_unit"] = q.SuggestPoints
+				old.PointsPerUnit = q.SuggestPoints
+			}
+		} else if previousUnit == model.PriceUnitMillionTokens {
+			if req.PointsPerUnit == nil || req.AutoPrice == nil || *req.AutoPrice {
+				common.ApiErrorMsg(c, "请关闭自动调价并填写手动价格")
+				return
+			}
+			f["token_pricing"] = ""
+		}
+		if msg := modelPriceError(old); msg != "" {
+			common.ApiErrorMsg(c, msg)
+			return
 		}
 		if v, ok := f["resolutions"].(string); ok {
 			old.Resolutions = v
@@ -691,7 +796,7 @@ func AdminSyncModelPriceGateway(c *gin.Context) {
 		respondModelError(c, err, "查询定价失败")
 		return
 	}
-	res := providers.SyncModelPriceFromGateway(p)
+	res := providers.SyncModelAndQuote(p)
 	if res.Error != "" {
 		common.ApiErrorMsg(c, res.Error)
 		return

@@ -87,6 +87,7 @@ func GetWorkRank(period string, limit int, lang string) []WorkRankRow {
 type AuthorRankRow struct {
 	UserId    int    `json:"user_id"`
 	Nickname  string `json:"nickname"`
+	Avatar    string `json:"avatar,omitempty"`
 	Works     int64  `json:"works"`
 	Likes     int64  `json:"likes"`
 	Followers int64  `json:"followers"`
@@ -108,12 +109,12 @@ func GetAuthorRank(period string, limit int) []AuthorRankRow {
 	for _, r := range rows {
 		ids = append(ids, r.UserId)
 	}
-	names := GetUserNicknames(ids)
+	authors := getWorkAuthors(ids)
 	out := make([]AuthorRankRow, 0, len(rows))
 	for _, r := range rows {
 		var works int64
 		DB.Model(&Work{}).Where("user_id = ? AND status = ?", r.UserId, WorkStatusPublished).Count(&works)
-		out = append(out, AuthorRankRow{UserId: r.UserId, Nickname: names[r.UserId], Works: works, Likes: r.Likes, Followers: CountFollowers(r.UserId)})
+		out = append(out, AuthorRankRow{UserId: r.UserId, Nickname: authors[r.UserId].Nickname, Avatar: authors[r.UserId].Avatar, Works: works, Likes: r.Likes, Followers: CountFollowers(r.UserId)})
 	}
 	return out
 }

@@ -212,6 +212,7 @@ func migrateDB(legacy bool) error {
 		&TeamMember{},
 		&TeamInvite{},
 		&AIChatUsage{},
+		&ModelFreeUsage{}, &TokenCarry{}, &TokenReceipt{},
 		&UserPreference{},
 	); err != nil {
 		return err

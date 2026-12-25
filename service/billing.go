@@ -381,6 +381,34 @@ func estimateAtPrice(price *model.ModelPrice, paramsJSON, inputsJSON string, isM
 	if count < 1 {
 		count = 1
 	}
+	if price.Unit == model.PriceUnitMillionTokens {
+		if (taskType != model.TaskTypeAudio && taskType != model.TaskTypeText) || price.TokenQuote() == nil || unitPrice <= 0 || unitPrice > 1000000 {
+			return 0, nil, errTokenBill
+		}
+		if taskType == model.TaskTypeText {
+			count = max(count, agentRoundsFromMap(params))
+		}
+		if count > 1000 {
+			return 0, nil, errTokenBill
+		}
+		return unitPrice * count, price, nil
+	}
+	if price.Unit == model.PriceUnitMillionChars || price.Unit == model.PriceUnitMillionSeconds {
+		if taskType != model.TaskTypeAudio {
+			return 0, nil, errors.New("音频计价单位仅适用于音频模型")
+		}
+		usage := paramInt(params, "audio_characters", 0)
+		if price.Unit == model.PriceUnitMillionSeconds {
+			usage = paramInt(params, "duration", 0)
+			if usage > maxBillSeconds {
+				return 0, nil, errors.New("音频时长超出上限")
+			}
+		}
+		if usage <= 0 || unitPrice < 0 || count > math.MaxInt/usage || unitPrice > (math.MaxInt-999999)/(usage*count) {
+			return 0, nil, errors.New("音频计费参数无效")
+		}
+		return (usage*count*unitPrice + 999999) / 1000000, price, nil
+	}
 	// 分段配音（API.md 25.1）：按次计费的旧音频模型按段数放大；按秒计费时秒数已含分段，不再乘段数。
 	if taskType == model.TaskTypeAudio && price.Unit != model.PriceUnitSecond {
 		if segs, ok := params["segments"].([]any); ok && len(segs) > count {
@@ -570,31 +598,24 @@ func WithAudioDuration(paramsJSON, prompt string) string {
 	if json.Unmarshal([]byte(paramsJSON), &m) != nil || m == nil {
 		m = map[string]any{}
 	}
-	m["duration"] = audioBillSeconds(m, prompt)
-	b, _ := json.Marshal(m)
-	return string(b)
-}
-
-// audioBillSeconds 按合成文本估秒（约 4 字 / 秒，段间停顿计入），至少 1 秒。
-func audioBillSeconds(params map[string]any, prompt string) int {
-	segs := voiceSegmentsForBilling(params)
+	// 与 runAudio 使用相同的分段条件。停顿只影响旧秒价，字符价只统计实际台词。
+	chars := len([]rune(prompt))
+	seconds := float64(len([]rune(strings.TrimSpace(prompt)))) / 4
+	segs := voiceSegmentsForBilling(m)
 	if len(segs) > 1 || (len(segs) == 1 && segs[0].voice != "") {
-		total := 0.0
-		for i, sg := range segs {
-			total += float64(len([]rune(sg.text))) / 4.0
+		chars, seconds = 0, 0
+		for i, seg := range segs {
+			chars += len([]rune(seg.text))
 			if i < len(segs)-1 {
-				total += sg.pause
+				seconds += seg.pause
 			}
 		}
-		if n := int(math.Ceil(total)); n >= 1 {
-			return n
-		}
-		return 1
+		seconds += float64(chars) / 4
 	}
-	if n := int(math.Ceil(float64(len([]rune(strings.TrimSpace(prompt)))) / 4.0)); n >= 1 {
-		return n
-	}
-	return 1
+	m["audio_characters"] = chars
+	m["duration"] = max(1, int(math.Ceil(seconds)))
+	b, _ := json.Marshal(m)
+	return string(b)
 }
 
 type billSegment struct {
@@ -980,7 +1001,13 @@ func freezeTaskPointsTx(tx *gorm.DB, task *model.GenerationTask, payer, points i
 	if payer != task.UserId {
 		reason += fmt.Sprintf("（团队成员 #%d）", task.UserId)
 	}
-	if err := model.ConsumePoints(tx, payer, points, model.PointLogFreeze, model.PointsBizTask, task.TaskNo, reason, 0); err != nil {
+	var chargeErr error
+	if task.MeterRate > 0 {
+		chargeErr = model.ReserveTaskLots(tx, task, points, reason)
+	} else {
+		chargeErr = model.ConsumePoints(tx, payer, points, model.PointLogFreeze, model.PointsBizTask, task.TaskNo, reason, 0)
+	}
+	if err := chargeErr; err != nil {
 		var insufficient model.ErrInsufficientPoints
 		if payer != task.UserId && errors.As(err, &insufficient) {
 			return fmt.Errorf("团队积分不足，还需 %d 积分", insufficient.Need)
@@ -1037,17 +1064,39 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 		return err
 	}
 	var usage *model.TaskUsage
+	var bills []model.TokenReceipt
+	if t.MeterRate > 0 {
+		bills, _ = taskTokenBills(t)
+	}
 	err = model.DB.Transaction(func(tx *gorm.DB) error {
-		if model.StorageTrackingEnabled(tx) {
+		if t.MeterRate > 0 || model.StorageTrackingEnabled(tx) {
 			// A partial refund can change the final amount after the first read.
 			var locked model.GenerationTask
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id=?", taskId).Take(&locked).Error; err != nil {
 				return err
 			}
+			if t.MeterRate > 0 && (locked.MeterBills != t.MeterBills || (locked.Status != model.TaskStatusRunning && locked.Status != model.TaskStatusPending)) {
+				return model.ErrTaskStatus
+			}
 			*t = locked
+		}
+		if t.MeterRate > 0 {
+			if len(bills) > 0 {
+				if err := settleTaskTokens(tx, t, bills); err != nil {
+					return err
+				}
+			} else {
+				t.MeterNext = common.GetTimestamp() + 15
+				if err := tx.Model(t).UpdateColumn("meter_next", t.MeterNext).Error; err != nil {
+					return err
+				}
+			}
 		}
 		if err := succeed(tx, t); err != nil {
 			return err
+		}
+		if t.MeterNext > 0 {
+			return tx.Model(t).UpdateColumn("cost_points", 0).Error
 		}
 		if t.DeliveryState == model.DeliveryAccounting {
 			return nil
@@ -1065,7 +1114,7 @@ func completeTask(taskId int, succeed func(tx *gorm.DB, t *model.GenerationTask)
 		// 首条视频：新手任务与邀请奖励的触发点（API.md 7.4）
 		TrackOnce(t.UserId, model.TrackEventFirstVideo, map[string]any{"task_no": t.TaskNo, "model": t.Model})
 	}
-	if t.DeliveryState != model.DeliveryAccounting {
+	if t.MeterNext == 0 && t.DeliveryState != model.DeliveryAccounting {
 		recordSettlement(t, usage)
 	}
 	if _, ok := subjectNodePrefix(t.NodeId); ok {
@@ -1240,6 +1289,14 @@ func refundTaskPointsTx(tx *gorm.DB, taskId int, reason string) (*model.Generati
 	if err := tx.Where("id = ?", taskId).First(t).Error; err != nil {
 		return nil, err
 	}
+	if t.FreeUsageId > 0 && t.FreeUnits > 0 {
+		// 与终态变更同一事务，按预占记录退回原日、原模型，不再读取当前开关。
+		r := tx.Model(&model.GenerationTask{}).Where("id = ? AND free_units > 0", t.Id).UpdateColumn("free_units", 0)
+		if r.Error != nil || r.RowsAffected == 0 {
+			return t, r.Error
+		}
+		return t, model.ReturnModelFree(tx, t.FreeUsageId, t.FreeUnits)
+	}
 	if t.PointsFrozen <= 0 {
 		return t, nil
 	}
@@ -1250,6 +1307,9 @@ func refundTaskPointsTx(tx *gorm.DB, taskId int, reason string) (*model.Generati
 	result := tx.Model(&model.GenerationTask{}).Where("id = ? AND points_frozen > 0", taskId).Update("points_frozen", 0)
 	if result.Error != nil || result.RowsAffected == 0 {
 		return t, result.Error
+	}
+	if t.MeterLots != "" {
+		return t, model.ReturnTaskLots(tx, t, t.PointsFrozen, reason)
 	}
 	_, err := model.GrantPoints(tx, payer, model.LotSourceRefund, t.PointsFrozen, common.GetTimestamp()+model.LotTTLRefund, 0, t.Id,
 		model.PointLogUnfreeze, model.PointsBizTask, t.TaskNo, reason, 0)
@@ -1513,15 +1573,16 @@ func GrantMonthlyPoints() {
 // 团队空间展示团队积分池（owner 的余额）与 owner 的团队版会员，并附 team 块（API.md 20）。
 func WalletView(userId, teamId int) map[string]any {
 	view := map[string]any{
-		"balance":         model.GetPointsBalance(nil, userId),
-		"frozen":          model.GetFrozenPoints(userId),
-		"expiring_in_7d":  model.GetExpiringPoints(userId, 7),
-		"membership":      nil,
-		"server_time":     time.Now().Unix(),
-		"promo_enabled":   model.GetBillingPromo().Enabled,
-		"is_member":       false,
-		"membership_days": 0,
-		"team":            nil,
+		"balance":            model.GetPointsBalance(nil, userId),
+		"frozen":             model.GetFrozenPoints(userId),
+		"token_carry_micros": tokenCarry(userId),
+		"expiring_in_7d":     model.GetExpiringPoints(userId, 7),
+		"membership":         nil,
+		"server_time":        time.Now().Unix(),
+		"promo_enabled":      model.GetBillingPromo().Enabled,
+		"is_member":          false,
+		"membership_days":    0,
+		"team":               nil,
 	}
 	if teamId > 0 {
 		if team, err := model.GetTeamById(teamId); err == nil {
@@ -1540,6 +1601,7 @@ func WalletView(userId, teamId int) map[string]any {
 func teamWalletView(view map[string]any, userId int, team *model.Team) map[string]any {
 	view["balance"] = model.GetPointsBalance(nil, team.OwnerId)
 	view["frozen"] = model.GetFrozenPoints(team.OwnerId)
+	view["token_carry_micros"] = tokenCarry(team.OwnerId)
 	view["expiring_in_7d"] = model.GetExpiringPoints(team.OwnerId, 7)
 	if m := model.GetActiveMembership(team.OwnerId); m != nil && m.Edition == model.EditionTeam {
 		view["membership"] = m

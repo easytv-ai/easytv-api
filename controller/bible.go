@@ -180,8 +180,8 @@ func RecordMyScreenplayEpisode(c *gin.Context) {
 		respondModelError(c, err, "查询项目失败")
 		return
 	}
-	runAI(c, nil, func(_ context.Context) (any, error) {
-		bible, draft, points, err := service.GenerateEpisodeRecord(userId, teamId, sp, sp.ProjectId)
+	runAI(c, nil, func(ctx context.Context) (any, error) {
+		bible, draft, points, err := service.GenerateEpisodeRecord(ctx, userId, teamId, sp, sp.ProjectId)
 		if err != nil {
 			return nil, err
 		}

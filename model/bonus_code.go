@@ -20,7 +20,7 @@ type BonusCode struct {
 	BonusValidDays         int     `json:"bonus_valid_days" gorm:"default:30;comment:到账积分有效天数"`
 	FirstRechargeRate      float64 `json:"first_recharge_rate" gorm:"type:decimal(5,4);default:0;comment:首充加赠比例，0.2 = 多送 20%"`
 	FirstRechargeCapPoints int     `json:"first_recharge_cap_points" gorm:"default:0;comment:首充加赠封顶积分，0 不封顶"`
-	RewardValidDays        int     `json:"reward_valid_days" gorm:"default:30;comment:首充权益有效天数，0 不过期"`
+	RewardValidDays        int     `json:"reward_valid_days" gorm:"default:0;comment:首充权益有效天数，0 不过期"`
 	MemberDays             int     `json:"member_days" gorm:"default:0;comment:赠送会员天数"`
 	PlanCode               string  `json:"plan_code" gorm:"type:varchar(20);default:'';comment:无会员时按此计划开通试用"`
 	MaxClaims              int     `json:"max_claims" gorm:"default:0;comment:可领取次数，0 不限"`

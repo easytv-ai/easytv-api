@@ -94,7 +94,7 @@ func ReservedInPeriod(tx *gorm.DB, u *TaskUsage) (int, error) {
 	// current membership dates agree. Never charge a new team for an old task.
 	err := tx.Table("generation_task t").Joins("LEFT JOIN task_usage u ON u.task_id=t.id").
 		Joins("JOIN team_member m ON m.id=? AND m.user_id=t.user_id AND m.team_id=t.team_id", u.MemberId).
-		Where("t.team_id=? AND t.user_id=? AND t.payer_id=? AND (t.status IN ? OR t.delivery_state = ?)", u.TeamId, u.UserId, u.PayerId, []string{TaskStatusPending, TaskStatusRunning}, DeliveryAccounting).
+		Where("t.team_id=? AND t.user_id=? AND t.payer_id=? AND (t.status IN ? OR t.delivery_state = ? OR t.meter_next > 0)", u.TeamId, u.UserId, u.PayerId, []string{TaskStatusPending, TaskStatusRunning}, DeliveryAccounting).
 		Where("(u.member_id=? AND u.period=?) OR (u.task_id IS NULL AND t.created_at>=? AND t.created_at>=m.joined_at)", u.MemberId, u.Period, u.Period).
 		Select("COALESCE(SUM(t.points_frozen),0)").Scan(&n).Error
 	return int(n), err

@@ -49,7 +49,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/bonus-code/preview", middleware.CriticalRateLimit(), controller.PreviewBonusCode)
 		apiRouter.GET("/work", middleware.TryUserAuth(), controller.GetPublicWorks)
 		apiRouter.GET("/work/:id", middleware.TryUserAuth(), controller.GetPublicWork)
-		apiRouter.GET("/generation/models", controller.GetGenerationModels)
+		apiRouter.GET("/generation/models", middleware.TryUserAuth(), controller.GetGenerationModels)
 		apiRouter.GET("/generation/models/detail", controller.GetGenerationModelDetail)
 		apiRouter.GET("/skill", middleware.TryUserAuth(), controller.GetPublicSkills)
 		apiRouter.GET("/creator/leaderboard", controller.GetCreatorLeaderboard)
