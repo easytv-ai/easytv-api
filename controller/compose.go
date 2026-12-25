@@ -41,6 +41,32 @@ func CreateCompose(c *gin.Context) {
 	common.ApiSuccess(c, job)
 }
 
+// TimelineInputs 为浏览器预览提供素材和时间信息，不向媒体队列提交作业。
+func TimelineInputs(c *gin.Context) {
+	userId := c.GetInt("id")
+	cv, err := model.GetUserCanvas(userId, paramInt(c, "id"))
+	if err != nil {
+		respondModelError(c, err, "查询画布失败")
+		return
+	}
+	var req service.ComposeRequest
+	if common.DecodeJson(c.Request.Body, &req) != nil || req.Timeline == nil {
+		common.ApiErrorMsg(c, "无效的时间线")
+		return
+	}
+	teamId, err := service.ResolveTaskTeam(userId, teamIdOf(c), cv.ProjectId)
+	if err != nil {
+		respondModelError(c, err, "查询项目失败")
+		return
+	}
+	inputs, err := service.ResolveTimelineInputs(userId, teamId, cv, req)
+	if err != nil {
+		common.ApiErrorMsg(c, err.Error())
+		return
+	}
+	common.ApiSuccess(c, inputs)
+}
+
 // GetMyCompose GET /user/compose/:id
 func GetMyCompose(c *gin.Context) {
 	job, err := model.GetUserComposeJob(c.GetInt("id"), paramInt(c, "id"))

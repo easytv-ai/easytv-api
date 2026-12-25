@@ -63,6 +63,20 @@ func currentVideoOptions(p *model.ModelPrice) VideoOptions {
 	return ResolveVideoOptions(p, spec)
 }
 
+// DurationOptions 让参数同步与任务校验按相同规则展开网关声明的连续时长。
+func (s *VideoRequestSpec) DurationOptions() []int {
+	if len(s.Durations) > 0 {
+		return s.Durations
+	}
+	var values []int
+	if s.MinDuration > 0 && s.MaxDuration >= s.MinDuration && s.MaxDuration <= 600 {
+		for n := int(math.Ceil(s.MinDuration)); n <= int(s.MaxDuration); n++ {
+			values = append(values, n)
+		}
+	}
+	return values
+}
+
 func ResolveVideoOptions(p *model.ModelPrice, spec *VideoRequestSpec) VideoOptions {
 	if spec == nil {
 		spec = &VideoRequestSpec{}
@@ -101,12 +115,7 @@ func ResolveVideoOptions(p *model.ModelPrice, spec *VideoRequestSpec) VideoOptio
 	// 正数时长必须同时通过后台和网关校验。智能时长预扣仍按后台声明，缺省 15 秒。
 	durations := p.AllowedDurations()
 	if len(durations) == 0 {
-		durations = spec.Durations
-		if len(durations) == 0 && spec.MinDuration > 0 && spec.MaxDuration >= spec.MinDuration && spec.MaxDuration <= 600 {
-			for n := int(math.Ceil(spec.MinDuration)); n <= int(spec.MaxDuration); n++ {
-				durations = append(durations, n)
-			}
-		}
+		durations = spec.DurationOptions()
 	}
 	for _, n := range durations {
 		if spec.durationAllowed(n) {

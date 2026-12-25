@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 
 	"easytv-api/common"
@@ -35,8 +36,9 @@ type Work struct {
 	CoverUrl     string         `json:"cover_url" gorm:"type:varchar(1000);default:'';comment:封面"`
 	VideoUrl     string         `json:"video_url" gorm:"type:varchar(1000);comment:视频地址"`
 	Duration     float64        `json:"duration" gorm:"default:0;comment:时长秒"`
-	Status       int            `json:"status" gorm:"index;default:0;comment:0=草稿 1=已发布 2=已下架 -1=审核驳回"`
+	Status       int            `json:"status" gorm:"index;default:0;comment:0=草稿 1=已发布 2=已下架 3=待审核 -1=审核驳回"`
 	Remark       string         `json:"remark" gorm:"type:varchar(255);default:'';comment:审核备注"`
+	ReviewToken  string         `json:"review_token,omitempty" gorm:"-"`
 	ReviewStatus int            `json:"review_status" gorm:"index;default:0;comment:发布审核 0 待审核 1 已通过 2 已驳回"`
 	Featured     int            `json:"featured" gorm:"index;default:0;comment:1 精选（首页优先展示）"`
 	SortOrder    int            `json:"sort_order" gorm:"default:0;comment:精选排序，越小越靠前"`
@@ -53,6 +55,9 @@ type Work struct {
 	PlaybackStatus string `json:"playback_status,omitempty" gorm:"type:varchar(16)"`
 	PreviewUrl     string `json:"preview_url,omitempty" gorm:"type:varchar(1000)"`
 	HLSUrl         string `json:"hls_url,omitempty" gorm:"column:hls_url;type:varchar(1000)"`
+
+	RecommendBlocked bool                `json:"-" gorm:"not null;default:false;comment:仅停止推荐，不影响发布状态"`
+	Recommendation   *WorkRecommendation `json:"recommendation,omitempty" gorm:"-"` // 仅管理端
 
 	// Author 列表附带作者信息（非表字段）
 	Author *WorkAuthor `json:"author,omitempty" gorm:"-"`
@@ -182,16 +187,17 @@ type WorkAuthor struct {
 func (Work) TableName() string { return "work" }
 
 const (
-	WorkStatusDraft     = 0
-	WorkStatusPublished = 1
-	WorkStatusUnlisted  = 2
-	WorkStatusRejected  = -1
+	WorkStatusDraft         = 0
+	WorkStatusPublished     = 1
+	WorkStatusUnlisted      = 2
+	WorkStatusPendingReview = 3
+	WorkStatusRejected      = -1
 )
 
 // IsValidWorkStatus 校验状态值。
 func IsValidWorkStatus(s int) bool {
 	switch s {
-	case WorkStatusDraft, WorkStatusPublished, WorkStatusUnlisted, WorkStatusRejected:
+	case WorkStatusDraft, WorkStatusPublished, WorkStatusUnlisted, WorkStatusPendingReview, WorkStatusRejected:
 		return true
 	}
 	return false
@@ -255,12 +261,14 @@ func scopeWorkLang(db *gorm.DB, column, lang string) *gorm.DB {
 
 // WorkFilter 作品列表过滤条件。
 type WorkFilter struct {
-	UserId       int
-	Status       *int
-	Keyword      string
-	Category     string
-	Featured     *int
-	ReviewStatus *int
+	UserId           int
+	Status           *int
+	Keyword          string
+	Category         string
+	Featured         *int
+	ReviewOnly       bool
+	ReviewStatus     *int
+	RecommendBlocked *bool
 	// Lang 语种过滤：zh 含空值（历史作品）
 	Lang string
 }
@@ -291,8 +299,17 @@ func GetWorks(filter WorkFilter, pageInfo *common.PageInfo) (list []*Work, total
 	if filter.Featured != nil {
 		query = query.Where("featured = ?", *filter.Featured)
 	}
+	// 旧版已上线作品也可能是 review_status=0，不混入发布前的审核队列。
 	if filter.ReviewStatus != nil {
 		query = query.Where("review_status = ?", *filter.ReviewStatus)
+		if *filter.ReviewStatus == WorkReviewPending {
+			query = query.Where("status = ?", WorkStatusPendingReview)
+		}
+	} else if filter.ReviewOnly {
+		query = query.Where("(status = ? OR review_status IN ?)", WorkStatusPendingReview, []int{WorkReviewApproved, WorkReviewRejected})
+	}
+	if filter.RecommendBlocked != nil {
+		query = query.Where("recommend_blocked = ?", *filter.RecommendBlocked)
 	}
 	if err = query.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -301,6 +318,8 @@ func GetWorks(filter WorkFilter, pageInfo *common.PageInfo) (list []*Work, total
 	if filter.Featured != nil && *filter.Featured == 1 {
 		// 精选列表按运营排序
 		order = "sort_order asc, published_at desc, id desc"
+	} else if filter.RecommendBlocked != nil {
+		order = "published_at desc, id desc"
 	} else if filter.Status != nil && *filter.Status == WorkStatusPublished {
 		// 公开信息流：精选优先，其余按发布时间
 		order = "featured desc, sort_order asc, published_at desc, id desc"
@@ -428,9 +447,13 @@ func UpdateWorkFields(userId, id int, fields map[string]any) error {
 	if _, changingStatus := fields["status"]; changingStatus {
 		q = q.Where("status <> ?", WorkStatusRejected)
 		if fields["status"] == WorkStatusPublished {
+			return ErrWorkReviewChanged
+		}
+		if fields["status"] == WorkStatusPendingReview {
+			q = q.Where("status = ?", WorkStatusUnlisted)
 			q = q.Where("COALESCE(playback_status,'') IN ('','ready')")
 			// 重新上架无快照的作品不能直接开放现有画布，作者确认后走快照事务。
-			q = q.Where("(status = ? OR COALESCE(snapshot_id,0)>0 OR ((COALESCE(show_process,0)=0 OR COALESCE(canvas_id,0)=0) AND (COALESCE(open_source,0)<>1 OR COALESCE(source_canvas_id,0)=0)))", WorkStatusPublished)
+			q = q.Where("(COALESCE(snapshot_id,0)>0 OR ((COALESCE(show_process,0)=0 OR COALESCE(canvas_id,0)=0) AND (COALESCE(open_source,0)<>1 OR COALESCE(source_canvas_id,0)=0)))")
 		}
 	}
 	result := q.Session(&gorm.Session{}).Updates(fields)
@@ -467,7 +490,12 @@ func SetWorkStatus(id, status int, remark string) error {
 		"updated_at": common.GetTimestamp(),
 	}
 	if status == WorkStatusPublished {
-		return adminPublishWork(id, fields, false)
+		return adminSubmitWork(id, fields)
+	}
+	if status == WorkStatusRejected {
+		fields["review_status"], fields["featured"] = WorkReviewRejected, 0
+	} else if status != WorkStatusUnlisted {
+		return ErrWorkReviewChanged
 	}
 	result := DB.Model(&Work{}).Where("id = ?", id).Updates(fields)
 	if result.Error != nil {
@@ -501,7 +529,7 @@ func AdminUpdateWork(id int, fields map[string]any) error {
 				return err
 			}
 			return updateOne(tx.Model(&work), map[string]any{
-				"featured": 1, "sort_order": last + 1, "updated_at": common.GetTimestamp(),
+				"featured": 1, "sort_order": last + 1, "recommend_blocked": false, "updated_at": common.GetTimestamp(),
 			})
 		})
 	}
@@ -509,20 +537,52 @@ func AdminUpdateWork(id int, fields map[string]any) error {
 	return updateOne(DB.Model(&Work{}).Where("id = ?", id), fields)
 }
 
-// ReviewWork 发布审核：通过只改 review_status；驳回同时把作品置为 -1（信息流不可见）。
-func ReviewWork(id, review int, remark string) error {
-	fields := map[string]any{
-		"review_status": review,
-		"remark":        remark,
-		"updated_at":    common.GetTimestamp(),
+var ErrWorkReviewChanged = errors.New("作品状态或内容已变化，请刷新后重新审核")
+
+// SubmissionToken 仅在管理端返回，避免作者编辑待审内容后，旧页面批准未看过的版本。
+func (w *Work) SubmissionToken() string {
+	data, _ := json.Marshal([]any{w.Id, w.SnapshotId, w.UpdatedAt, w.PlaybackVideoURL(), w.CoverUrl,
+		w.Title, w.Description, w.Category, w.Lang, w.ShowProcess, w.OpenSource, w.SourceCanvasId, w.SourceSkillId})
+	return digest(string(data))
+}
+
+// ReviewWork 仅在首次通过且事务提交后返回需要通知粉丝的作品。
+func ReviewWork(id, review int, remark, token string) (*Work, error) {
+	var first *Work
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var w Work
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(&w).Error; err != nil {
+			return wrapNotFound(err)
+		}
+		if w.Status != WorkStatusPendingReview || w.ReviewStatus != WorkReviewPending || token != w.SubmissionToken() {
+			return ErrWorkReviewChanged
+		}
+		now := common.GetTimestamp()
+		fields := map[string]any{"review_status": review, "remark": remark, "updated_at": now}
+		switch review {
+		case WorkReviewApproved:
+			if !w.PlaybackPublishable() || w.PlaybackVideoURL() == "" {
+				return ErrPlaybackPending
+			}
+			if w.NeedsPublishConsent() {
+				return ErrWorkPublishConsent
+			}
+			if w.PublishedAt == 0 {
+				first = &w
+			}
+			w.Status, w.ReviewStatus, w.PublishedAt = WorkStatusPublished, review, now
+			fields["status"], fields["published_at"] = w.Status, now
+		case WorkReviewRejected:
+			fields["status"], fields["featured"] = WorkStatusRejected, 0
+		default:
+			return ErrWorkReviewChanged
+		}
+		return updateOne(tx.Model(&Work{}).Where("id = ?", id), fields)
+	})
+	if err != nil {
+		return nil, err
 	}
-	if review == WorkReviewRejected {
-		fields["status"] = WorkStatusRejected
-		fields["featured"] = 0
-	} else if review == WorkReviewApproved {
-		return adminPublishWork(id, fields, true)
-	}
-	return updateOne(DB.Model(&Work{}).Where("id = ?", id), fields)
+	return first, nil
 }
 
 // DeleteUserWork 软删除作品。

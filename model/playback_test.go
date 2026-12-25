@@ -90,13 +90,13 @@ func TestPlaybackProfileUpgrade(t *testing.T) {
 	}
 }
 
-func TestPlaybackLeaseAndPublication(t *testing.T) {
+func TestPlaybackLeaseAndReviewSubmission(t *testing.T) {
 	m := mockMediaDB(t)
 	job := &PlaybackJob{PlaybackKey: "v", Lease: 4, Status: PlaybackReady, PreviewUrl: "preview.mp4", HLSUrl: "master.m3u8", UserId: 2, AssetId: 7}
 	m.ExpectBegin()
 	m.ExpectExec("UPDATE .playback_job. SET .*WHERE playback_key = .* AND status = .* AND lease = ").WillReturnResult(sqlmock.NewResult(0, 0))
 	m.ExpectRollback()
-	if works, err := SavePlayback(job); !errors.Is(err, ErrNotFound) || len(works) > 0 {
+	if err := SavePlayback(job); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("stale lease: %v", err)
 	}
 	m.ExpectBegin()
@@ -107,14 +107,14 @@ func TestPlaybackLeaseAndPublication(t *testing.T) {
 			AddRow(10, 7, WorkStatusUnlisted, PlaybackProcessing, WorkReviewPending).
 			AddRow(11, 4, WorkStatusRejected, PlaybackProcessing, WorkReviewRejected).
 			AddRow(12, 6, WorkStatusDraft, PlaybackProcessing, WorkReviewRejected))
-	m.ExpectExec("UPDATE .work. SET .*published_at.*status.*").WillReturnResult(sqlmock.NewResult(0, 1))
+	m.ExpectExec("UPDATE .work. SET .hls_url.=.,.playback_status.=.,.preview_url.=.,.status.=.,.updated_at.=. WHERE .*").
+		WithArgs(job.HLSUrl, PlaybackReady, job.PreviewUrl, WorkStatusPendingReview, sqlmock.AnyArg(), 9).WillReturnResult(sqlmock.NewResult(0, 1))
 	for i := 0; i < 3; i++ {
 		m.ExpectExec("UPDATE .work. SET .hls_url.=.,.playback_status.=.,.preview_url.=.,.updated_at.=. WHERE .*").WillReturnResult(sqlmock.NewResult(0, 1))
 	}
 	m.ExpectCommit()
-	works, err := SavePlayback(job)
-	if err != nil || len(works) != 1 || works[0].Id != 9 || works[0].PublishedAt == 0 || works[0].Status != WorkStatusPublished {
-		t.Fatalf("wrong publication: %v %v", works, err)
+	if err := SavePlayback(job); err != nil {
+		t.Fatal(err)
 	}
 	if err := m.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
@@ -125,7 +125,7 @@ func TestPlaybackFirstPublishAndReuse(t *testing.T) {
 	for _, status := range []string{PlaybackQueued, PlaybackProcessing, PlaybackFailed, PlaybackReady} {
 		m := mockMediaDB(t)
 		j := PlaybackJob{PlaybackKey: "key", UserId: 7, AssetId: 8, SourceUrl: "source", Status: PlaybackQueued}
-		w := Work{VideoUrl: "source", UserId: 7, AssetId: 8, Status: WorkStatusPublished, PublishedAt: 150}
+		w := Work{VideoUrl: "source", UserId: 7, AssetId: 8, Status: WorkStatusPendingReview}
 		m.ExpectBegin()
 		m.ExpectExec("INSERT INTO .playback_job. .*ON DUPLICATE KEY UPDATE.*").WillReturnResult(sqlmock.NewResult(0, 1))
 		m.ExpectCommit()
@@ -133,7 +133,7 @@ func TestPlaybackFirstPublishAndReuse(t *testing.T) {
 		if err := BindPlayback(DB, &w, &j); err != nil {
 			t.Fatal(err)
 		}
-		if w.PlaybackStatus != status || (w.Status == WorkStatusPublished) != (status == PlaybackReady) || (w.PublishedAt == 0) != (status != PlaybackReady) ||
+		if w.PlaybackStatus != status || (w.Status == WorkStatusPendingReview) != (status == PlaybackReady) || w.PublishedAt != 0 ||
 			(w.HLSUrl == "master") != (status == PlaybackReady) {
 			t.Fatalf("incorrect visibility: %+v", w)
 		}

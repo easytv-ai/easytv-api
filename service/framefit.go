@@ -105,6 +105,10 @@ func FitFirstFrame(userId int, img *model.Asset, w, h int) (*model.Asset, error)
 	if w <= 0 || h <= 0 {
 		return nil, errors.New("目标尺寸无效")
 	}
+	// 画布已在浏览器按模型规格裁好时，无需再下载或调用媒体工具。
+	if img.Width == w && img.Height == h {
+		return img, nil
+	}
 	if DefaultStorage == nil {
 		return nil, errors.New("存储未配置")
 	}
@@ -168,13 +172,7 @@ func probeImageSize(ctx context.Context, path string) (int, int) {
 	return w, h
 }
 
-// FitTaskFirstFrame 按模型能力适配任务的首帧素材，返回改写后的 inputs JSON。
-// 只在 price.FrameMatch=1 且任务带 first_frame / image 素材时动手；
-// 推不出目标尺寸、或适配失败时原样返回，让网关自己判断（失败照样全额退分）。
-func FitTaskFirstFrame(userId int, price *model.ModelPrice, inputsJSON, paramsJSON string) string {
-	if price == nil || price.FrameMatch != 1 || strings.TrimSpace(inputsJSON) == "" {
-		return inputsJSON
-	}
+func frameTargetSize(paramsJSON string) (int, int) {
 	var params struct {
 		Ratio       string `json:"ratio"`
 		AspectRatio string `json:"aspect_ratio"`
@@ -187,7 +185,17 @@ func FitTaskFirstFrame(userId int, price *model.ModelPrice, inputsJSON, paramsJS
 	if ratio == "" {
 		ratio = params.Ratio
 	}
-	w, h := TargetVideoSize(ratio, params.Resolution, params.Size)
+	return TargetVideoSize(ratio, params.Resolution, params.Size)
+}
+
+// FitTaskFirstFrame 按模型能力适配任务的首帧素材，返回改写后的 inputs JSON。
+// 只在 price.FrameMatch=1 且任务带 first_frame / image 素材时动手；
+// 推不出目标尺寸、或适配失败时原样返回，让网关自己判断（失败照样全额退分）。
+func FitTaskFirstFrame(userId int, price *model.ModelPrice, inputsJSON, paramsJSON string) string {
+	if price == nil || price.FrameMatch != 1 || strings.TrimSpace(inputsJSON) == "" {
+		return inputsJSON
+	}
+	w, h := frameTargetSize(paramsJSON)
 	if w == 0 || h == 0 {
 		return inputsJSON
 	}

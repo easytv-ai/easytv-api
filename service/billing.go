@@ -851,17 +851,20 @@ func CheckModelResolution(price *model.ModelPrice, paramsJSON string) error {
 	if price == nil {
 		return nil
 	}
-	allowed := price.AllowedResolutions()
-	if allowed == nil {
-		return nil
-	}
 	var params map[string]any
 	_ = json.Unmarshal([]byte(paramsJSON), &params)
 	res, _ := params["resolution"].(string)
-	if strings.TrimSpace(res) == "" || price.ResolutionAllowed(res) {
+	if strings.TrimSpace(res) == "" {
 		return nil
 	}
-	return fmt.Errorf("%s 只支持 %s，当前请求 %s", price.Model, strings.Join(allowed, " / "), res)
+	if price.Type == model.TaskTypeVideo {
+		_, err := currentVideoOptions(price).billResolution(price.Model, res, "")
+		return err
+	}
+	if price.ResolutionAllowed(res) {
+		return nil
+	}
+	return fmt.Errorf("%s 只支持 %s，当前请求 %s", price.Model, strings.Join(price.AllowedResolutions(), " / "), res)
 }
 
 // CheckModelParams 提交前的参数能力校验（时长 + 分辨率）。

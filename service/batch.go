@@ -118,10 +118,15 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 			}
 		}
 		for i := range it.Depends {
-			if it.Depends[i].From != "" && it.Depends[i].From != model.BatchDependFromLastFrame {
+			d := it.Depends[i]
+			if d.From == model.BatchDependBrowserFrame {
+				if req.Remake != nil || it.Type != model.TaskTypeVideo || d.Role != "first_frame" {
+					return nil, fmt.Errorf("节点 %s 的首帧依赖无效", it.NodeId)
+				}
+			} else if d.From != "" && d.From != model.BatchDependFromLastFrame {
 				return nil, fmt.Errorf("节点 %s 的依赖来源无效", it.NodeId)
 			}
-			// 末帧由 worker 抽，不接受客户端预先填好的图片，避免跳过抽帧
+			// 等上游就绪后再校验首帧，不接受请求里预填的图片。
 			it.Depends[i].AssetId = 0
 		}
 		for _, dep := range it.Depends {
@@ -151,6 +156,13 @@ func CreateBatch(userId, teamId int, cv *model.Canvas, req BatchRequest) (*model
 				return nil, fmt.Errorf("节点 %s：%w", it.NodeId, err)
 			}
 			params = task.Params
+			if req.Remake == nil && it.Layer == "video" && price.FrameMatch == 1 {
+				for i, dep := range it.Depends {
+					if dep.From == "" && dep.Role == "first_frame" {
+						it.Depends[i].From = model.BatchDependBrowserFrame
+					}
+				}
+			}
 			if err := CheckModelParams(price, params); err != nil {
 				return nil, fmt.Errorf("节点 %s：%w", it.NodeId, err)
 			}
@@ -238,6 +250,7 @@ func BatchView(b *model.GenerationBatch) *model.GenerationBatch {
 	for _, it := range items {
 		it.FrameAssetId = it.SettledFrameAssetId()
 	}
+	fillBrowserFrameRequests(b, items)
 	b.Items = items
 	return b
 }
@@ -629,7 +642,7 @@ func batchSources(it *model.GenerationBatchItem) ([]BatchInput, []model.BatchDep
 		return nil, nil, errors.New("批次输入依赖格式异常，请重新选择素材")
 	}
 	for _, d := range depends {
-		if d.NodeId == "" || (d.From != "" && d.From != model.BatchDependFromLastFrame) {
+		if d.NodeId == "" || (d.From != "" && d.From != model.BatchDependFromLastFrame && d.From != model.BatchDependBrowserFrame) {
 			return nil, nil, errors.New("批次输入依赖无效，请重新选择素材")
 		}
 	}
@@ -650,7 +663,7 @@ func batchInputs(b *model.GenerationBatch, it *model.GenerationBatchItem, byNode
 	for _, d := range depends {
 		assetId := 0
 		role := d.Role
-		if d.From == model.BatchDependFromLastFrame {
+		if d.From == model.BatchDependFromLastFrame || d.From == model.BatchDependBrowserFrame {
 			// 末帧还没抽出来就先别提交；抽到的是图片资产，不是上游视频本身
 			if d.AssetId <= 0 {
 				return nil, false, nil

@@ -44,6 +44,8 @@ func respondModelError(c *gin.Context, err error, fallback string) {
 		common.ApiErrorData(c, model.ErrAssetProtected.Error(), gin.H{"reason": "asset_protected"})
 	case errors.Is(err, model.ErrAssetInTrash):
 		common.ApiErrorData(c, model.ErrAssetInTrash.Error(), gin.H{"reason": "asset_in_trash"})
+	case errors.Is(err, model.ErrWorkReviewChanged), errors.Is(err, model.ErrPlaybackPending):
+		common.ApiErrorMsg(c, err.Error())
 	case errors.Is(err, model.ErrWorkPublishConsent):
 		common.ApiErrorData(c, err.Error(), gin.H{"reason": "work_publish_consent"})
 	case errors.Is(err, model.ErrPublishedCanvas):

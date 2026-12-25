@@ -62,6 +62,7 @@ type ModelPrice struct {
 	Unit                string `json:"unit" gorm:"type:varchar(20);default:'call';comment:second/image/call"`
 	PointsPerUnit       int    `json:"points_per_unit" gorm:"default:0;comment:标准价"`
 	AutoPrice           *bool  `json:"auto_price" gorm:"comment:标准价跟随网关，NULL 表示旧价待比对"`
+	AutoParams          bool   `json:"auto_params" gorm:"not null;default:false;comment:自动同步网关模型参数"`
 	MemberPointsPerUnit int    `json:"member_points_per_unit" gorm:"default:0;comment:会员价，0 同标准价"`
 	PromoPointsPerUnit  int    `json:"promo_points_per_unit" gorm:"default:0;comment:促销价（T18），0 无促销；有效期内取 min(标准价/会员价, 促销价)"`
 	PromoLabel          string `json:"promo_label" gorm:"type:varchar(20);default:'';comment:促销标签，如「首发 5 折」"`
@@ -623,6 +624,16 @@ func UpdateGatewayPriceFields(previous *ModelPrice, fields map[string]any) error
 	return updateOne(query, fields)
 }
 
+// UpdateGatewayParams 只写回发起查询时看到的那一版参数，避免旧响应覆盖手改、关停或新倍率。
+func UpdateGatewayParams(p *ModelPrice, fields map[string]any) error {
+	query := DB.Model(&ModelPrice{}).
+		Where("id = ? AND model = ? AND type = ? AND auto_params = ?", p.Id, p.Model, p.Type, p.AutoParams).
+		Where("COALESCE(durations, '') = ? AND COALESCE(resolutions, '') = ?", p.Durations, p.Resolutions).
+		Where("COALESCE(abilities, '') = ? AND COALESCE(price_factors, '') = ?", p.Abilities, p.PriceFactors)
+	fields["updated_at"] = common.GetTimestamp()
+	return updateOne(query, fields)
+}
+
 func DeleteModelPrice(id int) error {
 	return deleteOne(DB.Where("id = ?", id), &ModelPrice{})
 }
@@ -697,6 +708,25 @@ func EnableAllAutoPrices() (int64, error) {
 	res := modelsWithoutAutoPrice().Updates(map[string]any{
 		"auto_price": true,
 		"updated_at": common.GetTimestamp(),
+	})
+	return res.RowsAffected, res.Error
+}
+
+func AutoParamModels() (list []*ModelPrice, err error) {
+	err = DB.Where("auto_params = ?", true).Order("id").Find(&list).Error
+	return list, err
+}
+
+func CountModelsWithoutAutoParams() (int64, error) {
+	var count int64
+	err := DB.Model(&ModelPrice{}).Where("auto_params = ?", false).Count(&count).Error
+	return count, err
+}
+
+func EnableAllAutoParams() (int64, error) {
+	res := DB.Model(&ModelPrice{}).Where("auto_params = ?", false).Updates(map[string]any{
+		"auto_params": true,
+		"updated_at":  common.GetTimestamp(),
 	})
 	return res.RowsAffected, res.Error
 }

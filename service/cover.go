@@ -47,6 +47,10 @@ func CoverCapabilities() CoverCapability {
 
 // GenerateVideoCover 从视频抽一帧存为 JPG，返回封面地址。抽不到（相对地址、无可用手段）返回空串且不报错。
 func GenerateVideoCover(videoUrl, videoKey string) (string, error) {
+	return generateVideoCover(videoUrl, videoKey, true)
+}
+
+func generateVideoCover(videoUrl, videoKey string, localFallback bool) (string, error) {
 	if DefaultStorage == nil {
 		return "", errors.New("存储未初始化")
 	}
@@ -65,7 +69,7 @@ func GenerateVideoCover(videoUrl, videoKey string) (string, error) {
 	} else if strings.HasPrefix(videoUrl, "http") {
 		data = snapshotViaOSS(videoUrl)
 	}
-	if len(data) == 0 {
+	if len(data) == 0 && localFallback {
 		// ffmpeg 输入：本地存储的文件优先，其次公网地址；相对地址（前端静态文件）没法处理
 		input := ""
 		if strings.HasPrefix(videoUrl, "http") {
@@ -126,7 +130,9 @@ func EnsureAssetCover(asset *model.Asset) string {
 	if asset.CoverUrl != "" {
 		return asset.CoverUrl
 	}
-	cover, err := GenerateVideoCover(asset.Url, asset.StorageKey)
+	// 画布和工作室优先复用存储端已有的截帧能力；没有封面时由播放器显示首帧。
+	localFallback := asset.NodeCanvasId == 0 && asset.Source != model.AssetSourceCompose && asset.Source != model.AssetSourceMedia
+	cover, err := generateVideoCover(asset.Url, asset.StorageKey, localFallback)
 	if err != nil {
 		common.SysError(fmt.Sprintf("cover: asset #%d snapshot failed: %v", asset.Id, err))
 		return ""

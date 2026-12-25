@@ -18,6 +18,18 @@ func TestModelPriceAutoPricePayload(t *testing.T) {
 	}
 }
 
+func TestModelPriceAutoParamsPayload(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		fields, msg := (&modelPricePayload{AutoParams: &enabled}).fields()
+		if msg != "" || len(fields) != 1 || fields["auto_params"] != enabled {
+			t.Fatal(fields, msg)
+		}
+	}
+	if fields, _ := (&modelPricePayload{AutoPrice: new(true)}).fields(); fields["auto_params"] != nil {
+		t.Fatal(fields)
+	}
+}
+
 func TestPriceFactorPayload(t *testing.T) {
 	if f, msg := (&modelPricePayload{}).fields(); msg != "" || f["price_factors"] != nil {
 		t.Fatal("omitting factors should preserve pricing")

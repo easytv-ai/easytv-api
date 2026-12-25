@@ -27,8 +27,8 @@ func TestFeaturePublishedWorkKeepsReservedOrder(t *testing.T) {
 		if state == "new" {
 			m.ExpectQuery("SELECT COALESCE.*MAX.*sort_order.*FROM .work. WHERE featured = . AND .work...deleted_at. IS NULL").
 				WithArgs(1).WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(11))
-			m.ExpectExec("UPDATE .work. SET .featured.=.,.sort_order.=.,.updated_at.=. WHERE").
-				WithArgs(1, 12, sqlmock.AnyArg(), 9).WillReturnResult(sqlmock.NewResult(0, 1))
+			m.ExpectExec("UPDATE .work. SET .featured.=.,.recommend_blocked.=.,.sort_order.=.,.updated_at.=. WHERE").
+				WithArgs(1, false, 12, sqlmock.AnyArg(), 9).WillReturnResult(sqlmock.NewResult(0, 1))
 		}
 		if state == "unlisted" {
 			m.ExpectRollback()
@@ -55,12 +55,12 @@ func TestLegacyProcessRequiresRepublishConsent(t *testing.T) {
 		allowed  bool
 	}{
 		{model.WorkStatusUnlisted, false, 0, false},
-		{model.WorkStatusRejected, true, 0, false},
-		{model.WorkStatusRejected, true, 13, true},
+		{model.WorkStatusPendingReview, true, 0, false},
+		{model.WorkStatusPendingReview, true, 13, true},
 		{model.WorkStatusUnlisted, false, 13, true},
 	} {
 		m.ExpectBegin()
-		m.ExpectQuery("SELECT .* FROM .work. .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id", "status", "snapshot_id", "show_process", "canvas_id"}).AddRow(8, test.status, test.snapshot, true, 7))
+		m.ExpectQuery("SELECT .* FROM .work. .*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id", "status", "snapshot_id", "show_process", "canvas_id", "video_url"}).AddRow(8, test.status, test.snapshot, true, 7, "video"))
 		if test.allowed {
 			m.ExpectExec("UPDATE .work. SET .*status.*").WillReturnResult(sqlmock.NewResult(0, 1))
 			m.ExpectCommit()
@@ -69,7 +69,8 @@ func TestLegacyProcessRequiresRepublishConsent(t *testing.T) {
 		}
 		var err error
 		if test.review {
-			err = model.ReviewWork(8, model.WorkReviewApproved, "")
+			pending := model.Work{Id: 8, SnapshotId: test.snapshot, ShowProcess: true, VideoUrl: "video"}
+			_, err = model.ReviewWork(8, model.WorkReviewApproved, "", pending.SubmissionToken())
 		} else {
 			err = model.SetWorkStatus(8, model.WorkStatusPublished, "")
 		}

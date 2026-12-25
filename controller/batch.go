@@ -70,6 +70,16 @@ func BatchAction(c *gin.Context) {
 		return
 	}
 	switch c.Param("action") {
+	case "browser-frame":
+		var body service.BrowserFrameResult
+		if common.DecodeJson(c.Request.Body, &body) != nil {
+			common.ApiErrorMsg(c, "无效的首帧参数")
+			return
+		}
+		if _, ok := writableCanvas(c, userId, b.CanvasId); !ok {
+			return
+		}
+		err = service.AcceptBrowserFrame(b, body)
 	case "pause":
 		err = service.PauseBatch(b)
 	case "resume":

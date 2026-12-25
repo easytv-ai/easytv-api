@@ -200,6 +200,9 @@ func GetGenerationModels(c *gin.Context) {
 		}
 		if p != nil {
 			item["abilities"] = p.EffectiveAbilities()
+			if m.Type == model.TaskTypeVideo {
+				item["frame_match"] = p.FrameMatch
+			}
 			applyModelOptions(item, p, facts)
 			if p.Factors != nil {
 				item["price_factors"] = p.Factors

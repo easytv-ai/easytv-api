@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"easytv-api/common"
+	"easytv-api/model"
 )
 
 // EasyAPI 大模型网关配置（DB setting 表，PascalCase 键，管理端 /admin/gateway/config 可热更新）。
@@ -15,7 +16,8 @@ const (
 	// EasyAPIGatewayKey 网关令牌（必填，缺失不注册 provider）。
 	EasyAPIGatewayKey = "EasyAPIGatewayKey"
 	// EasyAPIGatewayEnabled 显式开关："false"/"0" 关闭；缺省且有 Key 即开启。
-	EasyAPIGatewayEnabled = "EasyAPIGatewayEnabled"
+	EasyAPIGatewayEnabled   = "EasyAPIGatewayEnabled"
+	KeyGatewaySyncIntervals = "GatewaySyncIntervals"
 	// UploadBaseUrl 上传文件对外前缀（图生视频素材需公网可访问）；为空表示由本服务 /upload/ 提供。
 	UploadBaseUrl = "UploadBaseUrl"
 
@@ -46,6 +48,24 @@ const (
 	EasyAIPricingVideoTokensPerSecond = "EasyAIPricingVideoTokensPerSecond" // 默认 12750（按 seedance-2.0 / fast 实际每秒价格反推：倍率 × 0.0255 美元/秒）
 	EasyAIPricingAudioOutputTokens    = "EasyAIPricingAudioOutputTokens"    // 默认 1000（约 200 字中文对应 1000 音频 token）
 )
+
+// GatewaySyncIntervals 两项间隔作为同一条设置保存，避免只更新其中一项。
+type GatewaySyncIntervals struct {
+	PriceMinutes  int `json:"price_minutes"`
+	ParamsMinutes int `json:"params_minutes"`
+}
+
+func (s GatewaySyncIntervals) Valid() bool {
+	return s.PriceMinutes >= 1 && s.PriceMinutes <= 1440 && s.ParamsMinutes >= 1 && s.ParamsMinutes <= 1440
+}
+
+func GetGatewaySyncIntervals() GatewaySyncIntervals {
+	var intervals GatewaySyncIntervals
+	if raw, ok := model.CachedSetting(KeyGatewaySyncIntervals); ok && common.UnmarshalJsonStr(raw, &intervals) == nil && intervals.Valid() {
+		return intervals
+	}
+	return GatewaySyncIntervals{PriceMinutes: 5, ParamsMinutes: 60}
+}
 
 // PricingEstimate 按量模型折算用的假设用量。
 type PricingEstimate struct {

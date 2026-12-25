@@ -361,9 +361,16 @@ func AdminGetWorks(c *gin.Context) {
 		featured := queryInt(c, "featured", 0)
 		filter.Featured = &featured
 	}
+	if raw := c.Query("recommend_blocked"); raw == "0" || raw == "1" {
+		blocked := raw == "1"
+		filter.RecommendBlocked = &blocked
+	}
 	if raw := strings.TrimSpace(c.Query("review_status")); raw != "" {
-		review := queryInt(c, "review_status", 0)
-		filter.ReviewStatus = &review
+		filter.ReviewOnly = true
+		if raw != "all" {
+			review := queryInt(c, "review_status", 0)
+			filter.ReviewStatus = &review
+		}
 	}
 	if category := strings.TrimSpace(c.Query("category")); category != "" {
 		filter.Category = category
@@ -372,6 +379,14 @@ func AdminGetWorks(c *gin.Context) {
 	if err != nil {
 		respondModelError(c, err, "查询失败")
 		return
+	}
+	for _, w := range list {
+		if w.Status == model.WorkStatusPendingReview {
+			w.ReviewToken = w.SubmissionToken()
+		}
+	}
+	if filter.RecommendBlocked != nil {
+		model.AttachRecommendations(list)
 	}
 	pagedResponse(c, list, total)
 }
@@ -384,14 +399,15 @@ func AdminUpdateWork(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Title       *string `json:"title"`
-		Description *string `json:"description"`
-		Category    *string `json:"category"`
-		CoverUrl    *string `json:"cover_url"`
-		AssetId     *int    `json:"asset_id"`
-		VideoUrl    *string `json:"video_url"`
-		Featured    *int    `json:"featured"`
-		SortOrder   *int    `json:"sort_order"`
+		Title            *string `json:"title"`
+		Description      *string `json:"description"`
+		Category         *string `json:"category"`
+		CoverUrl         *string `json:"cover_url"`
+		AssetId          *int    `json:"asset_id"`
+		VideoUrl         *string `json:"video_url"`
+		Featured         *int    `json:"featured"`
+		RecommendBlocked *bool   `json:"recommend_blocked"`
+		SortOrder        *int    `json:"sort_order"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -439,6 +455,19 @@ func AdminUpdateWork(c *gin.Context) {
 	if req.SortOrder != nil {
 		fields["sort_order"] = *req.SortOrder
 	}
+	if req.RecommendBlocked != nil {
+		fields["recommend_blocked"] = *req.RecommendBlocked
+		if *req.RecommendBlocked {
+			fields["featured"] = 0
+		}
+	}
+	if req.Featured != nil && *req.Featured == 1 && len(fields) > 1 {
+		if req.RecommendBlocked != nil && *req.RecommendBlocked {
+			common.ApiErrorMsg(c, "不能同时精选和停止推荐")
+			return
+		}
+		fields["recommend_blocked"] = false
+	}
 	if len(fields) == 0 {
 		common.ApiErrorMsg(c, "没有需要更新的字段")
 		return
@@ -453,10 +482,11 @@ func AdminUpdateWork(c *gin.Context) {
 		respondModelError(c, err, "更新失败")
 		return
 	}
+	model.InvalidateWorkFeed()
 	common.ApiSuccess(c, nil)
 }
 
-// AdminReviewWork 发布审核（PUT /admin/work/:id/review）：{ status: 1 通过 | 2 驳回, remark? }。
+// AdminReviewWork 发布审核（PUT /admin/work/:id/review）：{ status: 1 通过 | 2 驳回, review_token, remark? }。
 func AdminReviewWork(c *gin.Context) {
 	id := paramInt(c, "id")
 	if id == 0 {
@@ -464,8 +494,9 @@ func AdminReviewWork(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Status int    `json:"status"`
-		Remark string `json:"remark"`
+		ReviewToken string `json:"review_token"`
+		Status      int    `json:"status"`
+		Remark      string `json:"remark"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		common.ApiErrorMsg(c, "无效的参数")
@@ -475,11 +506,16 @@ func AdminReviewWork(c *gin.Context) {
 		common.ApiErrorMsg(c, "无效的审核结果")
 		return
 	}
-	if err := model.ReviewWork(id, req.Status, trimLimit(req.Remark, 255)); err != nil {
+	first, err := model.ReviewWork(id, req.Status, trimLimit(req.Remark, 255), req.ReviewToken)
+	if err != nil {
 		respondModelError(c, err, "审核失败")
 		return
 	}
+	model.InvalidateWorkFeed()
 	common.SysLog(fmt.Sprintf("admin %d review work %d result=%d", c.GetInt("id"), id, req.Status))
+	if first != nil {
+		NotifyWorkPublished(first)
+	}
 	if req.Status == model.WorkReviewRejected {
 		notifyWorkOwner(id, model.WorkStatusRejected, req.Remark)
 	}
@@ -528,6 +564,7 @@ func AdminSetWorkReportStatus(c *gin.Context) {
 	}
 	common.SysLog(fmt.Sprintf("admin %d handle report %d result=%d", c.GetInt("id"), id, req.Status))
 	if req.Status == model.ReportStatusUpheld {
+		model.InvalidateWorkFeed()
 		if r, err := model.GetWorkReportById(id); err == nil {
 			if r.TargetType == model.ReportTargetComment {
 				if cm, err := model.GetWorkCommentById(r.CommentId); err == nil {
@@ -564,6 +601,7 @@ func AdminSetWorkStatus(c *gin.Context) {
 		respondModelError(c, err, "更新失败")
 		return
 	}
+	model.InvalidateWorkFeed()
 	common.SysLog(fmt.Sprintf("admin %d set work %d status=%d", c.GetInt("id"), id, req.Status))
 	if req.Status == model.WorkStatusUnlisted || req.Status == model.WorkStatusRejected {
 		notifyWorkOwner(id, req.Status, req.Remark)
@@ -582,6 +620,7 @@ func AdminDeleteWork(c *gin.Context) {
 		respondModelError(c, err, "删除失败")
 		return
 	}
+	model.InvalidateWorkFeed()
 	common.ApiSuccess(c, nil)
 }
 

@@ -375,6 +375,7 @@ func AdminImportGatewayModels(c *gin.Context) {
 			Unit:                unit,
 			PointsPerUnit:       points,
 			AutoPrice:           new(true),
+			AutoParams:          true,
 			MemberPointsPerUnit: member,
 			Resolutions:         model.NormalizeResolutions(m.Resolutions),
 			PriceFactors:        factors,

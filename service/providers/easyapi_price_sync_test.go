@@ -122,6 +122,85 @@ func TestRefreshGatewayPrices(t *testing.T) {
 	}
 }
 
+func TestSyncGatewayVideoOptions(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+	db, err := gorm.Open(mysql.New(mysql.Config{Conn: sqlDB, SkipInitializeWithVersion: true}), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer model.SwapDBForTest(model.DB)
+	model.SwapDBForTest(db)
+	params := map[string]string{
+		"video-a": `{"duration":{"enum":[-1,45,5,5]},"resolution":{"enum":["1080p","720P","4K"]}}`,
+		"video-b": `{"duration":{"min":2,"max":30}}`,
+		"video-c": `{"resolution":{"enum":["720P","8K"]}}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("model_name")
+		fmt.Fprintf(w, `{"success":true,"data":{"model_name":%q,"params":{"video":{"properties":%s}}}}`, name, params[name])
+	}))
+	defer srv.Close()
+	for k, v := range map[string]string{
+		setting.EasyAPIGatewayEnabled: "true", setting.EasyAPIGatewayKey: "test",
+		setting.EasyAPIGatewayPricingBaseUrl: srv.URL, setting.EasyAPIGatewayPricingPath: "/pricing",
+	} {
+		model.SetSettingCache(k, v)
+		t.Cleanup(func() { model.SetSettingCache(k, "") })
+	}
+	t.Cleanup(func() {
+		gatewayDetailCache.mu.Lock()
+		defer gatewayDetailCache.mu.Unlock()
+		for name := range params {
+			delete(gatewayDetailCache.items, name+"|")
+		}
+	})
+	const factors = `{"resolution":{"480P":0.57,"720P":1,"1080P":2,"4K":3.57}}`
+	p := &model.ModelPrice{Id: 42, Model: "video-a", Type: "video", Resolutions: "480P,720P", Durations: "5,10", PriceFactors: factors}
+	gatewayDetailCachePut(p.Model+"|", &GatewayModelDetail{Model: p.Model}, nil)
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE .model_price. SET .durations.=.*,.*resolutions.=.*,.* WHERE .*id = .*").
+		WithArgs("5,45", "720P,1080P,4K", sqlmock.AnyArg(), p.Id, p.Model, p.Type, false, p.Durations, p.Resolutions, "", factors).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	if result := SyncModelPriceFromGateway(p); result.Error != "" || len(result.Changes) != 2 {
+		t.Fatal(result)
+	}
+	// 重复同步、只声明长时长区间、分辨率与计费冲突，三种情况批量同步。
+	mock.ExpectQuery("SELECT .* FROM .model_price.").WillReturnRows(
+		sqlmock.NewRows([]string{"id", "model", "type", "durations", "resolutions", "price_factors"}).
+			AddRow(42, "video-a", "video", "5,45", "720P,1080P,4K", factors).
+			AddRow(43, "video-b", "video", "5,10", "720P", factors).
+			AddRow(44, "video-c", "video", "5,10", "720P", factors))
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE .model_price. SET .durations.=.*,.* WHERE .*id = .*").
+		WithArgs("2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30", sqlmock.AnyArg(), 43,
+			"video-b", "video", false, "5,10", "720P", "", factors).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	results, err := SyncAllModelPricesFromGateway()
+	if err != nil || len(results) != 3 || results[0].Skipped != "已是最新" || results[1].Error != "" ||
+		len(results[1].Changes) != 1 || len(results[2].Notes) == 0 || results[2].Skipped != "分辨率未同步" {
+		t.Fatalf("sync: %+v, %v", results, err)
+	}
+	// 后台任务只读取开启参数同步的模型，写入时再次核对开关和原参数。
+	for _, affected := range []int64{1, 0} {
+		mock.ExpectQuery("SELECT .* FROM .model_price. WHERE auto_params = [?] ORDER BY id").WithArgs(true).WillReturnRows(
+			sqlmock.NewRows([]string{"id", "model", "type", "durations", "resolutions", "price_factors", "auto_params"}).
+				AddRow(42, p.Model, p.Type, p.Durations, p.Resolutions, factors, true))
+		mock.ExpectBegin()
+		mock.ExpectExec("UPDATE .model_price. SET .durations.=.*,.*resolutions.=.*,.* WHERE .*auto_params = .*").
+			WithArgs("5,45", "720P,1080P,4K", sqlmock.AnyArg(), p.Id, p.Model, p.Type, true, p.Durations, p.Resolutions, "", factors).
+			WillReturnResult(sqlmock.NewResult(0, affected))
+		mock.ExpectCommit()
+		RefreshGatewayParams()
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGatewayPriceChangesRejectUnpricedResolution(t *testing.T) {
 	p := &model.ModelPrice{Model: "test", Type: "video", Unit: "second", AutoPrice: new(true), PointsPerUnit: 7, Resolutions: "480P,768P", PriceFactors: `{"resolution":{"480P":1,"768P":1.5}}`}
 	if ResolutionsPriced(p, "768P,2K") || !ResolutionsPriced(p, "480p,768P") {

@@ -992,8 +992,19 @@ func extOf(url, def string) string {
 	return def
 }
 
-// createTimelineComposeJob 按时间线建合成任务。
-func createTimelineComposeJob(userId, teamId int, cv *model.Canvas, req ComposeRequest) (*model.ComposeJob, error) {
+// TimelineInputs 只校验素材、解析配音与字幕，不创建合成任务，也不读取媒体文件。
+type TimelineInputs struct {
+	Clips        []model.ComposeClip `json:"clips"`
+	BgmURL       string              `json:"bgm_url"`
+	SubtitleText string              `json:"subtitle_text"`
+	Watermark    bool                `json:"watermark"`
+	Timeline     model.Timeline      `json:"timeline"`
+}
+
+func ResolveTimelineInputs(userId, teamId int, cv *model.Canvas, req ComposeRequest) (*TimelineInputs, error) {
+	if req.Timeline == nil {
+		return nil, errors.New("缺少时间线")
+	}
 	tl := *req.Timeline
 	tl.Normalize()
 	tl.Lang = NormalizeLang(tl.Lang)
@@ -1001,11 +1012,13 @@ func createTimelineComposeJob(userId, teamId int, cv *model.Canvas, req ComposeR
 	if err != nil {
 		return nil, err
 	}
+	bgm := ""
 	if tl.BgmAssetId > 0 {
 		a, err := ResolveOwnedAsset(userId, teamId, tl.BgmAssetId)
 		if err != nil || a.Type != model.AssetTypeAudio || !isFetchableUrl(a.Url) {
 			return nil, errors.New("BGM 需要是你资产库里的音频")
 		}
+		bgm = a.Url
 	}
 	if err := applyVoiceChoice(clips, tl.Voice, tl.Lang); err != nil {
 		return nil, err
@@ -1019,24 +1032,36 @@ func createTimelineComposeJob(userId, teamId int, cv *model.Canvas, req ComposeR
 		}
 		subtitleText = srt
 	}
+	return &TimelineInputs{
+		Clips: clips, Timeline: tl, BgmURL: bgm, SubtitleText: truncate(subtitleText, 20000),
+		Watermark: setting.GetGrowthConfig().ComposeWatermark && !IsMemberForPricing(userId, teamId),
+	}, nil
+}
+
+// createTimelineComposeJob 按时间线建合成任务。
+func createTimelineComposeJob(userId, teamId int, cv *model.Canvas, req ComposeRequest) (*model.ComposeJob, error) {
+	inputs, err := ResolveTimelineInputs(userId, teamId, cv, req)
+	if err != nil {
+		return nil, err
+	}
+	tl := inputs.Timeline
 	screenplayId := req.ScreenplayId
 	if sp, err := model.GetScreenplayByCanvas(userId, cv.Id); err == nil && screenplayId == 0 {
 		screenplayId = sp.Id
 	}
-	watermark := setting.GetGrowthConfig().ComposeWatermark && !IsMemberForPricing(userId, teamId)
-	b, _ := json.Marshal(clips)
+	b, _ := json.Marshal(inputs.Clips)
 	job := &model.ComposeJob{
 		UserId: userId, TeamId: teamId, CanvasId: cv.Id, ScreenplayId: screenplayId, Clips: string(b),
 		Subtitles: tl.Subtitles, BgmAssetId: tl.BgmAssetId, BgmVolume: tl.BgmVolume, Aspect: tl.Aspect, Resolution: tl.Resolution,
-		Watermark: watermark, Lang: tl.Lang, Status: model.ComposeStatusQueued, Preview: req.Preview, Package: req.Package && !req.Preview,
-		SubtitleText: truncate(subtitleText, 20000),
+		Watermark: inputs.Watermark, Lang: tl.Lang, Status: model.ComposeStatusQueued, Preview: req.Preview, Package: req.Package && !req.Preview,
+		SubtitleText: inputs.SubtitleText,
 		WorkerTag:    common.WorkerTag(),
 	}
 	if err := job.Insert(); err != nil {
 		return nil, err
 	}
 	job.FillView()
-	Track(userId, "compose_start", map[string]any{"job_id": job.Id, "canvas_id": cv.Id, "clips": len(clips), "timeline": true, "resolution": tl.Resolution, "subtitle_node": tl.SubtitleNodeId != ""})
+	Track(userId, "compose_start", map[string]any{"job_id": job.Id, "canvas_id": cv.Id, "clips": len(inputs.Clips), "timeline": true, "resolution": tl.Resolution, "subtitle_node": tl.SubtitleNodeId != ""})
 	return job, nil
 }
 

@@ -60,7 +60,7 @@ func DeactivateSelf(c *gin.Context) {
 
 	now := common.GetTimestamp()
 	// 作品下架、分享关闭
-	model.DB.Model(&model.Work{}).Where("user_id = ? AND status = ?", userId, model.WorkStatusPublished).
+	model.DB.Model(&model.Work{}).Where("user_id = ? AND status IN ?", userId, []int{model.WorkStatusPublished, model.WorkStatusPendingReview, model.WorkStatusDraft}).
 		Updates(map[string]any{"status": model.WorkStatusUnlisted, "remark": "账号已注销", "updated_at": now})
 	model.DB.Model(&model.Canvas{}).Where("user_id = ? AND share_enabled = ?", userId, true).
 		Updates(map[string]any{"share_enabled": false, "updated_at": now})

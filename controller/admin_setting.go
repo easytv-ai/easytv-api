@@ -26,7 +26,7 @@ func AdminGetSettings(c *gin.Context) {
 // AdminUpdateSetting 更新单个设置（PUT /admin/setting/:key，body: {"value": "..."}）。
 func AdminUpdateSetting(c *gin.Context) {
 	key := c.Param("key")
-	if key == "" || service.IsVideoConfigKey(key) {
+	if key == "" || key == setting.KeyGatewaySyncIntervals || service.IsVideoConfigKey(key) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}

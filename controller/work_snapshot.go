@@ -46,6 +46,12 @@ func publishWorkWithPlayback(w *model.Work, fields map[string]any, refresh bool,
 	if !create && !refresh && fields["status"] == model.WorkStatusPublished && w.NeedsPublishConsent() && next.NeedsPublishConsent() {
 		return model.ErrWorkPublishConsent
 	}
+	if !create && fields["status"] == model.WorkStatusPublished {
+		if w.Status != model.WorkStatusUnlisted {
+			return model.ErrWorkReviewChanged
+		}
+		fields["status"], fields["review_status"], fields["remark"] = model.WorkStatusPendingReview, model.WorkReviewPending, ""
+	}
 	if !create && !changed && !refresh {
 		// 旧页面重复回传相同权限时不覆盖另一窗口刚撤销的授权。
 		delete(fields, "show_process")
@@ -62,7 +68,8 @@ func publishWorkWithPlayback(w *model.Work, fields map[string]any, refresh bool,
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		now := common.GetTimestamp()
 		if create {
-			next.CreatedAt, next.UpdatedAt, next.PublishedAt = now, now, now
+			next.CreatedAt, next.UpdatedAt = now, now
+			next.Status, next.ReviewStatus, next.PublishedAt = model.WorkStatusPendingReview, model.WorkReviewPending, 0
 			if err := model.BindPlayback(tx, &next, job); err != nil {
 				return err
 			}

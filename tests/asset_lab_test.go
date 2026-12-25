@@ -540,6 +540,13 @@ func testAssetLabHTTP(t *testing.T, matrix bool) {
 	cv := call(u, "POST", "/user/canvas", obj{"name": "验证画布", "project_id": project["id"], "graph": obj{"nodes": []obj{{"id": "n1", "data": obj{"kind": "image", "prompt": "旧内容", "assetId": cover["id"], "content": cover["url"]}}}, "edges": []any{}}}, true)
 	work := call(u, "POST", "/user/work", obj{"title": title, "asset_id": asset["id"], "cover_asset_id": cover["id"], "project_id": project["id"], "canvas_id": cv["id"], "show_process": true, "open_source": 1}, true)
 	path := "/work/" + fmt.Sprint(work["id"])
+	call(nil, "GET", path, nil, false)
+	call(nil, "GET", path+"/process", nil, false)
+	pendingWorks := call(admin, "GET", "/admin/work?review_status=0&keyword="+suffix, nil, true)["items"].([]any)
+	if len(pendingWorks) != 1 || pendingWorks[0].(obj)["id"] != work["id"] {
+		t.Fatal("work missing from manual review queue")
+	}
+	call(admin, "PUT", "/admin"+path+"/review", obj{"status": 1, "review_token": pendingWorks[0].(obj)["review_token"]}, true)
 	before := call(nil, "GET", path+"/process", nil, true)
 	lookup("&source=upload", cover, false)
 	lookup("&source=upload", asset, false)

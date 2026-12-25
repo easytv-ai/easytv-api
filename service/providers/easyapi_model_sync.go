@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"easytv-api/common"
 	"easytv-api/model"
@@ -19,10 +20,7 @@ import (
 
 // ===== 从网关模型详情同步能力字段（API.md 28.3）=====
 //
-// 网关 /pricing/detail 的 params.<分类>.properties 对部分模型（2026-09 只有 Kling 系列）给出了结构化参数：
-// duration 的 enum 或 min/max、resolution 的 enum、输入类型里有没有 video、有没有 generate_audio。
-// 这些正好对应 model_price 上运营手填的 durations / resolutions / abilities。
-// 这里把它们翻译过来；网关没给的字段保持原样，运营手填的值默认不覆盖（force 才覆盖）。
+// 网关 /pricing/detail 提供的时长和分辨率覆盖已有配置，缺失的字段保持原样。
 
 // 时长按 min~max 范围给出时最多同步多少档；更宽的连续范围在运行时解析。
 const gatewaySyncMaxDurationTiers = 16
@@ -480,10 +478,10 @@ type GatewaySyncResult struct {
 }
 
 // SyncModelPriceFromGateway 拉网关详情并写回 durations / resolutions / abilities。
-// force=false 时只填空字段（运营手填的不动），force=true 时网关给了什么就覆盖什么；abilities 永远只增不减。
-func SyncModelPriceFromGateway(p *model.ModelPrice, force bool) GatewaySyncResult {
+// 能力标签只增不减，不改计价倍率。
+func SyncModelPriceFromGateway(p *model.ModelPrice) GatewaySyncResult {
 	res := GatewaySyncResult{Id: p.Id, Model: p.Model, Changes: []string{}}
-	detail, err := FetchGatewayModelDetail(p.Model, "")
+	detail, err := refreshGatewayModelDetail(p.Model)
 	if err != nil {
 		// 当前目录和可用的公开补充目录都未返回详情时跳过。
 		if errors.Is(err, errGatewayNotFound) {
@@ -498,6 +496,13 @@ func SyncModelPriceFromGateway(p *model.ModelPrice, force bool) GatewaySyncResul
 		return res
 	}
 	fields, ok := ParseGatewayParams(detail.Params)
+	if p.Type == model.TaskTypeVideo {
+		if spec := gatewayVideoSpec(p.Model, detail.Params); spec != nil {
+			fields.Durations = spec.DurationOptions()
+			fields.Resolutions = spec.Resolutions
+			ok = ok || len(fields.Durations) > 0 || len(fields.Resolutions) > 0
+		}
+	}
 	if !ok {
 		if p.Type == model.TaskTypeImage && hasImageParams(detail.Params) {
 			res.Skipped = "图片参数已可用，无需写回定价"
@@ -507,31 +512,28 @@ func SyncModelPriceFromGateway(p *model.ModelPrice, force bool) GatewaySyncResul
 		return res
 	}
 	updates := map[string]any{}
-	if p.Type == model.TaskTypeVideo {
-		if spec := gatewayVideoSpec(p.Model, detail.Params); spec != nil && len(spec.Durations) > 0 {
-			fields.Durations = spec.Durations
-		}
-		if tiers := service.PricedResolutions(p); len(tiers) > 0 && strings.TrimSpace(p.Resolutions) == "" {
-			fields.Resolutions = tiers
-		}
-	}
 	if len(fields.Durations) > 0 {
 		parts := make([]string, 0, len(fields.Durations))
 		for _, n := range fields.Durations {
 			parts = append(parts, strconv.Itoa(n))
 		}
 		next := model.NormalizeDurations(strings.Join(parts, ","))
-		// 网关与修复后的时长表一致时，允许普通同步补齐被截断的旧值。
-		if next != "" && next != p.Durations && (force || strings.TrimSpace(p.Durations) == "" || next == p.EffectiveDurationList()) {
+		if next != "" && next != p.Durations {
 			updates["durations"] = next
 			res.Changes = append(res.Changes, fmt.Sprintf("时长 %s → %s", orEmpty(p.Durations), next))
 		}
 	}
 	if len(fields.Resolutions) > 0 {
 		next := model.NormalizeResolutions(strings.Join(fields.Resolutions, ","))
+		if p.Type == model.TaskTypeVideo && next != "" {
+			tiers := strings.Split(next, ",")
+			service.SortVideoResolutions(tiers)
+			next = strings.Join(tiers, ",")
+		}
 		if !ResolutionsPriced(p, next) {
 			res.Notes = append(res.Notes, "网关分辨率与计费档冲突，已保留原分辨率")
-		} else if next != "" && next != p.Resolutions && (force || strings.TrimSpace(p.Resolutions) == "") {
+			res.Skipped = "分辨率未同步"
+		} else if next != "" && next != p.Resolutions {
 			updates["resolutions"] = next
 			res.Changes = append(res.Changes, fmt.Sprintf("分辨率 %s → %s", orEmpty(p.Resolutions), next))
 		}
@@ -557,10 +559,18 @@ func SyncModelPriceFromGateway(p *model.ModelPrice, force bool) GatewaySyncResul
 		res.Notes = append(res.Notes, "比例 "+strings.Join(fields.AspectRatios, ","))
 	}
 	if len(updates) == 0 {
-		res.Skipped = "已是最新"
+		if res.Skipped == "" {
+			res.Skipped = "已是最新"
+		}
 		return res
 	}
-	if err := model.UpdateModelPriceFields(p.Id, updates); err != nil {
+	res.Skipped = ""
+	if err := model.UpdateGatewayParams(p, updates); err != nil {
+		res.Changes = nil
+		if errors.Is(err, model.ErrNotFound) {
+			res.Skipped = "配置已变更，跳过本次写入"
+			return res
+		}
 		res.Error = "写回失败：" + err.Error()
 		return res
 	}
@@ -575,8 +585,32 @@ func orEmpty(s string) string {
 	return s
 }
 
-// SyncAllModelPricesFromGateway 对全部定价行逐个同步（网关侧有缓存，顺序拉即可）。
-func SyncAllModelPricesFromGateway(force bool) ([]GatewaySyncResult, error) {
+var autoParamsMu sync.Mutex
+
+// RefreshGatewayParams 与手动同步使用同一套解析与校验。慢轮次未结束时跳过下一轮。
+func RefreshGatewayParams() {
+	if !setting.IsGatewayEnabled() || !autoParamsMu.TryLock() {
+		return
+	}
+	defer autoParamsMu.Unlock()
+	list, err := model.AutoParamModels()
+	if err != nil {
+		common.SysError("读取自动同步参数的模型失败：" + err.Error())
+		return
+	}
+	for _, p := range list {
+		if !setting.IsGatewayEnabled() {
+			return
+		}
+		result := SyncModelPriceFromGateway(p)
+		if result.Error != "" {
+			common.SysError(fmt.Sprintf("自动同步参数失败 %s：%s", p.Model, result.Error))
+		}
+	}
+}
+
+// SyncAllModelPricesFromGateway 对全部定价行逐个同步。
+func SyncAllModelPricesFromGateway() ([]GatewaySyncResult, error) {
 	list, err := model.GetModelPrices(false)
 	if err != nil {
 		return nil, err
@@ -586,7 +620,7 @@ func SyncAllModelPricesFromGateway(force bool) ([]GatewaySyncResult, error) {
 	}
 	out := make([]GatewaySyncResult, 0, len(list))
 	for _, p := range list {
-		out = append(out, SyncModelPriceFromGateway(p, force))
+		out = append(out, SyncModelPriceFromGateway(p))
 	}
 	return out, nil
 }

@@ -34,7 +34,7 @@ func GetWorkRank(period string, limit int, lang string) []WorkRankRow {
 	}
 	var rows []row
 	likesQuery := DB.Table("work_like").Select("work_like.work_id, COUNT(*) AS likes").
-		Joins("JOIN work ON work.id = work_like.work_id AND work.status = ?", WorkStatusPublished).
+		Joins("JOIN work ON work.id = work_like.work_id AND work.status = ? AND work.deleted_at IS NULL AND work.recommend_blocked = 0 AND COALESCE(work.review_status,0) <> ? AND COALESCE(work.playback_status,'') IN ('','ready')", WorkStatusPublished, WorkReviewRejected).
 		Where("work_like.created_at >= ?", since)
 	likesQuery = scopeWorkLang(likesQuery, "work.lang", lang)
 	likesQuery.Group("work_like.work_id").Order("likes desc").Limit(limit).Scan(&rows)
@@ -47,7 +47,7 @@ func GetWorkRank(period string, limit int, lang string) []WorkRankRow {
 	out := []WorkRankRow{}
 	if len(ids) > 0 {
 		var works []*Work
-		DB.Where("id IN ? AND status = ?", ids, WorkStatusPublished).Find(&works)
+		eligibleWorks().Where("id IN ?", ids).Find(&works)
 		attachWorkAuthors(works)
 		byId := map[int]*Work{}
 		for _, w := range works {
@@ -68,7 +68,7 @@ func GetWorkRank(period string, limit int, lang string) []WorkRankRow {
 		seen[r.Work.Id] = true
 	}
 	var extra []*Work
-	extraQuery := scopeWorkLang(DB.Where("status = ?", WorkStatusPublished), "lang", lang)
+	extraQuery := scopeWorkLang(eligibleWorks(), "lang", lang)
 	extraQuery.Order("like_count desc, view_count desc, id desc").Limit(limit * 2).Find(&extra)
 	attachWorkAuthors(extra)
 	for _, w := range extra {

@@ -10,6 +10,7 @@ import (
 	"easytv-api/model"
 	"easytv-api/service"
 	"easytv-api/service/providers"
+	"easytv-api/setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -383,6 +384,7 @@ type modelPricePayload struct {
 	Unit                *string `json:"unit"`
 	PointsPerUnit       *int    `json:"points_per_unit"`
 	AutoPrice           *bool   `json:"auto_price"`
+	AutoParams          *bool   `json:"auto_params"`
 	MemberPointsPerUnit *int    `json:"member_points_per_unit"`
 	Status              *int    `json:"status"`
 	// 促销价：promo_points_per_unit 置 0 即取消促销
@@ -441,6 +443,9 @@ func (p *modelPricePayload) fields() (map[string]any, string) {
 	}
 	if p.AutoPrice != nil {
 		f["auto_price"] = *p.AutoPrice
+	}
+	if p.AutoParams != nil {
+		f["auto_params"] = *p.AutoParams
 	}
 	if p.MemberPointsPerUnit != nil {
 		if *p.MemberPointsPerUnit < 0 {
@@ -573,6 +578,7 @@ func AdminCreateModelPrice(c *gin.Context) {
 		p.PointsPerUnit = v
 	}
 	p.AutoPrice = new(req.AutoPrice != nil && *req.AutoPrice)
+	p.AutoParams = req.AutoParams != nil && *req.AutoParams
 	if v, ok := f["member_points_per_unit"].(int); ok {
 		p.MemberPointsPerUnit = v
 	}
@@ -673,7 +679,7 @@ func AdminUpdateModelPrice(c *gin.Context) {
 }
 
 // AdminSyncModelPriceGateway 单个模型从网关详情同步 durations / resolutions / abilities（API.md 28.3）。
-// 默认只填空字段，`force=1` 覆盖运营手填的值；abilities 只增不减。
+// 网关声明的时长和分辨率覆盖旧值，能力标签只增不减。
 func AdminSyncModelPriceGateway(c *gin.Context) {
 	id := paramInt(c, "id")
 	if id == 0 {
@@ -685,7 +691,7 @@ func AdminSyncModelPriceGateway(c *gin.Context) {
 		respondModelError(c, err, "查询定价失败")
 		return
 	}
-	res := providers.SyncModelPriceFromGateway(p, c.Query("force") == "1")
+	res := providers.SyncModelPriceFromGateway(p)
 	if res.Error != "" {
 		common.ApiErrorMsg(c, res.Error)
 		return
@@ -701,7 +707,7 @@ func AdminSyncModelPriceGateway(c *gin.Context) {
 
 // AdminSyncAllModelPricesGateway 全部定价行从网关同步，返回逐个结果与汇总。
 func AdminSyncAllModelPricesGateway(c *gin.Context) {
-	results, err := providers.SyncAllModelPricesFromGateway(c.Query("force") == "1")
+	results, err := providers.SyncAllModelPricesFromGateway()
 	if err != nil {
 		common.ApiErrorMsg(c, err.Error())
 		return
@@ -731,6 +737,43 @@ func AdminDeleteModelPrice(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, nil)
+}
+
+func AdminGetGatewaySyncIntervals(c *gin.Context) {
+	common.ApiSuccess(c, setting.GetGatewaySyncIntervals())
+}
+
+func AdminUpdateGatewaySyncIntervals(c *gin.Context) {
+	var intervals setting.GatewaySyncIntervals
+	if err := common.DecodeJson(c.Request.Body, &intervals); err != nil || !intervals.Valid() {
+		common.ApiErrorMsg(c, "同步间隔须为 1 到 1440 的整数，单位为分钟")
+		return
+	}
+	raw, err := common.Marshal(intervals)
+	if err != nil || model.UpdateSetting(setting.KeyGatewaySyncIntervals, string(raw)) != nil {
+		common.ApiErrorMsg(c, "保存同步间隔失败")
+		return
+	}
+	common.ApiSuccess(c, intervals)
+}
+
+func AdminGetAutoParamsSummary(c *gin.Context) {
+	total, err := model.CountModelsWithoutAutoParams()
+	if err != nil {
+		respondModelError(c, err, "查询参数自动同步范围失败")
+		return
+	}
+	common.ApiSuccess(c, gin.H{"total": total})
+}
+
+func AdminEnableAllAutoParams(c *gin.Context) {
+	enabled, err := model.EnableAllAutoParams()
+	if err != nil {
+		respondModelError(c, err, "批量开启参数自动同步失败")
+		return
+	}
+	common.SysLog(fmt.Sprintf("admin %d enabled automatic parameter sync for %d models", c.GetInt("id"), enabled))
+	common.ApiSuccess(c, gin.H{"enabled": enabled})
 }
 
 func AdminGetAutoPriceSummary(c *gin.Context) {

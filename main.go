@@ -10,7 +10,6 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/constant"
-	"easytv-api/controller"
 	"easytv-api/logger"
 	"easytv-api/middleware"
 	"easytv-api/model"
@@ -122,7 +121,7 @@ func main() {
 		}
 		go startBackgroundTasks()
 		go service.ServeVideoChecks(context.Background())
-		go service.ServePlaybackQueue(context.Background(), controller.NotifyWorkPublished)
+		go service.ServePlaybackQueue(context.Background())
 		go monitorAssetStorage()
 	}
 
@@ -200,9 +199,47 @@ func ensureRootUser() error {
 	return nil
 }
 
+// 首轮先刷新计价倍率。之后每分钟读取内存设置，按各任务上次启动时间判断是否到期。
+func runGatewaySync(ctx context.Context, prices, params func()) {
+	prices()
+	go params()
+	start := time.Now()
+	lastPrice, lastParams := 0, 0
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			// 按整分钟计数，避免两次 tick 相差几微秒就把任务推迟一整分钟。
+			minute := int(now.Sub(start).Round(time.Minute) / time.Minute)
+			intervals := setting.GetGatewaySyncIntervals()
+			if minute-lastPrice >= intervals.PriceMinutes {
+				lastPrice = minute
+				prices()
+			}
+			if minute-lastParams >= intervals.ParamsMinutes {
+				lastParams = minute
+				// 参数逐个查详情，独立执行。RefreshGatewayParams 会跳过尚未结束的轮次。
+				go params()
+			}
+		}
+	}
+}
+
 // startBackgroundTasks 后台任务：setting 热同步、充值订单过期。
 // 联调实例（WORKER_TAG 非空）只跑配置同步与三个 worker（各自只领同标签作业），全局维护任务交给生产进程。
 func startBackgroundTasks() {
+	// 仅更新本进程的推荐快照，不修改作品或运营排序。
+	go func() {
+		for {
+			if err := model.RefreshWorkScores(); err != nil {
+				common.SysError("refresh work feed: " + err.Error())
+			}
+			time.Sleep(15 * time.Minute)
+		}
+	}()
 	dev := common.IsDevInstance()
 	if dev {
 		common.SysLog("WORKER_TAG=" + common.WorkerTag() + "：联调实例，只处理同标签的媒体 / 合成 / 批量作业，不跑账单 / 超时退分 / 触达 / 清理等全局任务")
@@ -228,13 +265,7 @@ func startBackgroundTasks() {
 		}
 	}()
 	if !dev {
-		// 同一实例串行拉取，慢请求不会与下一轮重叠。
-		go func() {
-			for {
-				providers.RefreshGatewayPrices()
-				time.Sleep(5 * time.Minute)
-			}
-		}()
+		go runGatewaySync(context.Background(), providers.RefreshGatewayPrices, providers.RefreshGatewayParams)
 		// 充值订单过期（每 5 分钟，pending 超过 30 分钟置 expired）
 		go func() {
 			for {

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"easytv-api/common"
@@ -27,6 +28,18 @@ func GetPublicWorks(c *gin.Context) {
 	if c.Query("featured") == "1" {
 		featured := 1
 		filter.Featured = &featured
+	}
+	feed := c.Query("feed")
+	if (feed == "home" || feed == "explore") && filter.Keyword == "" && filter.UserId == 0 && filter.Featured == nil {
+		version, _ := strconv.ParseInt(c.Query("version"), 10, 64)
+		list, total, snapshot, err := model.RecommendedWorks(filter, feed == "home", version, parsePageInfo(c))
+		if err != nil {
+			respondModelError(c, err, "查询推荐失败")
+			return
+		}
+		model.AttachLiked(c.GetInt("id"), list)
+		common.ApiSuccess(c, gin.H{"items": list, "total": total, "version": snapshot})
+		return
 	}
 	list, total, err := model.GetWorks(filter, parsePageInfo(c))
 	if err != nil {
@@ -366,7 +379,7 @@ func CreateWork(c *gin.Context) {
 		ShowProcess:  show != nil && *show,
 		VideoUrl:     asset.Url,
 		Duration:     asset.Duration,
-		Status:       model.WorkStatusPublished,
+		Status:       model.WorkStatusPendingReview,
 
 		SourceCanvasId: req.SourceCanvasId,
 		SourceSkillId:  req.SourceSkillId,
@@ -382,13 +395,11 @@ func CreateWork(c *gin.Context) {
 		respondModelError(c, err, "发布失败")
 		return
 	}
-	if w.Status == model.WorkStatusPublished {
-		NotifyWorkPublished(w)
-	}
 	common.ApiSuccess(c, w)
 }
 
 func NotifyWorkPublished(w *model.Work) {
+	model.ScheduleNewWork()
 	service.TrackOnce(w.UserId, model.TrackEventFirstWork, map[string]any{"work_id": w.Id})
 	// 关注的作者发新作品：给粉丝发站内信
 	go NotifyFollowersNewWork(w, authorDisplayName(w.UserId))
@@ -551,7 +562,7 @@ func UpdateMyWork(c *gin.Context) {
 		fields["show_process"] = *req.ShowProcess
 	}
 	if req.Status != nil {
-		// 用户只能在 已发布 / 已下架 之间切换；审核驳回的作品不能自行上架
+		// 兼容原上架参数 1，实际只提交人工审核。
 		if *req.Status != model.WorkStatusPublished && *req.Status != model.WorkStatusUnlisted {
 			common.ApiErrorMsg(c, "无效的状态")
 			return
@@ -561,9 +572,6 @@ func UpdateMyWork(c *gin.Context) {
 			return
 		}
 		fields["status"] = *req.Status
-		if *req.Status == model.WorkStatusPublished && w.PublishedAt == 0 {
-			fields["published_at"] = common.GetTimestamp()
-		}
 	}
 	if len(fields) == 0 && !req.RefreshSnapshot {
 		common.ApiErrorMsg(c, "没有需要更新的字段")
@@ -577,6 +585,7 @@ func UpdateMyWork(c *gin.Context) {
 		respondModelError(c, err, "更新失败")
 		return
 	}
+	model.InvalidateWorkFeed()
 	common.ApiSuccess(c, nil)
 }
 
@@ -591,6 +600,7 @@ func DeleteMyWork(c *gin.Context) {
 		respondModelError(c, err, "删除失败")
 		return
 	}
+	model.InvalidateWorkFeed()
 	common.ApiSuccess(c, nil)
 }
 

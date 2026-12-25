@@ -268,6 +268,13 @@ func TestTargetVideoSizeEven(t *testing.T) {
 	}
 }
 
+func TestBrowserSizedFirstFrame(t *testing.T) {
+	img := &model.Asset{Type: model.AssetTypeImage, Width: 720, Height: 1280}
+	if got, err := service.FitFirstFrame(8, img, 720, 1280); err != nil || got != img {
+		t.Fatalf("浏览器已适配的首帧应直接复用: got=%v err=%v", got, err)
+	}
+}
+
 // TestFitTaskFirstFrameSkips 没开开关 / 推不出尺寸 / 没有首帧素材时，inputs 必须原样返回。
 func TestFitTaskFirstFrameSkips(t *testing.T) {
 	inputs := `[{"asset_id":1,"role":"first_frame"}]`

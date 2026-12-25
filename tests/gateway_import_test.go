@@ -6,10 +6,56 @@ import (
 	"testing"
 
 	"easytv-api/controller"
+	"easytv-api/model"
+	"easytv-api/setting"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
+
+func TestAdminGatewaySyncIntervals(t *testing.T) {
+	mock := initMockDB(t)
+	const key = setting.KeyGatewaySyncIntervals
+	before, _ := model.CachedSetting(key)
+	defer model.SetSettingCache(key, before)
+	model.SetSettingCache(key, "invalid")
+	r := gin.New()
+	r.GET("/sync", controller.AdminGetGatewaySyncIntervals)
+	r.PUT("/sync", controller.AdminUpdateGatewaySyncIntervals)
+	check := func(price, params float64) {
+		t.Helper()
+		code, resp := do(t, r, "GET", "/sync", "", nil)
+		data, _ := resp["data"].(map[string]any)
+		if code != 200 || resp["success"] != true || data["price_minutes"] != price || data["params_minutes"] != params {
+			t.Fatalf("intervals: %v", resp)
+		}
+	}
+	check(5, 60)
+	for _, body := range []string{
+		`{"price_minutes":2}`,
+		`{"price_minutes":1.5,"params_minutes":60}`,
+		`{"price_minutes":0,"params_minutes":60}`,
+		`{"price_minutes":1,"params_minutes":1441}`,
+	} {
+		if _, resp := do(t, r, "PUT", "/sync", body, nil); resp["success"] != false {
+			t.Fatalf("accepted %s: %v", body, resp)
+		}
+	}
+	check(5, 60)
+	const body = `{"price_minutes":1,"params_minutes":1440}`
+	mock.ExpectBegin()
+	mock.ExpectExec("UPDATE .setting. SET .value.=[?] WHERE .key. = [?]").
+		WithArgs(body, key).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	if _, resp := do(t, r, "PUT", "/sync", body, nil); resp["success"] != true {
+		t.Fatalf("save: %v", resp)
+	}
+	check(1, 1440)
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestAdminEnableAllAutoPrices(t *testing.T) {
 	mock := initMockDB(t)
@@ -41,6 +87,34 @@ func TestAdminEnableAllAutoPrices(t *testing.T) {
 	}
 }
 
+func TestAdminEnableAllAutoParams(t *testing.T) {
+	mock := initMockDB(t)
+	r := gin.New()
+	r.GET("/summary", controller.AdminGetAutoParamsSummary)
+	r.POST("/enable", controller.AdminEnableAllAutoParams)
+	mock.ExpectQuery("SELECT count.* FROM .model_price. WHERE auto_params = [?]$").
+		WithArgs(false).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(36))
+	code, resp := do(t, r, "GET", "/summary", "", nil)
+	data, _ := resp["data"].(map[string]any)
+	if code != 200 || data["total"] != 36.0 {
+		t.Fatal(resp)
+	}
+	for _, n := range []int64{36, 0} {
+		mock.ExpectBegin()
+		mock.ExpectExec("UPDATE .model_price. SET .auto_params.=[?],.updated_at.=[?] WHERE auto_params = [?]$").
+			WithArgs(true, sqlmock.AnyArg(), false).WillReturnResult(sqlmock.NewResult(0, n))
+		mock.ExpectCommit()
+		code, resp = do(t, r, "POST", "/enable", "{}", nil)
+		data, _ = resp["data"].(map[string]any)
+		if code != 200 || data["enabled"] != float64(n) {
+			t.Fatal(resp)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAdminAddsFirstModelPrice(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -53,8 +127,15 @@ func TestAdminAddsFirstModelPrice(t *testing.T) {
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			mock := initMockDB(t)
-			if tc.path == "/admin/gateway/models/import" {
+			fromGateway := tc.path == "/admin/gateway/models/import"
+			if fromGateway {
 				expectEmptyModelQuery(mock)
+			}
+			var inserted *model.ModelPrice
+			if err := model.DB.Callback().Create().Before("gorm:create").Register("test:import_defaults", func(tx *gorm.DB) {
+				inserted, _ = tx.Statement.Dest.(*model.ModelPrice)
+			}); err != nil {
+				t.Fatal(err)
 			}
 			mock.ExpectBegin()
 			mock.ExpectExec("INSERT INTO `model_price`").WillReturnResult(sqlmock.NewResult(1, 1))
@@ -63,6 +144,9 @@ func TestAdminAddsFirstModelPrice(t *testing.T) {
 			code, resp := do(t, r, "POST", tc.path, tc.body, nil)
 			if code != 200 || resp["success"] != true {
 				t.Fatalf("code=%d resp=%v", code, resp)
+			}
+			if inserted == nil || inserted.AutoPrice == nil || *inserted.AutoPrice != fromGateway || inserted.AutoParams != fromGateway {
+				t.Fatalf("自动调价和自动同步参数的默认值不符合创建方式 %s", tc.path)
 			}
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Fatal(err)

@@ -132,7 +132,7 @@ func TestAuthorRelistsFeaturedWork(t *testing.T) {
 		body     string
 	}{
 		{1, 2, `{"status":2}`},
-		{2, 1, `{"status":1}`},
+		{2, model.WorkStatusPendingReview, `{"status":1}`},
 	} {
 		expectAuthUser(mock)
 		mock.ExpectQuery("SELECT .* FROM .work. WHERE .*id = . AND user_id = .").
@@ -141,18 +141,62 @@ func TestAuthorRelistsFeaturedWork(t *testing.T) {
 				AddRow(7, 1, step.from, 1, 11, 1700000000, 5))
 		// 精确限定写入字段和原作品 ID，不能清空精选、改排序或另建作品。
 		mock.ExpectBegin()
-		write := mock.ExpectExec("UPDATE .work. SET .status.=.,.updated_at.=. WHERE .*id = . AND user_id = .")
-		if step.to == 1 {
-			write.WithArgs(1, sqlmock.AnyArg(), 7, 1, -1, 1)
+		if step.to == model.WorkStatusPendingReview {
+			mock.ExpectExec("UPDATE .work. SET .remark.=.,.review_status.=.,.status.=.,.updated_at.=. WHERE .*id = . AND user_id = .").
+				WithArgs("", 0, step.to, sqlmock.AnyArg(), 7, 1, -1, 2).WillReturnResult(sqlmock.NewResult(0, 1))
 		} else {
-			write.WithArgs(2, sqlmock.AnyArg(), 7, 1, -1)
+			mock.ExpectExec("UPDATE .work. SET .status.=.,.updated_at.=. WHERE .*id = . AND user_id = .").
+				WithArgs(2, sqlmock.AnyArg(), 7, 1, -1).WillReturnResult(sqlmock.NewResult(0, 1))
 		}
-		write.WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectCommit()
 		_, resp := do(t, r, "PUT", "/user/work/7", step.body, authHeaders())
 		if resp["success"] != true {
 			t.Fatalf("status=%d response=%v", step.to, resp)
 		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkReviewQueueAndPublicVisibility(t *testing.T) {
+	mock := initMockDB(t)
+	r := initTestRouter()
+	// 已上线旧作品的 review_status 也可能为 0，审核队列必须同时按待审状态过滤。
+	expectAuthAdmin(mock)
+	mock.ExpectQuery("SELECT count.* FROM .work. WHERE review_status = . AND status = .").WithArgs(0, 3).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	row := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{"id", "user_id", "status", "title", "video_url", "published_at"}).
+			AddRow(7, 1, 3, "submitted", "/upload/review.mp4", 123)
+	}
+	mock.ExpectQuery("SELECT .* FROM .work. WHERE review_status = . AND status = .").WithArgs(0, 3).WillReturnRows(row())
+	mock.ExpectQuery("SELECT .* FROM .user. WHERE id IN").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+	_, resp := do(t, r, "GET", "/admin/work?review_status=0", "", adminHeaders())
+	if resp["success"] != true {
+		t.Fatal(resp)
+	}
+	item := resp["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+	token, ok := item["review_token"].(string)
+	if !ok || token == "" || item["video_url"] != "/upload/review.mp4" {
+		t.Fatal(item)
+	}
+	for _, path := range []string{"/work/7", "/work/7/process", "/work/7/clone-preview"} {
+		mock.ExpectQuery("SELECT .* FROM .work. WHERE .*id = . AND status = .").WithArgs(7, 1).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}))
+		if _, got := do(t, r, "GET", path, "", nil); got["success"] != false {
+			t.Fatalf("public access to %s: %v", path, got)
+		}
+	}
+	expectAuthAdmin(mock)
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT .* FROM .work. .*FOR UPDATE").WithArgs(7).WillReturnRows(row())
+	mock.ExpectExec("UPDATE .work. SET .published_at.=.,.remark.=.,.review_status.=.,.status.=.,.updated_at.=. WHERE").
+		WithArgs(sqlmock.AnyArg(), "", 1, 1, sqlmock.AnyArg(), 7).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	_, approved := do(t, r, "PUT", "/admin/work/7/review", "{\"status\":1,\"review_token\":\""+token+"\"}", adminHeaders())
+	if approved["success"] != true {
+		t.Fatal(approved)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

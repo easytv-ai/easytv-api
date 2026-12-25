@@ -223,7 +223,7 @@ func playbackFailure(err error) string {
 }
 
 // 每个 API 进程串行调度，轮询期间不占用剪辑与合成的 FFmpeg 槽位。
-func ServePlaybackQueue(ctx context.Context, onPublish func(*model.Work)) {
+func ServePlaybackQueue(ctx context.Context) {
 	var delay time.Duration
 	for {
 		select {
@@ -258,13 +258,9 @@ func ServePlaybackQueue(ctx context.Context, onPublish func(*model.Work)) {
 		if ctx.Err() != nil {
 			return
 		}
-		works, err := model.SavePlayback(job)
-		if err != nil {
+		if err := model.SavePlayback(job); err != nil {
 			common.SysError("社区视频任务状态保存失败")
 			continue
-		}
-		for _, w := range works {
-			onPublish(w)
 		}
 		delay = 300 * time.Millisecond
 	}

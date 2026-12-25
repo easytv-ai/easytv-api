@@ -14,22 +14,22 @@ func (w *Work) NeedsPublishConsent() bool {
 	return w.Status != WorkStatusPublished && w.SnapshotId == 0 && (w.ShowProcess && w.CanvasId > 0 || w.CanClone())
 }
 
-func adminPublishWork(id int, fields map[string]any, review bool) error {
+func adminSubmitWork(id int, fields map[string]any) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var w Work
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id,status,snapshot_id,canvas_id,show_process,open_source,source_canvas_id,playback_status").Where("id = ?", id).First(&w).Error; err != nil {
 			return wrapNotFound(err)
 		}
-		if !review || w.Status == WorkStatusRejected {
-			if !w.PlaybackPublishable() {
-				return ErrPlaybackPending
-			}
-			if w.NeedsPublishConsent() {
-				return ErrWorkPublishConsent
-			}
-			fields["status"] = WorkStatusPublished
-			fields["published_at"] = fields["updated_at"]
+		if !w.PlaybackPublishable() {
+			return ErrPlaybackPending
 		}
+		if w.NeedsPublishConsent() {
+			return ErrWorkPublishConsent
+		}
+		if w.Status != WorkStatusUnlisted && w.Status != WorkStatusRejected {
+			return ErrWorkReviewChanged
+		}
+		fields["status"], fields["review_status"] = WorkStatusPendingReview, WorkReviewPending
 		return updateOne(tx.Model(&Work{}).Where("id = ?", id), fields)
 	})
 }

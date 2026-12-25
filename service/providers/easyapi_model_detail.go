@@ -164,6 +164,26 @@ func FetchGatewayModelDetail(modelName, lang string) (*GatewayModelDetail, error
 	return detail, err
 }
 
+// 管理员主动同步时直接读取网关。成功后让列表、各语言详情及提交校验使用新参数。
+func refreshGatewayModelDetail(modelName string) (*GatewayModelDetail, error) {
+	detail, err := fetchGatewayModelDetailUncached(modelName, "")
+	if err != nil || detail == nil {
+		return nil, err
+	}
+	gatewayDetailCache.mu.Lock()
+	for key := range gatewayDetailCache.items {
+		if strings.HasPrefix(key, modelName+"|") {
+			delete(gatewayDetailCache.items, key)
+		}
+	}
+	gatewayDetailCache.mu.Unlock()
+	gatewayDetailCachePut(modelName+"|", detail, nil)
+	modelFactsState.mu.Lock()
+	delete(modelFactsState.items, modelName)
+	modelFactsState.mu.Unlock()
+	return detail, nil
+}
+
 func fetchGatewayModelDetailUncached(modelName, lang string) (*GatewayModelDetail, error) {
 	if !setting.IsGatewayEnabled() {
 		return nil, errors.New("网关未开启（EasyAPIGatewayKey 为空或 EasyAPIGatewayEnabled=false）")

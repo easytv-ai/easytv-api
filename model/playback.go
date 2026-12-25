@@ -193,15 +193,14 @@ func PlaybackRequested(j *PlaybackJob) (bool, error) {
 	return n > 0, err
 }
 
-func playbackMayPublish(w *Work) bool {
-	return w.Status == WorkStatusDraft && w.ReviewStatus != WorkReviewRejected && !w.DeletedAt.Valid &&
+func playbackMaySubmit(w *Work) bool {
+	return w.Status == WorkStatusDraft && w.ReviewStatus == WorkReviewPending && !w.DeletedAt.Valid &&
 		w.SnapshotId > 0 && w.PublishedAt == 0 && w.PlaybackStatus == PlaybackProcessing
 }
 
-// SavePlayback 只有成功提交后才返回需要发送首次发布通知的作品。
-func SavePlayback(j *PlaybackJob) ([]*Work, error) {
-	var published []*Work
-	err := DB.Transaction(func(tx *gorm.DB) error {
+// SavePlayback 转码就绪只送审，不发布，也不触发粉丝通知。
+func SavePlayback(j *PlaybackJob) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
 		result := tx.Model(&PlaybackJob{}).Where("playback_key = ? AND status = ? AND lease = ?", j.PlaybackKey, PlaybackProcessing, j.Lease).
 			Updates(map[string]any{"status": j.Status, "next_at": j.NextAt, "parent_job_id": j.ParentJobId,
 				"last_error": j.LastError, "failures": j.Failures, "preview_url": j.PreviewUrl, "hls_url": j.HLSUrl, "inventory": j.Inventory,
@@ -230,28 +229,19 @@ func SavePlayback(j *PlaybackJob) ([]*Work, error) {
 			fields := map[string]any{"playback_status": j.Status, "updated_at": now}
 			if j.Status == PlaybackReady {
 				fields["preview_url"], fields["hls_url"] = j.PreviewUrl, j.HLSUrl
-				w.PreviewUrl, w.HLSUrl = j.PreviewUrl, j.HLSUrl
 				if w.Duration <= 0 && j.Duration > 0 {
 					fields["duration"] = j.Duration
-					w.Duration = j.Duration
 				}
-				if playbackMayPublish(w) {
-					fields["status"], fields["published_at"] = WorkStatusPublished, now
-					w.Status, w.PublishedAt = WorkStatusPublished, now
-					published = append(published, w)
+				if playbackMaySubmit(w) {
+					fields["status"] = WorkStatusPendingReview
 				}
 			}
-			w.PlaybackStatus = j.Status
 			if err := updateOne(tx.Model(&Work{}).Where("id = ?", w.Id), fields); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return published, nil
 }
 
 func RetryPlayback(w *Work) error {

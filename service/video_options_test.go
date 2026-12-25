@@ -52,6 +52,40 @@ func TestVideoOptions(t *testing.T) {
 	}
 }
 
+func TestVideoOptionsSyncedTiers(t *testing.T) {
+	const tiers = `{"resolution":{"480P":0.5714285714285714,"720P":1,"1080P":2,"4K":3.5714285714285716},"video_input":{"4K":1.919192}}`
+	price := &model.ModelPrice{Model: "video-model", Type: "video", Unit: "second", PointsPerUnit: 7,
+		Resolutions: "480P,720P,1080P", Durations: "5,45", PriceFactors: tiers}
+	spec := &VideoRequestSpec{Resolutions: []string{"1080P", "720P", "480P", "4K"}, DefaultResolution: "1080P"}
+	prev := VideoRequestSpecOf
+	t.Cleanup(func() { VideoRequestSpecOf = prev })
+	VideoRequestSpecOf = func(string) *VideoRequestSpec { return spec }
+	if slices.Contains(currentVideoOptions(price).Resolutions, "4K") {
+		t.Fatal("同步前必须遵守本地分辨率配置")
+	}
+	price.Resolutions = "480P,720P,1080P,4K"
+	opts := currentVideoOptions(price)
+	if strings.Join(opts.Resolutions, ",") != "480P,720P,1080P,4K" || opts.DefaultResolution != "1080P" {
+		t.Fatal(opts)
+	}
+	for params, want := range map[string]int{
+		`{"resolution":"4K","duration":5}`:     125,
+		`{"resolution":"4K","duration":-1}`:    1125,
+		`{"resolution":"1080P","duration":-1}`: 630,
+	} {
+		if err := CheckModelParams(price, params); err != nil {
+			t.Fatal(err)
+		}
+		task := &model.GenerationTask{Type: price.Type, Model: price.Model, Params: params}
+		if err := checkVideoRequest(task, false, price); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err := estimateAtPrice(price, params, "", false); err != nil || got != want {
+			t.Fatalf("%s: got %d, %v, want %d", params, got, err, want)
+		}
+	}
+}
+
 func TestWanVideoDurationLimits(t *testing.T) {
 	const legacy = "2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24"
 	p := &model.ModelPrice{Model: "wan3.0-video", Type: "video", Unit: "second", PointsPerUnit: 8, Durations: legacy}

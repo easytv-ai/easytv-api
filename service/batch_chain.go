@@ -45,7 +45,7 @@ var batchOwnedAsset = ResolveOwnedAsset
 // resolveLastFrameChain 把等待中条目的 last_frame 依赖抽成图片。抽帧失败或模型不收首帧则该条标失败。
 func resolveLastFrameChain(b *model.GenerationBatch, items []*model.GenerationBatchItem, byNode map[string]*model.GenerationBatchItem, graphNodes *map[string]composeGraphNode) {
 	for _, it := range items {
-		if it.Status != model.BatchItemWaiting || !dependsOnLastFrame(it) {
+		if it.Status != model.BatchItemWaiting || !dependsOnLastFrame(it, b.RemakeStage != "") {
 			continue
 		}
 		prevDepends, prevInputs, prevParams := it.Depends, it.Inputs, it.Params
@@ -77,9 +77,9 @@ func resolveLastFrameChain(b *model.GenerationBatch, items []*model.GenerationBa
 	}
 }
 
-func dependsOnLastFrame(it *model.GenerationBatchItem) bool {
+func dependsOnLastFrame(it *model.GenerationBatchItem, remake bool) bool {
 	for _, d := range it.ParseDepends() {
-		if d.From == model.BatchDependFromLastFrame {
+		if d.From == model.BatchDependFromLastFrame && (remake || !browserFrameDependency(it, d)) {
 			return true
 		}
 	}

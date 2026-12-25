@@ -248,6 +248,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/canvas/:id/node-candidates", controller.GetMyNodeCandidates)
 				selfRoute.GET("/canvas/:id/timeline", controller.GetMyCanvasTimeline)
 				selfRoute.PUT("/canvas/:id/timeline", controller.SaveMyCanvasTimeline)
+				selfRoute.POST("/canvas/:id/timeline/inputs", controller.TimelineInputs)
 				selfRoute.POST("/canvas/:id/timeline/lock", controller.LockMyCanvasTimeline)
 				selfRoute.POST("/canvas/:id/review", controller.ReviewMyCanvasShot)
 				selfRoute.GET("/canvas/:id/production-report", controller.ProductionReportMyCanvas)

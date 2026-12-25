@@ -165,19 +165,26 @@
 | snapshot_id | int | 公开内容版本。正数绑定 `work_version`，0 为尚未冻结的历史记录 |
 | cover_asset_id | int | 自选封面资产；旧记录及成片抽帧可为 0 |
 | canvas_id / show_process | | 发布时所在画布与「公开制作过程」开关。新发布默认仅公开成片。允许公开时，`GET /work/:id/process` 返回该画布的节点（kind/label/prompt/content/model/ref_url/x/y）与连线，供播放页「查看制作过程」只读展示 |
-| status | int | 0 草稿 / 1 已发布 / 2 已下架 / -1 审核驳回 |
-| review_status | int | 发布审核：0 待审核 / 1 已通过 / 2 已驳回（驳回时 status 同步置 -1；发布不阻塞，审核只做事后处理） |
-| featured / sort_order | int | 精选成片：featured=1 在信息流置顶，按 sort_order 升序（越小越靠前） |
+| status | int | 0 草稿 / 1 已发布 / 2 已下架 / 3 待人工审核 / -1 审核驳回 |
+| review_status | int | 发布审核：0 未审核 / 1 已通过 / 2 已驳回。待审队列仅包含 status=3 且 review_status=0 的作品。历史已上线作品保持公开。 |
+| featured / sort_order | int | 人工精选标记与人工位顺序，按 sort_order 升序。自动推荐不改这两列 |
+| recommend_blocked | bool | 默认 false，管理端可停止推荐。公开列表不返回此字段 |
 | view_count / like_count | int | |
 | published_at / created_at / updated_at / deleted_at | int64 | |
 
 新发布默认仅成片。公开制作过程需要作者有权使用的制作画布。开启 `open_source=1` 会同时开启制作过程，显式传 `show_process=false` 和 `open_source=1` 会被拒绝。只传 `show_process=false` 会一并关闭做同款。旧作品仍保留既有公开范围，开源且存在来源画布时可查看过程。
 
-新发布、修改公开范围、切换已公开的来源画布或主动提交 `refresh_snapshot=true` 时，作品和快照在同一事务保存。收窄授权或单独更换已冻结作品的封面会沿用已公开内容，不会附带公开后续画布编辑。仅改标题或上下架不刷新已有快照。无快照且原先公开制作过程或开放做同款的历史作品重新上架时，作者须明确传 `refresh_snapshot=true` 确认当前画布，或先改为仅成片。管理端上架和复审恢复不能代为授权，未确认时返回 `data.reason=work_publish_consent`。成片资产与视频地址不能直接替换。快照损坏或缺失时不能回退到实时画布。
+新发布、修改公开范围、切换已公开的来源画布或主动提交 `refresh_snapshot=true` 时，作品和快照在同一事务保存。收窄授权或单独更换已冻结作品的封面会沿用已公开内容，不会附带公开后续画布编辑。仅改标题或上下架不刷新已有快照。无快照且原先公开制作过程或开放做同款的历史作品重新上架时，作者须明确传 `refresh_snapshot=true` 确认当前画布，或先改为仅成片。管理端送审和审核通过不能代为授权，未确认时返回 `data.reason=work_publish_consent`。成片资产与视频地址不能直接替换。快照损坏或缺失时不能回退到实时画布。
 
 无快照的已公开历史作品仍可读取原来获准的画布。首次修改关联画布图或名称前，系统在同一事务中固定改动前已公开的内容，未授权的内容不会加入快照。若无法安全固定，保存失败。画布保存响应的 `frozen_works` 表示本次固定的作品数。旧作品的有效推荐与投稿若已明确绑定相同媒体的版本 0，会随本次固定保持有效。没有历史版本记录的关联仍按兼容规则读取。
 
-公开信息流（`GET /work`）只返回 `status = 1` 的作品，排序为 `featured desc, sort_order asc, published_at desc`，并附带 `author: { id, nickname }`；带登录态请求时附带 `liked`（当前用户是否已点赞，表 `work_like`）。作品另有 `category`（取值来自 1.7 分类表，scope=work），`GET /work?category=` 可过滤，`GET /work?featured=1` 只取精选。
+公开列表（`GET /work`）只返回 `status = 1` 的作品，附带 `author: { id, nickname }`。带登录态时附带 `liked`。兼容旧列表的默认排序为 `featured desc, sort_order asc, published_at desc, id desc`，`featured=1` 只查询人工精选。作者主页、搜索与旧列表不依赖自动评分。
+
+首页请求 `GET /work?feed=home&lang=zh&page=1&page_size=24`，探索及播放页推荐使用 `feed=explore`。支持 `category`，中文包含历史空语种。响应 `data` 包含 `items, total, version`，续页带回同一筛选范围的 `version`。每个 API 进程保留当前和上一版 ID 顺序，版本失效回到最新排序。每次读页仍检查公开状态、审核驳回、播放就绪、软删除、停推和投放范围。仍可展示采用旧播放格式的历史作品。
+
+- 每个语种和分类独立混排。每 24 个位置优先留 2 个人工位、4 个低曝光新作位，缺额由其他候选补齐。前 24 个位置尽量限制同一作者出现两次，人工位优先。首页最多 96 个自动候选，人工精选保留。探索展示完整推荐列表。
+- 新作从首次发布起 72 小时内、近 7 天曝光不足 100 人可试推，优先曝光少的作品。新发布的列表刷新合并至每分钟最多一次。人工操作后本进程下一次新请求更新排序。每 15 分钟汇总近 7 天行为，分数仅存进程内，启动时无统计也能按发布、新作和人工顺序展示。
+- 通过 `POST /track` 携带 `props.work_id` 上报 `work_impression`（卡片至少一半持续可见 1 秒）、`work_click`（点进作品）、`work_play`（有效播放达 3 秒或一半，取较短者）、`work_finish`（实际播放区间覆盖 90%）、`work_process`（成功打开制作过程）和已有的 `share_click`。按作品和观众去重，点击隐含曝光。点赞、评论、关注、同款项目及二创发布查业务记录。跳过可识别的作者本人，未开放的功能不参与评分。各项比例做小样本平滑，再按发布时间衰减。
 
 ### 1.6 skill 技能模板（运营维护，Agent 页 / 画布对话面板展示）
 
@@ -389,9 +396,9 @@
 | GET | `/user/task/:id` | 任务详情（前端轮询） | |
 | POST | `/user/task/:id/cancel` | 取消（仅 pending/running）。图片 / 视频 / 音频一旦进入生成（`running`，或已有网关任务号）不能取消、不退积分；还在本地排队的 `pending` 可以取消并退回。文本任务两种状态都可以取消 | |
 | GET | `/user/work` | 我的作品 | `status?, keyword?, page, page_size`（keyword 按标题模糊搜，与公开 `GET /work` 相同） |
-| POST | `/user/work` | 从资产发布作品 | `{ title, description, asset_id, project_id?, canvas_id?, cover_asset_id?, cover_url?, category?, show_process?, open_source?, source_canvas_id?, source_skill_id? }` → 未开启或复用已有播放版本时 status 1。异步处理时 status 0，playback_status 为 queued、processing 或 failed。就绪后为 ready，preview_url 为独立 MP4 预览，hls_url 为主清单。清晰度以实际清单为准，见[档位和重试](docs/community-playback.md) |
+| POST | `/user/work` | 从资产发布作品 | `{ title, description, asset_id, project_id?, canvas_id?, cover_asset_id?, cover_url?, category?, show_process?, open_source?, source_canvas_id?, source_skill_id? }` → 无需转码、复用就绪版本或转码完成时进入待审（status=3）。首次人工审核通过后才设为已发布，写入发布时间并通知粉丝。异步处理时 status 0，playback_status 为 queued、processing 或 failed。就绪后为 ready，preview_url 为独立 MP4 预览，hls_url 为主清单。清晰度以实际清单为准，见[档位和重试](docs/community-playback.md) |
 | POST | `/user/work/:id/retry-playback` | 重试处理失败的作品 | 仅原空间的作者可重试未撤回的失败作品，返回更新后的作品 |
-| PUT | `/user/work/:id` | 修改 / 上下架 | `{ title?, description?, cover_asset_id?, cover_url?, category?, status? (1/2), show_process?, open_source?, source_canvas_id?, source_skill_id?, refresh_snapshot? }` |
+| PUT | `/user/work/:id` | 修改 / 上下架 | `{ title?, description?, cover_asset_id?, cover_url?, category?, status? (1 下架后重新送审 / 2 下架或撤回), show_process?, open_source?, source_canvas_id?, source_skill_id?, refresh_snapshot? }` |
 | DELETE | `/user/work/:id` | 删除 | |
 | POST | `/user/work/:id/like` | 点赞 / 取消点赞（切换） | 返回 `{ liked, like_count }` |
 | GET | `/user/work/likes` | 我赞过的作品 | 分页；只含仍在发布中的，按点赞时间倒序，`liked` 恒为 true |
@@ -449,7 +456,7 @@
 | GET | `/banner` | 首页轮播（上架且在生效期内，按 sort_order 倒序，最多 10 条） |
 | GET | `/login-showcase?locale=ja` | 登录页展示，只返回 id / cover_url / video_url。仅包含有效期内上架的通用素材和指定语言素材，按 sort_order、id 倒序，最多 10 条。未传语言仅返回通用素材。 |
 | GET | `/notice`、`/notice/:id` | 已发布公告（置顶优先），分页 |
-| GET | `/work` | 作品信息流（已发布，精选优先），`keyword, category, featured=1, user_id, page, page_size` |
+| GET | `/work` | 作品列表，`feed?, version?, lang?, keyword?, category?, featured?, user_id?, page, page_size`，推荐见 1.5 |
 | GET | `/author/:id` | 作者主页：`{ id, nickname, joined_at, work_count, like_total, view_total, mine }` |
 | GET | `/category` | 分类标签，`scope=work\|skill`（默认 work） |
 | GET | `/work/:id` | 作品详情，浏览数 +1 |
@@ -482,10 +489,10 @@
 | GET | `/admin/task` | 全站任务，`user_id?, status?, type?`。传 `delivery_review=1` 查看退分后仍有网关消费记录、费用待核实、已交付待结算及超预扣任务。`review.{pending,billed,usd,over_quote}` 为全站汇总。`usd` 仅汇总已退分但存在消费记录的金额，不代表网关净扣款。管理端可见 `delivery_state,delivery_points,provider_task_id,provider_request_id,provider_cost_usd,delivery_usd_rate,provider_points`。 |
 | PUT | `/admin/project/:id/status` | `{ status: 1 \| 2 }` 恢复或回收整个项目及其全部画布 |
 | DELETE | `/admin/canvas/:id` | 保护期暂停彻底删除 |
-| GET | `/admin/work` | 全站作品（含所有状态），`user_id?, status?, keyword?, category?, featured?, review_status?`；`featured=1` 时按 sort_order 升序 |
-| PUT | `/admin/work/:id` | 编辑：`{ title?, description?, category?, cover_url?, featured? (0/1), sort_order? }`。更换已冻结作品的封面会生成新快照并复用原公开画布。仅改标题无需传封面 |
-| PUT | `/admin/work/:id/status` | `{ status, remark? }` 上下架 |
-| PUT | `/admin/work/:id/review` | 发布审核：`{ status: 1 通过 \| 2 驳回, remark? }`，驳回后作品 status=-1，通过会恢复被驳回的作品 |
+| GET | `/admin/work` | 全站作品（含所有状态），`user_id?, status?, keyword?, category?, featured?, review_status?, recommend_blocked?`。review_status=0 仅查待审作品，all 查看待审和已处理记录，待审作品附 review_token。recommend_blocked 传 0 或 1 时附加可用的 `recommendation`，含 score、impressions、new、blocked 和可选的本语种首页排名 home_rank |
+| PUT | `/admin/work/:id` | 编辑 `{ title?, description?, category?, cover_url?, featured? (0/1), sort_order?, recommend_blocked? (bool) }`。移出人工精选后仍可自动推荐。停推会移出人工精选并退出推荐及作品热门榜，恢复后重新参与自动排序。更换已冻结作品的封面会生成新快照并复用原公开画布。仅改标题无需传封面 |
+| PUT | `/admin/work/:id/status` | `{ status, remark? }` 1 重新送审、2 下架、-1 驳回，不能直接上架 |
+| PUT | `/admin/work/:id/review` | 发布审核：`{ status: 1 通过 \| 2 驳回, review_token, remark? }`，原样回传待审列表的 review_token。仅允许处理当前待审内容，通过后 status=1，驳回后 status=-1。已撤回、重复操作或内容变化时须刷新 |
 | GET | `/admin/work-report` | 举报列表，`status?, target_type? (work\|comment), keyword?`，待审核优先；评论举报附 `comment_id`、`comment_content` |
 | PUT | `/admin/work-report/:id/status` | 处理举报：`{ status: 1 成立 \| 2 驳回, remark? }`；作品举报成立即下架作品，评论举报成立即隐藏评论 |
 | GET | `/admin/comment` | 评论列表，`status? (1\|2), work_id?, user_id?, keyword?`，附 author 与 work_title |
@@ -818,7 +825,7 @@ add_on     = round(add_on_price × seat_count × team_rate)      // 勾选加购
 - 旧记录的 `auto_price` 为 `null`，首次取得同类型、同单位的有效报价时，仅在标准价与建议积分相等时开启跟随，其余保留手动价。可在后台“模型定价”中逐个调整。
 - 官方 EasyAPI 公开列表中缺少下列图像模型时，从 `https://api.easyai.com/pricing` 匿名补价。优先使用主站同名报价，保留手动倍率，补价失败时沿用原价。仅用于定价，生成路由不变。
 - 上述按量图片以每张 100 个输入 token 估算。按中画质或 1K 档，`gpt-image-2` 估算 1756 个输出 token，`gpt-image-2.5-sunburst` 和 `gpt-image-2.5-flare` 估算 439 个，`gemini-3.1-flash-lite-image` 和 `gemini-3.1-flash-image` 估算 1120 个图像输出 token。实际用量随生成参数变化。
-- 网关启用时，非联调实例启动后立即检查，此后每 5 分钟检查一次。按导入规则换算积分。网关异常、报价缺失或重复、建议积分非正、模型类型或计价单位不一致时保留原价。仅刷新已有模型，不改变上下架状态、自定义会员价和促销价。参数分档独立刷新，保留手动分档和网关未返回的倍率表。
+- 网关启用时，非联调实例启动后立即检查，此后默认每 5 分钟检查一次，间隔可在模型定价页调整。按导入规则换算积分。网关异常、报价缺失或重复、建议积分非正、模型类型或计价单位不一致时保留原价。仅刷新已有模型，不改变上下架状态、自定义会员价和促销价。参数分档独立刷新，保留手动分档和网关未返回的倍率表。
 
 ### 6.7 团队版会员
 
@@ -2379,16 +2386,26 @@ POST /user/media/jobs
 
 ### 28.3 从网关同步能力字段（2026-09-18）
 
-网关参数表 `params.<分类>.properties` 对部分模型（2026-09 只有 Kling 系列）给出了结构化参数，正好对应运营一直手填的 `model_price.durations / resolutions / abilities`：
+单个和批量同步都会重新读取网关参数表 `params.<分类>.properties`。网关明确提供的时长和分辨率会替换已有值（包括手填值），未提供的字段保留原值。同步不修改价格或倍率。若网关分辨率与现有计价档冲突，保留原分辨率并在 `notes` 中说明，其他字段仍可更新。
+
+**自动同步参数**由每条定价的 `auto_params` 独立控制。通过 `POST /admin/gateway/models/import` 新导入的模型默认开启自动调价和自动同步参数。重新导入或重算已有模型时保留两个开关。手动新建定价时默认关闭，超级管理员可通过 `POST /admin/model-price` 和 `PUT /admin/model-price/:id` 分别设置。更新时省略该字段会保留原设置。手动同步一次不改变开关，自动调价的 `auto_price` 也不影响它。
+
+网关启用时，非联调实例在启动后的首次调价检查结束后同步一次参数。自动调价默认每 5 分钟执行一次，参数同步默认每 60 分钟执行一次。超级管理员可在「模型定价 → 同步间隔」分别设置两个全局周期，仅影响已开启对应开关的模型。调度器每分钟读取缓存，按各任务上次执行时间判断是否到期。保存后无需重启，手动同步不改变定时周期。
+
+上一轮参数同步尚未结束时跳过本轮。详情请求失败、等待期间本地参数或计费倍率已变更、开关已关闭时不写回。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/admin/model-price/:id/sync-gateway` | root。`force=1` 覆盖已有值（缺省只填空字段）。返回 `{ price, result: { id, model, changes[], notes[]?, skipped?, error? } }` |
+| POST | `/admin/model-price/:id/sync-gateway` | root。无需传 `force`。返回 `{ price, result: { id, model, changes[], notes[]?, skipped?, error? } }` |
 | POST | `/admin/model-price/sync-gateway` | root。全部定价行逐个同步，返回 `{ results[], updated, skipped, failed }` |
+| GET | `/admin/model-price/sync-intervals` | root。返回全局自动调价和参数同步间隔，默认 `{"price_minutes":5,"params_minutes":60}`。 |
+| PUT | `/admin/model-price/sync-intervals` | root。提交 `price_minutes` 和 `params_minutes`，均为必填整数，范围 1 到 1440 分钟。一起保存并返回新值，不改模型开关。 |
+| GET | `/admin/model-price/auto-params-summary` | root。返回尚未开启自动同步参数的模型数 `{ total }`，包含停用模型，不受列表筛选或分页影响。 |
+| POST | `/admin/model-price/enable-auto-params` | root。为所有现有模型开启参数同步，返回本次新开启数量 `{ enabled }`。下一轮开始同步，之后可单独关闭。 |
 | POST | `/admin/model-price/clear-labels` | root。清空全部 `model_price.label`（早期网关导入把 description 写进展示名），返回 `{ cleared }`；价格、状态、能力位不动。Web 端随后回退显示模型标识，运营再逐个填自定义展示名 |
 | POST | `/admin/model-price/auto-labels` | root。只给 `label` 为空的模型补上由模型标识生成的可读名（`qwen-image-2.0-pro` → `Qwen Image 2.0 Pro`），已有展示名不动，返回 `{ filled }`；可在「清空展示名」后一键恢复可读名 |
 
-翻译规则（`providers.ParseGatewayParams`）：`duration` 的 `enum` → `durations`，没有 enum 用 `min~max` 展开整数档（超过 16 档视为连续值不展开）；`resolution.enum` → `resolutions`；有 `generate_audio` / `audio` 属性 → 加 `native_audio`；`input_references.items.properties.role`（或 `.type`）的枚举里有 `reference_video`（或 `video`）才同步成 `video_reference`，没有就摘掉——上游 `input` 里写 `video` 不算数，2026-09-18 实测 Kling 3.0 Omni 声明了 video 输入但 role 只有 `first_frame / last_frame / reference_image`，带参考视频报 `Image format is invalid`；`aspect_ratio.enum` 目前没有对应列，只在 `notes` 里回显，不算改动。除 `video_reference` 外能力位只增不减。补充后仍无结构化参数、详情返回 404 或仅有图片尺寸和画质等无需写回的字段时返回 `skipped`。其他网关错误计入 `failed`。
+视频的 `durations` 优先取 `duration.enum` 中的正整数，缺少枚举时按任务校验规则展开整数秒区间（上限 600 秒）。智能时长 `-1` 不写入秒数列表。`resolutions` 取 `resolution.enum`，统一大写、去重并按清晰度排序。能力标签只增不减，`generate_audio` 或 `audio` 对应 `native_audio`，参考视频能力以输入素材表为准。`aspect_ratio.enum` 仅在 `notes` 中回显。没有结构化参数、详情返回 404 或只有无需写回的图片参数时返回 `skipped`，其他网关错误计入 `failed`。
 
 `GET /generation/models` 的 `abilities` 也按同一份 role 枚举定 `video_reference`（图标与这份结论共用一次详情请求，缓存 30 分钟）；网关没给 `input_references` 表时才回退按名推断，不会把 wan3.0-video 这类新模型漏在参考视频清单外。
 

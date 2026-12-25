@@ -63,14 +63,15 @@ type GenerationBatchItem struct {
 	Inputs      string `json:"-" gorm:"type:text;comment:静态输入 [{asset_id,role}]"`
 	Depends     string `json:"-" gorm:"type:text;comment:依赖 [{node_id,role,from,asset_id}]，提交时取依赖节点的产物作为输入；from=last_frame 时先抽末帧"`
 	// FrameAssetId 已经抽好的末帧图。画布用它把下一镜的首帧槽填上。0 表示还没抽到。
-	FrameAssetId int    `json:"frame_asset_id,omitempty" gorm:"-"`
-	Status       string `json:"status" gorm:"type:varchar(20);index;default:'waiting';comment:waiting/submitted/succeeded/failed/skipped/cancelled"`
-	Estimate     int    `json:"estimate" gorm:"default:0"`
-	TaskId       int    `json:"task_id" gorm:"default:0"`
-	AssetId      int    `json:"asset_id" gorm:"default:0"`
-	Attempts     int    `json:"attempts" gorm:"default:0"`
-	Error        string `json:"error" gorm:"type:varchar(500);default:''"`
-	Seq          int    `json:"seq" gorm:"default:0;comment:提交顺序"`
+	FrameAssetId int                  `json:"frame_asset_id,omitempty" gorm:"-"`
+	BrowserFrame *BrowserFrameRequest `json:"browser_frame,omitempty" gorm:"-"`
+	Status       string               `json:"status" gorm:"type:varchar(20);index;default:'waiting';comment:waiting/submitted/succeeded/failed/skipped/cancelled"`
+	Estimate     int                  `json:"estimate" gorm:"default:0"`
+	TaskId       int                  `json:"task_id" gorm:"default:0"`
+	AssetId      int                  `json:"asset_id" gorm:"default:0"`
+	Attempts     int                  `json:"attempts" gorm:"default:0"`
+	Error        string               `json:"error" gorm:"type:varchar(500);default:''"`
+	Seq          int                  `json:"seq" gorm:"default:0;comment:提交顺序"`
 
 	UpdatedAt int64 `json:"updated_at" gorm:"bigint"`
 }
@@ -79,6 +80,15 @@ func (GenerationBatchItem) TableName() string { return "generation_batch_item" }
 
 // BatchDependFromLastFrame 上游是视频：等它成功后抽末帧，再按 Role 挂到本条输入上。
 const BatchDependFromLastFrame = "last_frame"
+
+// 成片工作室将首帧图片或上一镜视频交给浏览器处理，结果沿用 depends 中的 asset_id。
+const BatchDependBrowserFrame = "browser_frame"
+
+type BrowserFrameRequest struct {
+	SourceAssetId int `json:"source_asset_id"`
+	Width         int `json:"width"`
+	Height        int `json:"height"`
+}
 
 // BatchDepend 依赖：取 node_id 在本批次（或画布里已有）的产物，以 role 作为输入。
 // From 为 last_frame 时产物先抽成图片，AssetId 记下抽到的图片，worker 重入不再抽。
@@ -121,7 +131,7 @@ func (i *GenerationBatchItem) SettledFrameAssetId() int {
 		return 0
 	}
 	for _, d := range i.ParseDepends() {
-		if d.From != BatchDependFromLastFrame || d.AssetId <= 0 {
+		if (d.From != BatchDependFromLastFrame && d.From != BatchDependBrowserFrame) || d.AssetId <= 0 {
 			continue
 		}
 		if d.Role != "" && d.Role != "first_frame" {
