@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,7 +51,18 @@ func GenerateVideoCover(videoUrl, videoKey string) (string, error) {
 		return "", errors.New("存储未初始化")
 	}
 	var data []byte
-	if strings.HasPrefix(videoUrl, "http") {
+	if s, ok := configuredStorage().(*OSSStorage); ok && s != nil && isSafeKey(videoKey) && videoUrl == s.BaseUrl+"/"+s.objectKey(videoKey) {
+		ctx, cancel := context.WithTimeout(context.Background(), coverHTTPTimeout)
+		defer cancel()
+		oss, err := s.withVideoInternalEndpoint()
+		if err != nil {
+			return "", err
+		}
+		data, _, _, err = oss.videoSnapshot(ctx, videoKey, 1280)
+		if err != nil {
+			return "", err
+		}
+	} else if strings.HasPrefix(videoUrl, "http") {
 		data = snapshotViaOSS(videoUrl)
 	}
 	if len(data) == 0 {
@@ -74,6 +87,35 @@ func GenerateVideoCover(videoUrl, videoKey string) (string, error) {
 	}
 	// A repair or a parallel thumbnail job must never overwrite an existing cover.
 	return SaveStorageObject(NewStorageKey("cover.jpg"), bytes.NewReader(data))
+}
+
+// OSS 原生截帧，使用存储签名，不依赖 CDN 转发参数或公开读。
+func (s *OSSStorage) videoSnapshot(ctx context.Context, key string, width int) ([]byte, int, int, error) {
+	process := fmt.Sprintf("video/snapshot,t_0,f_jpg,w_%d,h_0,m_fast", width)
+	if !isSafeKey(key) {
+		return nil, 0, 0, errPlaybackOutput
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.objectURL(key)+"?x-oss-process="+url.QueryEscape(process), nil)
+	if err != nil {
+		return nil, 0, 0, errPlaybackOutput
+	}
+	res, err := s.sendPlaybackRequest(req, nil, key)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, 0, 0, errPlaybackOutput
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, coverMaxBytes+1))
+	if err != nil || len(data) > coverMaxBytes {
+		return nil, 0, 0, errMultipartOSS
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 8192 || cfg.Height > 8192 {
+		return nil, 0, 0, errMultipartVideo
+	}
+	return data, cfg.Width, cfg.Height, nil
 }
 
 // EnsureAssetCover 视频资产没有封面时抽帧并写回（异步调用，失败只记日志）。

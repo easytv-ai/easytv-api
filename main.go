@@ -121,9 +121,8 @@ func main() {
 			go service.ServeMediaQueue(context.Background(), concurrency)
 		}
 		go startBackgroundTasks()
-		if service.PlaybackWorkerEnabled() {
-			go service.ServePlaybackQueue(context.Background(), controller.NotifyWorkPublished)
-		}
+		go service.ServeVideoChecks(context.Background())
+		go service.ServePlaybackQueue(context.Background(), controller.NotifyWorkPublished)
 		go monitorAssetStorage()
 	}
 

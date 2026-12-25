@@ -22,6 +22,10 @@ type StorageFile struct {
 	Checksum       string `gorm:"type:char(64)"`
 	Size           int64
 	State          string `gorm:"size:24;index"`
+	// 视频登记后由同环境的后台任务按 ETag 条件读取，独立回填 SHA-256。
+	VideoETag     string `json:"-" gorm:"column:video_etag;size:128;default:null"`
+	VideoCheckAt  int64  `json:"-" gorm:"index;default:null"`
+	VideoCheckTag string `json:"-" gorm:"size:32;default:null"`
 	// 自动补登时记录源站对象代次的摘要，物理清理时再次比对。
 	HistoricalStamp string `json:"-" gorm:"type:char(64);default:null"`
 	PurgeMediaId    int    `json:"-" gorm:"default:null"`

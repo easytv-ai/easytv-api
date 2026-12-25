@@ -169,6 +169,8 @@ func SetAdminRouter(router *gin.Engine) {
 	{
 		// 系统设置
 		rootRouter.GET("/setting", controller.AdminGetSettings)
+		rootRouter.GET("/media/video-config", controller.AdminGetVideoConfig)
+		rootRouter.PUT("/media/video-config", controller.AdminUpdateVideoConfig)
 		rootRouter.PUT("/setting/:key", controller.AdminUpdateSetting)
 		rootRouter.POST("/setting/email/test", middleware.CriticalRateLimit(), controller.AdminSendTestEmail)
 

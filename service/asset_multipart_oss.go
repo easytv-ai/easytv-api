@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -283,37 +282,17 @@ func (s *OSSStorage) checkMergedVideo(ctx context.Context, u *model.AssetMultipa
 }
 
 func (s *OSSStorage) verifyVideo(ctx context.Context, u *model.AssetMultipartUpload, a *model.Asset) (string, error) {
-	res, err := s.videoRequest(ctx, u, "GET", "", nil, nil)
+	res, err := s.videoRequest(ctx, u, "HEAD", "", nil, nil)
 	if err != nil {
 		return "", err
 	}
-	defer res.Body.Close()
+	res.Body.Close()
 	if !matchesVideoObject(res, u) {
 		return "", errMultipartSize
 	}
-	tmp, err := os.CreateTemp("", "easytv-verify-*")
-	if err != nil {
-		return "", errMultipartOSS
-	}
-	defer os.Remove(tmp.Name())
-	defer tmp.Close()
-	hash := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(res.Body, u.Bytes+1))
-	if err != nil || n != u.Bytes {
-		return "", errMultipartOSS
-	}
-	var header [12]byte
-	if _, err = tmp.ReadAt(header[:], 0); err != nil || string(header[4:8]) != "ftyp" {
-		return "", errMultipartVideo
-	}
-	if err = tmp.Close(); err != nil {
-		return "", errMultipartOSS
-	}
-	probe, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	a.Duration, a.Width, a.Height, _ = ProbeMediaInfo(probe, tmp.Name())
-	if a.Duration <= 0 || a.Width <= 0 || a.Height <= 0 {
-		return "", errMultipartVideo
+	etag := strings.Trim(res.Header.Get("ETag"), "\"")
+	if err := s.readVideoHeader(ctx, a, etag); err != nil {
+		return "", err
 	}
 	acl := "default"
 	if s.PublicRead {
@@ -322,5 +301,5 @@ func (s *OSSStorage) verifyVideo(ctx context.Context, u *model.AssetMultipartUpl
 	if err = s.videoXML(ctx, u, "PUT", "?acl", map[string]string{"x-oss-object-acl": acl}, nil, nil); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
+	return etag, nil
 }

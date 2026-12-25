@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"math"
 	"net/http"
-	"os/exec"
 	"path"
 	"strconv"
 	"strings"
@@ -23,7 +23,7 @@ var errPlaybackOutput = errors.New("播放文件尚未通过校验")
 const maxManifestBytes = 1 << 20
 
 // 只接受未加密的独立 TS 点播分片。输出重新生成相对路径，确保 CDN 域名切换后
-// 不会被绝对地址绕过，也不把上游清单中的任意 URL 传给播放器或 FFmpeg。
+// 不会被绝对地址绕过，也不把上游清单中的任意 URL 传给播放器或截帧服务。
 type playbackSegment struct {
 	key     string
 	seconds float64
@@ -100,6 +100,10 @@ func playbackRequest(ctx context.Context, s *OSSStorage, key, method string, bod
 	} else if limit > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", limit-1))
 	}
+	return s.sendPlaybackRequest(req, headers, key)
+}
+
+func (s *OSSStorage) sendPlaybackRequest(req *http.Request, headers map[string]string, key string) (*http.Response, error) {
 	if err := s.signVideoRequest(req, headers, key); err != nil {
 		return nil, errPlaybackOutput
 	}
@@ -212,27 +216,17 @@ func checkPlaybackSegments(ctx context.Context, s *OSSStorage, segments []playba
 }
 
 func checkPlaybackFrame(ctx context.Context, s *OSSStorage, key string, expected IMSOutput) error {
-	// 4K 约 20 Mbps，6 秒的 TS 通常超过 8 MiB。按两倍目标分片长度留余量，限制回源内存。
-	limit := max(int64(8<<20), int64(expected.Bitrate+96)*1000*6*2/8)
-	data, err := playbackRead(ctx, s, key, limit)
-	if err != nil {
+	if !strings.HasPrefix(key, "playback/") {
+		return errPlaybackOutput
+	}
+	data, w, h, err := s.videoSnapshot(ctx, key, 0)
+	if errors.Is(err, errPlaybackTransient) {
 		return err
 	}
-	// 只看显示比例无法区分非方形像素拉伸与真实高清码流。复用首尾分片，不额外回源。
-	probe := exec.CommandContext(ctx, FFprobeBin(), "-v", "error", "-protocol_whitelist", "pipe", "-f", "mpegts",
-		"-select_streams", "v:0", "-show_entries", "stream=codec_type,width,height", "-of", "json", "pipe:0")
-	probe.Stdin = bytes.NewReader(data)
-	info, err := probe.Output()
-	if err != nil {
+	if err != nil || w != expected.Width || h != expected.Height {
 		return errPlaybackOutput
 	}
-	if _, w, h, _ := parseMediaInfo(info); w != expected.Width || h != expected.Height {
-		return errPlaybackOutput
-	}
-	cmd := exec.CommandContext(ctx, FFmpegBin(), "-v", "error", "-nostdin", "-threads", "1", "-protocol_whitelist", "pipe",
-		"-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=2:2", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1")
-	cmd.Stdin = bytes.NewReader(data)
-	if frame, err := cmd.Output(); err != nil || len(frame) != 4 {
+	if _, err := jpeg.Decode(bytes.NewReader(data)); err != nil {
 		return errPlaybackOutput
 	}
 	return nil

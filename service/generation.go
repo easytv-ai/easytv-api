@@ -81,10 +81,22 @@ func FindProvider(taskType, modelName string) GenerationProvider {
 
 // ListModels 全部可用模型（GET /generation/models）。
 func ListModels() []ModelInfo {
+	return ListModelsWithPrices(nil)
+}
+
+// ListModelsWithPrices 让按定价表提供清单的厂商复用本次查询。nil 表示由厂商自行加载。
+func ListModelsWithPrices(prices []*model.ModelPrice) []ModelInfo {
+	type priceProvider interface {
+		ModelsFromPrices([]*model.ModelPrice) []ModelInfo
+	}
 	providerMu.RLock()
 	defer providerMu.RUnlock()
 	list := make([]ModelInfo, 0)
 	for _, p := range providers {
+		if priced, ok := p.(priceProvider); ok && prices != nil {
+			list = append(list, priced.ModelsFromPrices(prices)...)
+			continue
+		}
 		list = append(list, p.Models()...)
 	}
 	return list

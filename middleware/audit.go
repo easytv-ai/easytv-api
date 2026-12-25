@@ -150,6 +150,7 @@ var auditRouteActions = map[string]string{
 
 	// ---- 生成网关 ----
 	"PUT /admin/gateway/config":         "gateway.config_update",
+	"PUT /admin/media/video-config":     "media.video_config_update",
 	"POST /admin/gateway/models/import": "gateway.models_import",
 
 	// ---- AI 对话 ----

@@ -33,11 +33,17 @@ func InitSettingMap() error {
 	return nil
 }
 
-// GetSetting 读取配置（内存优先，缺失回查 DB）。
-func GetSetting(key string) string {
+// CachedSetting 仅查已同步的快照。可选配置缺失时无需每次请求都回查数据库。
+func CachedSetting(key string) (string, bool) {
 	settingMapMu.RLock()
 	val, ok := settingMap[key]
 	settingMapMu.RUnlock()
+	return val, ok
+}
+
+// GetSetting 读取配置（内存优先，缺失回查 DB）。
+func GetSetting(key string) string {
+	val, ok := CachedSetting(key)
 	if ok {
 		return val
 	}

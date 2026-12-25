@@ -307,6 +307,13 @@ var modelFactsState = struct {
 	inflight: map[string]*modelFactsCall{},
 }
 
+// CachedModelIcon 对话菜单只读已知图标。完整清单刷新期间仍可沿用旧图标。
+func CachedModelIcon(name string) string {
+	modelFactsState.mu.Lock()
+	defer modelFactsState.mu.Unlock()
+	return modelFactsState.items[strings.TrimSpace(name)].facts.Icon
+}
+
 // ModelFactsOf 给 GET /generation/models 用：按模型返回图标和输入能力。
 // 网关列表（/pricing）没有这些，只在 /pricing/detail。这里按模型缓存，同一个名字并发只打一次网关，
 // 模型菜单不必再由浏览器逐个打详情。

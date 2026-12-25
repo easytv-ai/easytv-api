@@ -372,16 +372,17 @@
 | PUT | `/user/asset/:id` | 重命名当前空间本人的资产 | `{ name }`，去掉首尾空白后 1 到 200 字符，无控制字符。返回 `{ name }`，不移动文件 |
 | POST | `/user/asset/upload` | 上传（multipart） | 字段 `file`，可选 `project_id`、`source`（默认 `upload`，用途见下文），返回 asset。请求体限制为 `UPLOAD_MAX_MB` 加 1 MB 表单余量，超限拒绝。可选请求头 `Idempotency-Key` 最长 256 字节，同键同内容重试返回原资产，冲突拒绝。上传预占有效期 30 分钟，写入资产时重新核验项目权限和空间。小文件走此接口 |
 | POST | `/user/asset/upload/init` | 大文件 OSS 分片直传：预占并签发分片 PUT 地址 | JSON：`filename`、`size`、`mime`，可选 `source`、`project_id`、`canvas_id`、`library_category`、`header`（文件头 Base64，加工/成片用途必填）。需已配置阿里云 OSS。单文件上限 `UPLOAD_DIRECT_MAX_MB`（默认 2048）。成功返回 `{ ticket, key, upload_id, part_size, part_count, parts:[{number,url}], expires_at }`；幂等命中已完成上传时返回 `{ asset }`。未配置 OSS 时 `reason=direct_unavailable`，前端回退到 `/user/asset/upload` |
-| POST | `/user/asset/upload/complete` | 合并分片并登记资产 | JSON `{ ticket }`。核对分片与合并大小，开启存储追踪的视频会按 ETag 核对原件并流式计算 SHA-256。返回与 `/user/asset/upload` 相同的 asset |
+| POST | `/user/asset/upload/complete` | 合并分片并登记资产 | JSON `{ ticket }`。核对分片与合并大小，开启存储追踪的视频按 ETag 核对原件，后台异步流式计算 SHA-256。返回与 `/user/asset/upload` 相同的 asset |
 | POST | `/user/asset/upload/abort` | 取消未完成的直传 | JSON `{ ticket }`。中止 OSS 分片并释放预占 |
 | POST | `/user/asset/multipart/init` | 大视频上传会话 | `{upload_key, name, mime, size, project_id?, canvas_id?, library_category?, source?}`。仅 MP4/MOV，最大 2 GiB。`enabled=false` 时走原上传。相同上传键返回已有 `asset` 或 `session_id, part_size, parts, processing?, expired?`。详见[部署与验收](docs/community-playback.md) |
 | POST | `/user/asset/multipart/part` | 签发分片 PUT 地址 | `{session_id, part_number, part_numbers?}`，编号从 1 起，每批最多 6 片，返回 `url` 和可选的 `urls`。向 OSS 上传时使用 `application/octet-stream` |
-| POST | `/user/asset/multipart/complete` | 合并并登记视频 | `{session_id}`，返回资产。丢失响应后用相同的上传键查询 init |
+| POST | `/user/asset/multipart/complete` | 合并并登记视频 | `{session_id}`，验证 OSS 对象、大小和视频索引后返回资产，后台计算 SHA-256。丢失响应后用相同的上传键查询 init |
 | POST | `/user/asset/multipart/abort` | 取消未完成上传 | `{session_id}`，仅对当前空间有权限的会话生效 |
 | POST | `/user/asset/remove` | 从指定列表移除一条或多条记录 | 必传 `{ids, scope}`，`ids` 为 1 到 100 个互不重复的正整数，`scope` 取 `library`、`upload` 或 `generated`。确认清理文件时同时传 `purge_files:true` 和 `purge_ids`。返回 `removed` 和 `missing`，见 14.1 |
 | GET | `/user/asset/storage-summary` | 当前空间用量核对 | `legacy_bytes` 为有效行大小之和，`tracked_bytes` 按有效文件 ID 去重。兼容字段 `trash_bytes` 仅含该空间内只关联软删行的已确认文件。`unresolved_count` 含软删行，`protected_count` 只统计已知强依赖 |
 | POST | `/user/self/mobile` | 绑定 / 换绑手机号 | `{ mobile, code }`，验证码走 `GET /sms/verification`；短信注册账号的 username 同步改为新号 |
 | GET | `/generation/models` | 可用模型（匿名） | 返回 `[{ provider, model, type, label }]` |
+| GET | `/generation/models?view=chat` | 对话菜单（匿名） | 仅返回文本模型，包含生效积分价和已缓存的图标。跳过网关详情、健康和留用率统计，输入能力等以完整清单为准。 |
 | GET | `/generation/models/detail` | 模型详情（匿名，见 28） | `model?`（兼容 `model_name`）；返回积分定价 + 网关展示元数据 |
 | POST | `/user/task` | 创建生成任务 | `{ type, model, prompt, params, inputs, canvas_id?, node_id?, project_id? }` |
 | GET | `/user/task` | 任务列表 | `canvas_id?, status?, page, page_size` ，另支持 `keyword`（提示词 / 模型 / 单号）、`active=1`（只看进行中） |
@@ -434,7 +435,7 @@
 - 自动巡检按 `notice_days` 提前发送 `system` 站内消息，遵守平台及用户的系统消息开关。每轮按素材本人、空间和来源页合并，已提醒的素材不重复发送，解除引用后重新获得保护期的除外。跳转地址为 `/assets?source=generated|upload&retention=expiring&team_id=空间编号`，个人空间编号为 0。
 - 来源项目仍存在或可恢复的普通生成、合成、上传和引入记录不自动过期，不参与到期提醒和试算。活跃项目下未收录且无引用的记录返回 `retention_status=project`，省略 `source_expires_at`，仍可通过 `retention=unused` 查找和主动清理。管理端资产列表用 `project_retained` 表示已核实来源项目仍在。来源项目彻删后，保留的已登记记录至少再享有一个保护期。
 - 资产页确认清理最后入口时，来源项目仍活跃也允许立即核验并清理独占且无引用的文件。项目回收站、其他引用、收录和文件身份核验仍生效。已在旧规则下过期的项目记录不会自动恢复，仍有来源项目的原文件不会继续自动清理。
-- 上传可附 `canvas_id` 由服务端核对所属项目与编辑权限。普通上传可附 `library_category` 同时收录。单文件限制之外，按上传者限制请求频率与最近 5 分钟上传量（`UPLOAD_BURST_MB` 默认 2048 MiB）。保留幂等预占和媒体格式检查。文件达到 64 MiB 时，创作端使用 OSS 分片直传。MP4/MOV 素材和成片优先走 `/user/asset/multipart/init` 断点续传。未启用续传、旧版缺少该接口或其他类型文件走 `/user/asset/upload/init`。存储不支持直传时回退中转上传，仍受 `UPLOAD_MAX_MB` 限制。
+- 上传可附 `canvas_id` 由服务端核对所属项目与编辑权限。普通上传可附 `library_category` 同时收录。单文件限制之外，按上传者限制请求频率与最近 5 分钟上传量（`UPLOAD_BURST_MB` 默认 2048 MiB）。保留幂等预占和媒体格式检查。发布作品时视频优先使用 OSS 直传，普通素材达到 64 MiB 时使用直传。MP4/MOV 素材和成片优先走 `/user/asset/multipart/init` 断点续传。未启用续传、旧版缺少该接口或其他类型文件走 `/user/asset/upload/init`。存储不支持直传时回退中转上传，仍受 `UPLOAD_MAX_MB` 限制。
 - 旧 `storage-summary` 只做兼容统计。`source_expires_at` 为预计过期的 Unix 秒，受保护或未启用的来源不显示倒计时。`source_remove_reason` 区分 `manual`、`expired` 和 `project`。项目来源与实际使用位置独立。
 - 加工文件和明确标记的辅助附件满 7 天且无引用后可自动软删除，再保留 30 天。历史记录缺少文件登记时，后台先[核验源文件并补登](docs/asset-reconcile.md#源站自动核验)，无法核实则保留。历史软删的加工文件和附件从独立引用复核通过起另保留 30 天。到期重新检查原件与封面，确认无引用才进入彻底删除队列。普通上传不因当过头像或封面而自动清理。详见[上传与回收](docs/asset-protection.md#上传用途与自动回收)。
 - 收录不改文件、ID、来源或空间，不触发额外上传。取消收录保留现有来源和引用。原来源已移除的有效资产可从画布重新收录，上传记录或生成历史不会重新出现。已收录加工文件免于自动回收。

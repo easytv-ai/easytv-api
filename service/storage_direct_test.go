@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -79,7 +80,11 @@ func TestDirectUploadChecksum(t *testing.T) {
 				t.Fatalf("assembly: %q %v", url, err)
 			}
 			if trackedVideo {
-				if checksum != uploadDigest(video) || reads != 1 {
+				if checksum != etag || reads != 0 {
+					t.Fatal("merge must not read entire object")
+				}
+				digest, err := videoChecksum(context.Background(), store, ticket.Key, ticket.Size, etag)
+				if err != nil || digest != uploadDigest(video) || reads != 1 {
 					t.Fatalf("incorrect SHA-256 or read count %d", reads)
 				}
 			} else if checksum != etag || reads != 0 {
@@ -99,7 +104,6 @@ func TestDirectVideoChecksumRejectsChangedObject(t *testing.T) {
 		{"changed", "other", video, 200},
 		{"incomplete", "tag", video[:11], 200},
 		{"overrun", "tag", video + "x", 200},
-		{"invalid container", "tag", "0000ftypavif", 200},
 		{"precondition", "tag", video, 412},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,7 +113,7 @@ func TestDirectVideoChecksumRejectsChangedObject(t *testing.T) {
 				res.Header.Set("ETag", tc.tag)
 				return res, nil
 			})}
-			if got, err := directVideoChecksum(store, ticket, "tag", true); err == nil || got != "" {
+			if got, err := videoChecksum(context.Background(), store, ticket.Key, ticket.Size, "tag"); err == nil || got != "" {
 				t.Fatal("invalid source must never produce a checksum")
 			}
 		})

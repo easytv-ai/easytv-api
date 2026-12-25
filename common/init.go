@@ -52,6 +52,11 @@ var LogDir = "./logs"
 // exampleCryptoSecret .env.example 里的占位值：长度够，但是公开的。
 const exampleCryptoSecret = "please-change-me-to-a-long-random-string"
 
+// HasPrivateCryptoSecret 避免用公开的示例值加密后台保存的云凭据。
+func HasPrivateCryptoSecret() bool {
+	return len(CryptoSecret) >= 16 && CryptoSecret != exampleCryptoSecret
+}
+
 // InitEnv 解析环境变量到全局配置。
 func InitEnv() {
 	Port = GetEnvOrDefault("PORT", 8383)

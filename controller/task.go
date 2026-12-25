@@ -104,22 +104,39 @@ func taskView(t *model.GenerationTask) map[string]any {
 
 // GetGenerationModels 可用模型列表（GET /generation/models，匿名），附带积分定价。
 func GetGenerationModels(c *gin.Context) {
-	models := service.ListModels()
-	prices, _ := model.GetModelPrices(true)
-	model.FillModelPricesEffective(prices)
+	chat := c.Query("view") == "chat"
+	prices, err := model.GetModelPrices(true)
+	if err != nil {
+		common.ApiErrorMsg(c, "模型列表加载失败")
+		return
+	}
+	models := service.ListModelsWithPrices(prices)
 	priceByModel := map[string]*model.ModelPrice{}
+	now := common.GetTimestamp()
 	for _, p := range prices {
+		if chat && p.Type != model.TaskTypeText {
+			continue
+		}
+		p.FillEffective(now)
 		priceByModel[p.Model] = p
 	}
-	health := service.CachedModelHealth()
-	keep := service.CachedModelKeep()
-	names := make([]string, 0, len(models))
-	for _, m := range models {
-		names = append(names, m.Model)
+	var health map[string]*service.ModelHealthStat
+	var keep map[string]*service.ModelKeepStat
+	var icons map[string]providers.ModelFacts
+	if !chat {
+		health = service.CachedModelHealth()
+		keep = service.CachedModelKeep()
+		names := make([]string, 0, len(models))
+		for _, m := range models {
+			names = append(names, m.Model)
+		}
+		icons = providers.ModelFactsOf(names)
 	}
-	icons := providers.ModelFactsOf(names)
 	items := make([]gin.H, 0, len(models))
 	for _, m := range models {
+		if chat && m.Type != model.TaskTypeText {
+			continue
+		}
 		facts := icons[m.Model]
 		item := gin.H{
 			"provider":               m.Provider,
@@ -140,14 +157,29 @@ func GetGenerationModels(c *gin.Context) {
 			"effective_points_per_unit":        0,
 			"effective_member_points_per_unit": 0,
 			"campaign_promo_label":             "",
-			// 该模型支持的时长（秒）与分辨率；空数组表示不限，前端据此限制选项
-			"durations":   []int{},
-			"resolutions": []string{},
-			// 图片模型接收参考图 / 原图的方式（none / edits / url），前端据此决定能不能做局部编辑、带参考图
-			"image_input": "",
-			// 媒体后处理能力（API.md 23）：模型能做哪些素材后处理，前端据此点亮工具条上的 AI 按钮
-			"abilities": []string{},
 		}
+		p := priceByModel[m.Model]
+		if p != nil {
+			item["unit"] = p.Unit
+			item["points_per_unit"] = p.PointsPerUnit
+			item["member_points_per_unit"] = p.MemberPointsPerUnit
+			item["priced"] = true
+			item["promo_points_per_unit"] = p.PromoPointsPerUnit
+			item["promo_label"] = p.PromoLabel
+			item["promo_starts_at"] = p.PromoStartsAt
+			item["promo_ends_at"] = p.PromoEndsAt
+			item["promo_active"] = p.PromoActive
+			item["effective_points_per_unit"] = p.EffectivePointsPerUnit
+			item["effective_member_points_per_unit"] = p.EffectiveMemberPointsPerUnit
+			item["campaign_promo_label"] = p.CampaignPromoLabel
+		}
+		if chat {
+			item["icon"] = providers.CachedModelIcon(m.Model)
+			items = append(items, item)
+			continue
+		}
+		// 空数组表示不限时长和分辨率。图片模型额外声明原图输入方式。
+		item["durations"], item["resolutions"], item["image_input"] = []int{}, []string{}, ""
 		if m.Type == model.TaskTypeImage {
 			item["image_input"] = model.InferImageInput(m.Model)
 		}
@@ -166,19 +198,7 @@ func GetGenerationModels(c *gin.Context) {
 		if k := keep[m.Model]; k != nil {
 			item["recent_keep_total"], item["recent_keep_rate"], item["recent_pulls_per_keep"] = k.Total, k.KeepRate, k.PullsPerKeep
 		}
-		if p := priceByModel[m.Model]; p != nil {
-			item["unit"] = p.Unit
-			item["points_per_unit"] = p.PointsPerUnit
-			item["member_points_per_unit"] = p.MemberPointsPerUnit
-			item["priced"] = true
-			item["promo_points_per_unit"] = p.PromoPointsPerUnit
-			item["promo_label"] = p.PromoLabel
-			item["promo_starts_at"] = p.PromoStartsAt
-			item["promo_ends_at"] = p.PromoEndsAt
-			item["promo_active"] = p.PromoActive
-			item["effective_points_per_unit"] = p.EffectivePointsPerUnit
-			item["effective_member_points_per_unit"] = p.EffectiveMemberPointsPerUnit
-			item["campaign_promo_label"] = p.CampaignPromoLabel
+		if p != nil {
 			item["abilities"] = p.EffectiveAbilities()
 			applyModelOptions(item, p, facts)
 			if p.Factors != nil {

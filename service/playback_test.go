@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -180,6 +181,10 @@ type playbackFakeClient struct {
 	count int
 }
 
+func (m *playbackFakeClient) probePlayback(context.Context, *model.PlaybackJob) error {
+	return errPlaybackSource
+}
+
 func (m *playbackFakeClient) Submit(_ context.Context, key, token string, outputs []IMSOutput) (string, error) {
 	m.count++
 	if key != "source.mp4" || len(outputs) != 4 || token == "" || m.token != "" && m.token != token {
@@ -234,6 +239,9 @@ func TestPlaybackEndToEnd(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		if r.Method == "GET" && strings.HasSuffix(key, ".ts") && !strings.HasPrefix(r.URL.Query().Get("x-oss-process"), "video/snapshot,t_0,") {
+			t.Error("expected cloud snapshot")
+		}
 		w.Header().Set("Content-Length", fmt.Sprint(len(data)))
 		if r.Method == "GET" {
 			_, _ = w.Write(data)
@@ -252,15 +260,12 @@ func TestPlaybackEndToEnd(t *testing.T) {
 		t.Fatalf("missing segment %v", err)
 	}
 	t.Run("decode_and_publish", func(t *testing.T) {
-		if !FFmpegAvailable() || !FFprobeAvailable() {
-			t.Skip("requires ffmpeg and ffprobe for TS checks")
-		}
 		for _, size := range []struct{ w, h int }{{480, 854}, {720, 1280}, {1080, 1920}} {
-			color := fmt.Sprintf("color=size=%dx%d:rate=6:duration=1", size.w, size.h)
-			data, err := exec.CommandContext(ctx, FFmpegBin(), "-loglevel", "error", "-f", "lavfi", "-i", color, "-c:v", "libx264", "-threads", "1", "-f", "mpegts", "pipe:1").Output()
-			if err != nil {
+			var frame bytes.Buffer
+			if err := jpeg.Encode(&frame, image.NewGray(image.Rect(0, 0, size.w, size.h)), nil); err != nil {
 				t.Fatal(err)
 			}
+			data := frame.Bytes()
 			mu.Lock()
 			dir := fmt.Sprintf("%dp/", size.w)
 			objects[dir+"index.m3u8"] = objects["480p/index.m3u8"]

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os/exec"
 	"path"
 	"strings"
 	"time"
@@ -22,12 +21,12 @@ var (
 )
 
 func PlaybackWorkerEnabled() bool {
-	return common.GetEnvOrDefaultBool("COMMUNITY_IMS_WORKER_ENABLED", common.GetEnvOrDefaultBool("COMMUNITY_IMS_ENABLED", false))
+	return currentVideoConfig().workerEnabled()
 }
 
-func playbackStorage() (*OSSStorage, error) {
+func (cfg videoConfig) playbackStorage() (*OSSStorage, error) {
 	s, err := videoOSSStore()
-	if err != nil || s.Endpoint != "oss-"+strings.TrimSpace(common.GetEnvOrDefaultString("IMS_REGION", "cn-hangzhou"))+".aliyuncs.com" {
+	if err != nil || s.Endpoint != "oss-"+cfg.region()+".aliyuncs.com" {
 		return nil, errPlaybackConfig
 	}
 	return s, nil
@@ -47,7 +46,7 @@ func playbackSource(s *OSSStorage, a *model.Asset) (*model.PlaybackJob, error) {
 	if a.FileId > 0 {
 		var f model.StorageFile
 		if err := model.DB.Where("id = ? AND state = ? AND object_identity = ?", a.FileId, model.FileReady, target.ObjectIdentity).First(&f).Error; err != nil ||
-			len(f.Checksum) != 64 || (a.Size > 0 && f.Size != a.Size) {
+			(a.Size > 0 && f.Size != a.Size) || (len(f.Checksum) != 64 && !pendingVideoMatches(s, a.StorageKey, &f)) {
 			return nil, errPlaybackSource
 		}
 	}
@@ -55,17 +54,15 @@ func playbackSource(s *OSSStorage, a *model.Asset) (*model.PlaybackJob, error) {
 }
 
 func PreparePlayback(a *model.Asset) (*model.PlaybackJob, error) {
-	if !common.GetEnvOrDefaultBool("COMMUNITY_IMS_ENABLED", false) {
+	cfg := currentVideoConfig()
+	if !cfg.imsEnabled() {
 		return nil, nil
 	}
-	s, err := playbackStorage()
+	s, err := cfg.playbackStorage()
 	if err != nil {
 		return nil, err
 	}
-	if _, err := NewIMSClient(); err != nil {
-		return nil, errPlaybackConfig
-	}
-	if PlaybackWorkerEnabled() && (!FFmpegAvailable() || !FFprobeAvailable()) {
+	if _, err := cfg.imsClient(); err != nil {
 		return nil, errPlaybackConfig
 	}
 	return playbackSource(s, a)
@@ -124,29 +121,8 @@ func playbackOutputs(j *model.PlaybackJob) ([]IMSOutput, error) {
 	return out, nil
 }
 
-// 旧上传入口有部分成片未记录尺寸。只探测已核对的本桶对象，禁用播放列表与本地文件协议。
-func probePlayback(ctx context.Context, s *OSSStorage, j *model.PlaybackJob) error {
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	data, err := exec.CommandContext(ctx, FFprobeBin(), "-v", "error", "-protocol_whitelist", "https,http,tcp,tls",
-		"-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv", "-select_streams", "v:0",
-		"-show_entries", "format=duration:stream=codec_type,width,height:stream_tags=rotate:stream_side_data=rotation",
-		"-of", "json", s.objectURL(j.InputKey)).Output()
-	if err != nil {
-		return errPlaybackSource
-	}
-	d, width, height, _ := parseMediaInfo(data)
-	if width <= 0 || height <= 0 {
-		return errPlaybackSource
-	}
-	j.Width, j.Height = width, height
-	if d > 0 && !math.IsInf(d, 0) {
-		j.Duration = d
-	}
-	return nil
-}
-
 type playbackClient interface {
+	probePlayback(context.Context, *model.PlaybackJob) error
 	Submit(context.Context, string, string, []IMSOutput) (string, error)
 	Poll(context.Context, string, []IMSOutput) (bool, error)
 }
@@ -154,7 +130,7 @@ type playbackClient interface {
 // 同一尝试始终使用同一个幂等令牌，避免提交成功、落库前进程退出时重复收费。
 func runPlaybackStep(ctx context.Context, client playbackClient, s *OSSStorage, j *model.PlaybackJob) error {
 	if j.Width == 0 || j.Height == 0 {
-		if err := probePlayback(ctx, s, j); err != nil {
+		if err := client.probePlayback(ctx, j); err != nil {
 			return err
 		}
 	}
@@ -248,15 +224,6 @@ func playbackFailure(err error) string {
 
 // 每个 API 进程串行调度，轮询期间不占用剪辑与合成的 FFmpeg 槽位。
 func ServePlaybackQueue(ctx context.Context, onPublish func(*model.Work)) {
-	if !FFmpegAvailable() || !FFprobeAvailable() {
-		common.SysError("社区视频处理未启动，缺少 FFmpeg 或 ffprobe")
-		return
-	}
-	client, err := NewIMSClient()
-	if err != nil {
-		common.SysError(errPlaybackConfig.Error())
-		return
-	}
 	var delay time.Duration
 	for {
 		select {
@@ -265,8 +232,14 @@ func ServePlaybackQueue(ctx context.Context, onPublish func(*model.Work)) {
 		case <-time.After(delay):
 		}
 		delay = 3 * time.Second
-		s, err := playbackStorage()
-		if err != nil {
+		// 每次领取前读取同一份设置，允许运行中开关队列、修正路径及更换凭据。
+		cfg := currentVideoConfig()
+		if !cfg.workerEnabled() {
+			continue
+		}
+		s, err := cfg.playbackStorage()
+		client, clientErr := cfg.imsClient()
+		if err != nil || clientErr != nil {
 			common.SysError(errPlaybackConfig.Error())
 			delay = time.Minute
 			continue

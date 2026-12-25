@@ -143,6 +143,13 @@ func (p *EasyAPIProvider) Models() []service.ModelInfo {
 	if err != nil {
 		return nil
 	}
+	return p.ModelsFromPrices(prices)
+}
+
+func (p *EasyAPIProvider) ModelsFromPrices(prices []*model.ModelPrice) []service.ModelInfo {
+	if len(p.models) > 0 {
+		return p.models
+	}
 	list := make([]service.ModelInfo, 0, len(prices))
 	for _, mp := range prices {
 		list = append(list, service.ModelInfo{

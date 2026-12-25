@@ -35,6 +35,24 @@ func imsTestClient(t *testing.T, transport imsTransport) *IMSClient {
 	return c
 }
 
+func TestIMSProbePlayback(t *testing.T) {
+	client := imsTestClient(t, func(r *http.Request) (*http.Response, error) {
+		var input struct{ Type, Media string }
+		if r.Header.Get("x-acs-action") != "SubmitSyncMediaInfoJob" || r.Header.Get("Authorization") == "" || json.Unmarshal([]byte(r.URL.Query().Get("Input")), &input) != nil || input.Type != "OSS" || input.Media != "oss://demo-bucket/easytv/day/clip.webm" {
+			t.Fatal("expected signed IMS media probe for bucket object")
+		}
+		return imsReply(200, `{"MediaInfoJob":{"Status":"Success","MediaInfoProperty":{"FileBasicInfo":{"Duration":"5.5"},"VideoStreamInfoList":[{"Width":"1920","Height":"1080","Rotate":"-90"}]}}}`)
+	})
+	j := &model.PlaybackJob{InputKey: "day/clip.webm"}
+	if err := client.probePlayback(context.Background(), j); err != nil || j.Width != 1080 || j.Height != 1920 || j.Duration != 5.5 {
+		t.Fatalf("cloud metadata: %+v, %v", j, err)
+	}
+	j.InputKey = "../escape"
+	if !errors.Is(client.probePlayback(context.Background(), j), errPlaybackSource) {
+		t.Fatal("accepted unsafe input")
+	}
+}
+
 func imsReply(code int, body string) (*http.Response, error) {
 	return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body))}, nil
 }

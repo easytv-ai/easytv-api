@@ -46,11 +46,10 @@ var (
 	videoKeyPattern      = regexp.MustCompile(`^[!-~]{16,128}$`)
 	videoSessionPattern  = regexp.MustCompile(`^[a-f0-9]{32}$`)
 	videoPrefixPattern   = regexp.MustCompile(`^[a-zA-Z0-9._~/-]*$`)
-	verifyVideoSlots     = make(chan struct{}, 2)
 )
 
 func videoStore() (*OSSStorage, error) {
-	if !common.GetEnvOrDefaultBool("OSS_MULTIPART_ENABLED", false) || !model.StorageTrackingEnabled(model.DB) {
+	if !currentVideoConfig().multipartEnabled() || !model.StorageTrackingEnabled(model.DB) {
 		return nil, errMultipartDisabled
 	}
 	return videoOSSStore()
@@ -219,7 +218,7 @@ func loadVideoReservation(u *model.AssetMultipartUpload) (*UploadReservation, *m
 
 func InitVideoUpload(ctx context.Context, user, team int, req VideoUploadRequest) (*VideoUploadStatus, error) {
 	s, err := videoStore()
-	if err != nil || !FFprobeAvailable() {
+	if err != nil {
 		return &VideoUploadStatus{}, nil
 	}
 	u, err := req.session(user, team)
@@ -340,7 +339,7 @@ func SignVideoParts(user, team int, id string, first int, parts []int) (*VideoPa
 // 合并、校验和取消互斥，进程异常退出后可自动重试。计费结转另由事务保障。
 func leaseVideo(u *model.AssetMultipartUpload) (func(), error) {
 	now := common.GetTimestamp()
-	until := now + 900
+	until := now + 120
 	result := model.DB.Model(u).Where("lease_until <= ?", now).Update("lease_until", until)
 	if result.Error != nil || result.RowsAffected != 1 {
 		return nil, errMultipartBusy
@@ -362,20 +361,13 @@ func CompleteVideoUpload(ctx context.Context, user, team int, id string) (*model
 	if err != nil || asset != nil {
 		return asset, err
 	}
-	select {
-	case verifyVideoSlots <- struct{}{}:
-		defer func() { <-verifyVideoSlots }()
-	default:
-		return nil, errMultipartBusy
-	}
-	// 客户端超时可重试；一旦开始合并尽量完成登记，不重复拉取整部视频。
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
 	if err = s.mergeVideo(ctx, u); err != nil {
 		return nil, err
 	}
 	asset = s.videoAsset(u)
-	hash, err := s.verifyVideo(ctx, u, asset)
+	etag, err := s.verifyVideo(ctx, u, asset)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +375,7 @@ func CompleteVideoUpload(ctx context.Context, user, team int, id string) (*model
 		return nil, err
 	}
 	err = r.commitUpload(asset, func(tx *gorm.DB) error {
-		return model.FinishStorageFile(tx, u.FileId, asset.Url, hash, u.Bytes, true)
+		return finishVideoFile(tx, u.FileId, asset.Url, etag, u.Bytes)
 	})
 	if err != nil {
 		return nil, errStorageCheck

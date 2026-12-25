@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
@@ -18,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"easytv-api/common"
+	"easytv-api/model"
 )
 
 // IMSOutput 与 OSSStorage 使用相同的相对 key。Bitrate 只计视频，单位 Kbps。
@@ -47,7 +48,7 @@ var (
 )
 
 func NewIMSClient() (*IMSClient, error) {
-	return newIMSClient(common.GetEnvOrDefaultString)
+	return currentVideoConfig().imsClient()
 }
 
 func newIMSClient(getenv func(string, string) string) (*IMSClient, error) {
@@ -214,6 +215,66 @@ func (c *IMSClient) Poll(ctx context.Context, parentJobID string, outputs []IMSO
 }
 
 func (c *IMSClient) call(ctx context.Context, action string, query url.Values) (*imsParentJob, error) {
+	result, err := c.request(ctx, action, query)
+	if err != nil {
+		return nil, err
+	}
+	if !imsIdentifier.MatchString(result.TranscodeParentJob.ParentJobId) {
+		return nil, fmt.Errorf("IMS %s 返回异常", action)
+	}
+	return &result.TranscodeParentJob, nil
+}
+
+type imsResponse struct {
+	Code, RequestId    string
+	TranscodeParentJob imsParentJob
+	MediaInfoJob       struct {
+		Status            string
+		MediaInfoProperty struct {
+			FileBasicInfo       struct{ Duration string }
+			VideoStreamInfoList []struct{ Width, Height, Rotate, Duration string }
+		}
+	}
+}
+
+// 旧资产或非 MP4 上传可能缺尺寸，只在后台读取已核对的本桶源文件信息。
+func (c *IMSClient) probePlayback(ctx context.Context, j *model.PlaybackJob) error {
+	if !imsSafeKey(j.InputKey) {
+		return errPlaybackSource
+	}
+	input, _ := json.Marshal(map[string]string{"Type": "OSS", "Media": c.root + j.InputKey})
+	res, err := c.request(ctx, "SubmitSyncMediaInfoJob", url.Values{"Input": {string(input)}})
+	if err != nil {
+		if IsIMSTerminal(err) {
+			return err
+		}
+		return errPlaybackTransient
+	}
+	info := res.MediaInfoJob.MediaInfoProperty
+	if strings.HasPrefix(strings.ToLower(res.MediaInfoJob.Status), "fail") || len(info.VideoStreamInfoList) == 0 {
+		return errPlaybackSource
+	}
+	stream := info.VideoStreamInfoList[0]
+	w, _ := strconv.Atoi(stream.Width)
+	h, _ := strconv.Atoi(stream.Height)
+	if w <= 0 || h <= 0 {
+		return errPlaybackSource
+	}
+	if rot, _ := strconv.Atoi(stream.Rotate); rot%180 == 90 || rot%180 == -90 {
+		w, h = h, w
+	}
+	j.Width, j.Height = w, h
+	duration, err := strconv.ParseFloat(info.FileBasicInfo.Duration, 64)
+	if err != nil || duration <= 0 {
+		duration, _ = strconv.ParseFloat(stream.Duration, 64)
+	}
+	if duration > 0 && !math.IsInf(duration, 0) {
+		j.Duration = duration
+	}
+	return nil
+}
+
+func (c *IMSClient) request(ctx context.Context, action string, query url.Values) (*imsResponse, error) {
 	u := url.URL{Scheme: "https", Host: c.host, Path: "/", RawQuery: strings.ReplaceAll(query.Encode(), "+", "%20")}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), nil)
 	if err != nil {
@@ -235,10 +296,7 @@ func (c *IMSClient) call(ctx context.Context, action string, query url.Values) (
 		return nil, fmt.Errorf("IMS %s 请求失败", action)
 	}
 	defer resp.Body.Close()
-	var result struct {
-		Code, RequestId    string
-		TranscodeParentJob imsParentJob
-	}
+	var result imsResponse
 	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result)
 	code := resp.StatusCode
 	if code != http.StatusOK || result.Code != "" && result.Code != "Success" {
@@ -255,13 +313,13 @@ func (c *IMSClient) call(ctx context.Context, action string, query url.Values) (
 		}
 		return nil, imsTerminalError{failure}
 	}
-	if err != nil || !imsIdentifier.MatchString(result.TranscodeParentJob.ParentJobId) {
+	if err != nil {
 		return nil, fmt.Errorf("IMS %s 返回异常", action)
 	}
-	return &result.TranscodeParentJob, nil
+	return &result, nil
 }
 
-// 阿里云 OpenAPI ACS3 签名。两个接口都是 POST /，空请求体，参数按 RFC3986 编码。
+// 阿里云 OpenAPI ACS3 签名。各接口都是 POST /，空请求体，参数按 RFC3986 编码。
 // https://help.aliyun.com/zh/sdk/product-overview/v3-request-structure-and-signature
 func (c *IMSClient) sign(req *http.Request) {
 	const algorithm = "ACS3-HMAC-SHA256"

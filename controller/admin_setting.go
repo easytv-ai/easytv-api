@@ -4,6 +4,7 @@ import (
 	"context"
 	"easytv-api/common"
 	"easytv-api/model"
+	"easytv-api/service"
 	"easytv-api/setting"
 	"time"
 
@@ -25,7 +26,7 @@ func AdminGetSettings(c *gin.Context) {
 // AdminUpdateSetting 更新单个设置（PUT /admin/setting/:key，body: {"value": "..."}）。
 func AdminUpdateSetting(c *gin.Context) {
 	key := c.Param("key")
-	if key == "" {
+	if key == "" || service.IsVideoConfigKey(key) {
 		common.ApiErrorMsg(c, "无效的参数")
 		return
 	}
@@ -55,6 +56,9 @@ func AdminUpdateSetting(c *gin.Context) {
 	}
 	if setting.IsEmailSettingKey(key) {
 		setting.LoadEmailConfigFromDB()
+	}
+	if key == setting.FFmpegPath || key == setting.FFprobePath {
+		service.ApplyMediaConfig()
 	}
 	common.ApiSuccess(c, nil)
 }

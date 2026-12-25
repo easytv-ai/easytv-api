@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -17,6 +16,7 @@ import (
 
 	"easytv-api/common"
 	"easytv-api/model"
+	"gorm.io/gorm"
 )
 
 const directTicketVersion = 1
@@ -218,12 +218,12 @@ func CompleteDirectUpload(userId int, ticket string) (*model.Asset, error) {
 		if err != nil {
 			return nil, errStorageCheck
 		}
-		select {
-		case verifyVideoSlots <- struct{}{}:
-			defer func() { <-verifyVideoSlots }()
-		case <-time.After(time.Minute):
-			return nil, errMultipartBusy
+		// 仅限制合并期间的短请求。后台整片校验使用独立客户端。
+		client := *oss.client
+		if client.Timeout == 0 || client.Timeout > 30*time.Second {
+			client.Timeout = 30 * time.Second
 		}
+		oss.client = &client
 	}
 	defer func() {
 		if reservation != nil {
@@ -231,20 +231,33 @@ func CompleteDirectUpload(userId int, ticket string) (*model.Asset, error) {
 		}
 	}()
 
-	url, checksum, err := assembleDirectObject(oss, t, trackedVideo)
+	url, etag, err := assembleDirectObject(oss, t, trackedVideo)
 	if err != nil {
 		return nil, err
 	}
 	asset.Url = url
-	if err := RegisterRemoteObject(t.Key, url, checksum, asset.Size); err != nil {
-		return nil, err
+	if trackedVideo {
+		if err := oss.readVideoHeader(context.Background(), asset, etag); err != nil {
+			return nil, err
+		}
+		err = reservation.commitUpload(asset, func(tx *gorm.DB) error {
+			f, err := model.BeginStorageFile(tx, "oss", oss.Endpoint, oss.Bucket, oss.objectKey(t.Key))
+			if err != nil {
+				return err
+			}
+			asset.FileId = f.Id
+			return finishVideoFile(tx, f.Id, url, etag, t.Size)
+		})
+	} else if err = RegisterRemoteObject(t.Key, url, etag, asset.Size); err == nil {
+		err = reservation.Commit(asset)
 	}
-	if err := reservation.Commit(asset); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	reservation = nil
 	if asset.Type == model.AssetTypeVideo {
-		go EnsureAssetCover(asset)
+		coverAsset := *asset
+		go EnsureAssetCover(&coverAsset)
 	}
 	return asset, nil
 }
@@ -265,7 +278,7 @@ func ticketAsset(t *directTicket) *model.Asset {
 	}
 }
 
-func assembleDirectObject(oss *OSSStorage, t *directTicket, trackedVideo bool) (url, checksum string, err error) {
+func assembleDirectObject(oss *OSSStorage, t *directTicket, trackedVideo bool) (url, etag string, err error) {
 	parts, listErr := oss.ListParts(t.Key, t.UploadId)
 	if listErr == nil {
 		var total int64
@@ -294,11 +307,7 @@ func assembleDirectObject(oss *OSSStorage, t *directTicket, trackedVideo bool) (
 		return "", "", errors.New("对象未完整写入，请重新上传")
 	}
 	checkMedia := t.Source == model.AssetSourceMedia || t.Source == model.AssetSourceCompose
-	if trackedVideo {
-		checksum, err = directVideoChecksum(oss, t, etag, checkMedia)
-		return url, checksum, err
-	}
-	if checkMedia {
+	if checkMedia && !trackedVideo {
 		head, readErr := oss.ReadObjectPrefix(t.Key, 512)
 		if readErr != nil || !uploadMatchesMediaBytes(head, t.Mime) {
 			return "", "", errors.New("无法识别文件或内容与媒体类型不符")
@@ -307,30 +316,21 @@ func assembleDirectObject(oss *OSSStorage, t *directTicket, trackedVideo bool) (
 	return url, etag, nil
 }
 
-// OSS 分片 ETag 只用于锁定 HEAD 对应的对象。发布校验需要整份视频的 SHA-256。
-func directVideoChecksum(oss *OSSStorage, t *directTicket, etag string, checkMedia bool) (string, error) {
-	if etag == "" || strings.HasPrefix(etag, "W/") || t.Size <= 0 {
+// 在后台按合并时记录的对象版本流式计算校验和。
+func videoChecksum(ctx context.Context, oss *OSSStorage, key string, size int64, etag string) (string, error) {
+	if etag == "" || strings.HasPrefix(etag, "W/") || size <= 0 {
 		return "", errStorageCheck
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(t.Exp, 0))
-	defer cancel()
-	res, err := oss.objectRequest(ctx, t.Key, http.MethodGet, `"`+etag+`"`)
+	res, err := oss.objectRequest(ctx, key, http.MethodGet, "\""+etag+"\"")
 	if err != nil {
 		return "", errStorageCheck
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK || res.ContentLength != t.Size || strings.Trim(res.Header.Get("ETag"), `"`) != etag {
+	if res.StatusCode != http.StatusOK || res.ContentLength != size || strings.Trim(res.Header.Get("ETag"), "\"") != etag {
 		return "", errStorageCheck
 	}
-	body := bufio.NewReader(io.LimitReader(res.Body, t.Size+1))
-	if checkMedia {
-		head, err := body.Peek(int(min(t.Size, 512)))
-		if err != nil || !uploadMatchesMediaBytes(head, t.Mime) {
-			return "", errors.New("无法识别文件或内容与媒体类型不符")
-		}
-	}
 	hash := sha256.New()
-	if n, err := io.Copy(hash, body); err != nil || n != t.Size {
+	if n, err := io.Copy(hash, io.LimitReader(res.Body, size+1)); err != nil || n != size {
 		return "", errStorageCheck
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil

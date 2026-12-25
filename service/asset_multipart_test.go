@@ -1,8 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -12,9 +13,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,18 +154,13 @@ func setupMultipartSession(t *testing.T) (sqlmock.Sqlmock, *model.AssetMultipart
 	store.WithAPIBase(server.URL)
 	t.Setenv("OSS_MULTIPART_ENABLED", "true")
 	t.Setenv("OSS_INTERNAL_ENDPOINT", "")
-	// 本测试只执行可用性检查，不执行外部程序。
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
 	storageConfigMu.Lock()
 	oldStore := DefaultStorage
 	DefaultStorage = store
 	storageConfigMu.Unlock()
 	mediaBinsMu.Lock()
 	oldProbe := ffprobeBin
-	ffprobeBin = exe
+	ffprobeBin = "missing-ffprobe"
 	mediaBinsMu.Unlock()
 	t.Cleanup(func() {
 		storageConfigMu.Lock()
@@ -256,43 +251,92 @@ func TestVideoMultipartPollProcessing(t *testing.T) {
 	}
 }
 
+func movieFixture() []byte {
+	box := func(kind string, parts ...[]byte) []byte {
+		data := append([]byte("0000"+kind), bytes.Join(parts, nil)...)
+		binary.BigEndian.PutUint32(data, uint32(len(data)))
+		return data
+	}
+	mv, tk, h := make([]byte, 100), make([]byte, 84), make([]byte, 24)
+	put := binary.BigEndian.PutUint32
+	put(mv[12:], 1000)
+	put(mv[16:], 151045)
+	put(tk[76:], 2560<<16)
+	put(tk[80:], 1440<<16)
+	copy(h[8:], "vide")
+	return bytes.Join([][]byte{box("ftyp", []byte("isom0000")), box("mdat", make([]byte, 256<<10)), box("moov", box("mvhd", mv), box("trak", box("tkhd", tk), box("mdia", box("hdlr", h))))}, nil)
+}
+
 func TestVideoMultipartVerifyMP4(t *testing.T) {
-	if !FFmpegAvailable() || !FFprobeAvailable() {
-		t.Skip("ffmpeg and ffprobe required")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	filename := filepath.Join(t.TempDir(), "sample.mp4")
-	if output, err := exec.CommandContext(ctx, FFmpegBin(), "-loglevel", "error", "-f", "lavfi", "-i", "color=s=160x90:d=0.3", "-c:v", "mpeg4", "-threads", "1", filename).CombinedOutput(); err != nil {
-		t.Fatalf("ffmpeg fixture: %s, %v", output, err)
-	}
-	video, err := os.ReadFile(filename)
-	if err != nil {
-		t.Fatal(err)
-	}
 	store, u := multipartFixture()
-	u.Bytes = int64(len(video))
+	var video io.ReadSeeker = bytes.NewReader(movieFixture())
+	if file := os.Getenv("EASYTV_TEST_MP4"); file != "" {
+		f, err := os.Open(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		video = f
+	}
+	u.Bytes, _ = video.Seek(0, io.SeekEnd)
+	var received atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method + " " + r.URL.RawQuery {
-		case "GET ":
-			w.Header().Set(uploadMarker, u.Id)
-			w.Header().Set("Content-Length", fmt.Sprint(len(video)))
-			w.Write(video)
-		case "PUT acl":
-			if r.Header.Get("x-oss-object-acl") != "default" {
-				t.Error("unexpected ACL")
+		w.Header().Set(uploadMarker, u.Id)
+		w.Header().Set("ETag", "\"fixed\"")
+		switch r.Method {
+		case "HEAD":
+			w.Header().Set("Content-Length", fmt.Sprint(u.Bytes))
+		case "GET":
+			var start, end int64
+			if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil || end-start >= 64<<10 || r.Header.Get("If-Match") != "\"fixed\"" {
+				t.Error("expected conditional range")
+				w.WriteHeader(400)
+				return
+			}
+			received.Add(end - start + 1)
+			http.ServeContent(w, r, "test.mp4", time.Time{}, video)
+		case "PUT":
+			if r.URL.RawQuery != "acl" || r.Header.Get("x-oss-object-acl") != "default" {
+				t.Error("invalid acl")
 			}
 		default:
-			t.Error("unexpected OSS request")
-			w.WriteHeader(400)
+			t.Error("unexpected request")
 		}
 	}))
 	defer server.Close()
 	store.WithAPIBase(server.URL)
 	a := store.videoAsset(u)
-	hash, err := store.verifyVideo(ctx, u, a)
-	if err != nil || hash != fmt.Sprintf("%x", sha256.Sum256(video)) || a.Width != 160 || a.Height != 90 || a.Duration <= 0 {
-		t.Fatalf("verification failed %v, %s, %+v", err, hash, a)
+	etag, err := store.verifyVideo(context.Background(), u, a)
+	t.Logf("read %d of %d bytes, %dx%d %.3fs", received.Load(), u.Bytes, a.Width, a.Height, a.Duration)
+	if err != nil || etag != "fixed" || a.Width != 2560 || a.Height != 1440 || a.Duration != 151.045 || received.Load() >= u.Bytes || received.Load() > 12*65536 {
+		t.Fatalf("verification failed %v", err)
+	}
+}
+
+func TestVideoMultipartIndexValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func([]byte)
+		valid  bool
+	}{
+		{"quarter_turn", func(data []byte) {
+			tk := data[bytes.Index(data, []byte("tkhd"))+4:]
+			binary.BigEndian.PutUint32(tk[44:], 65536)
+			binary.BigEndian.PutUint32(tk[52:], 0xffff0000)
+		}, true},
+		{"audio_only", func(data []byte) { copy(data[bytes.Index(data, []byte("vide")):], "soun") }, false},
+		{"oversize_box", func(data []byte) { binary.BigEndian.PutUint32(data[16:], 0xffffffff) }, false},
+		{"zero_scale", func(data []byte) { binary.BigEndian.PutUint32(data[bytes.Index(data, []byte("mvhd"))+16:], 0) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := movieFixture()
+			tc.change(data)
+			r := videoHeader{size: int64(len(data)), data: data}
+			a := &model.Asset{}
+			if err := r.movie(a); (err == nil) != tc.valid || tc.valid && (a.Width != 1440 || a.Height != 2560) {
+				t.Fatalf("rotation or index validation: %+v %v", a, err)
+			}
+		})
 	}
 }
 
@@ -378,11 +422,12 @@ func TestVideoMultipartRejectUnverifiedObject(t *testing.T) {
 	store, u := multipartFixture()
 	u.Bytes = 16
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" {
+		if r.Method != "GET" && r.Method != "HEAD" {
 			t.Error("unverified object must stay private")
 		}
 		w.Header().Set(uploadMarker, u.Id)
-		io.WriteString(w, strings.Repeat("x", 16))
+		w.Header().Set("ETag", "\"fixed\"")
+		http.ServeContent(w, r, "test.mp4", time.Time{}, strings.NewReader(strings.Repeat("x", 16)))
 	}))
 	defer server.Close()
 	store.WithAPIBase(server.URL)

@@ -5,8 +5,11 @@ import (
 	"testing"
 
 	"easytv-api/model"
+	"easytv-api/service"
+	"easytv-api/service/providers"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"gorm.io/gorm"
 )
 
 // authHeaders 一个合法登录态：sqlmock 返回 id=1 的启用用户。
@@ -71,7 +74,8 @@ func TestCreativeRoutesRequireAuth(t *testing.T) {
 
 // TestGenerationModelsEmpty 未注册任何厂商时模型列表为空数组（接口存在、契约正确）。
 func TestGenerationModelsEmpty(t *testing.T) {
-	initMockDB(t)
+	mock := initMockDB(t)
+	mock.ExpectQuery("SELECT .* FROM .model_price.").WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	r := initTestRouter()
 	code, resp := do(t, r, "GET", "/generation/models", "", nil)
 	if code != http.StatusOK || resp["success"] != true {
@@ -79,6 +83,44 @@ func TestGenerationModelsEmpty(t *testing.T) {
 	}
 	if list, ok := resp["data"].([]any); !ok || len(list) != 0 {
 		t.Fatalf("models should be empty list: %v", resp["data"])
+	}
+}
+
+func TestGenerationModelsChat(t *testing.T) {
+	mock := initMockDB(t)
+	r := initTestRouter()
+	queries := 0
+	if err := model.DB.Callback().Query().Before("gorm:query").Register("test:count_menu_queries", func(*gorm.DB) {
+		queries++
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p := providers.NewEasyAPIProvider("http://127.0.0.1:1", "", nil)
+	service.RegisterProvider(p)
+	t.Cleanup(func() { service.RemoveProvider(p.Name()) })
+	model.SetTestCampaignPromos([]model.CampaignPromoItem{})
+	t.Cleanup(func() { model.SetTestCampaignPromos(nil) })
+	mock.ExpectQuery("SELECT .* FROM .model_price. WHERE status = .*").WithArgs(model.BillingStatusOn).
+		WillReturnRows(sqlmock.NewRows([]string{"model", "type", "label", "unit", "points_per_unit", "member_points_per_unit"}).
+			AddRow("pic", "image", "Image", "image", 10, 8).
+			AddRow("chat-a", "text", "Chat A", "call", 5, 3).
+			AddRow("clip", "video", "Video", "second", 20, 10).
+			AddRow("chat-b", "text", "Chat B", "call", 1, 0))
+	code, resp := do(t, r, "GET", "/generation/models?view=chat", "", nil)
+	rows, ok := resp["data"].([]any)
+	if code != http.StatusOK || resp["success"] != true || !ok || len(rows) != 2 {
+		t.Fatalf("chat list: %d %v", code, resp)
+	}
+	first := rows[0].(map[string]any)
+	if queries != 1 || first["recent_total"] != nil || first["abilities"] != nil {
+		t.Fatalf("expected only the price query and menu fields, got %d queries and %v", queries, first)
+	}
+	if first["model"] != "chat-a" || first["priced"] != true || first["effective_points_per_unit"] != float64(5) ||
+		first["effective_member_points_per_unit"] != float64(3) || rows[1].(map[string]any)["model"] != "chat-b" {
+		t.Fatalf("unexpected chat models or prices: %v", rows)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }
 
